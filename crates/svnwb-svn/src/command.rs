@@ -9,6 +9,18 @@ pub enum LogSource {
     Url(String),
 }
 
+/// 提交历史版本对比目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogDiffTarget {
+    /// 整版本：地址或工作副本（cwd），`svn diff --internal-diff -c N [target]`。
+    Whole {
+        url: Option<String>,
+        wc: Option<PathBuf>,
+    },
+    /// 单文件：一律按仓库地址，避免本地节点不存在导致 E155010。
+    File(String),
+}
+
 /// 一次 svn 操作（参数在启动前由 Hub 校验）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SvnOp {
@@ -60,6 +72,15 @@ pub enum SvnOp {
         excludes: Vec<String>,
         restore: Vec<String>,
     },
+    /// 某个提交版本与上一版本（`-c N`）的差异，供提交历史版本对比。
+    LogDiff { rev: String, target: LogDiffTarget },
+    /// 把 rN-1 与 rN 两版原始内容导出到 left/right（meld 左右对比用；缺失侧写空文件）。
+    MeldPair {
+        url: String,
+        rev: String,
+        left: PathBuf,
+        right: PathBuf,
+    },
 }
 
 /// `svn log` 默认条数。
@@ -84,6 +105,8 @@ impl SvnOp {
             Self::List { .. } => "list",
             Self::Export { .. } => "export",
             Self::Download { .. } => "download",
+            Self::LogDiff { .. } => "logdiff",
+            Self::MeldPair { .. } => "catpair",
         }
     }
 
@@ -103,6 +126,8 @@ impl SvnOp {
             Self::List { .. } => "读取目录",
             Self::Export { .. } => "导出",
             Self::Download { .. } => "下载",
+            Self::LogDiff { .. } => "生成版本差异",
+            Self::MeldPair { .. } => "准备两版内容",
         }
     }
 
@@ -153,6 +178,13 @@ impl SvnOp {
             Self::List { url } | Self::Export { url, .. } | Self::Download { url, .. } => {
                 non_empty(from_url(url))
             }
+            Self::LogDiff { target, .. } => match target {
+                LogDiffTarget::Whole { url: Some(url), .. } => non_empty(from_url(url)),
+                LogDiffTarget::Whole { wc: Some(wc), .. } => non_empty(from_path(wc)),
+                LogDiffTarget::Whole { .. } => "run".to_owned(),
+                LogDiffTarget::File(url) => non_empty(from_url(url)),
+            },
+            Self::MeldPair { url, .. } => non_empty(from_url(url)),
         }
     }
 
@@ -237,6 +269,34 @@ impl SvnOp {
                     return Err(format!("本地目录路径已被文件占用: {}", dst.display()));
                 }
             }
+            Self::LogDiff { rev, target } => {
+                if rev.trim().is_empty() {
+                    return Err("请先选中要对比的版本".to_owned());
+                }
+                match target {
+                    LogDiffTarget::Whole {
+                        url: None,
+                        wc: None,
+                    } => {
+                        return Err("请先指定 SVN 地址或工作副本路径".to_owned());
+                    }
+                    LogDiffTarget::Whole { wc: Some(wc), .. } => check_wc(wc)?,
+                    _ => {}
+                }
+            }
+            Self::MeldPair {
+                url,
+                rev,
+                left,
+                right,
+            } => {
+                if url.trim().is_empty() || rev.trim().is_empty() {
+                    return Err("缺少版本或地址".to_owned());
+                }
+                if left.as_os_str().is_empty() || right.as_os_str().is_empty() {
+                    return Err("缺少临时输出路径".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -252,7 +312,10 @@ impl SvnOp {
                 args.extend(paths.iter().cloned());
                 args
             }
-            Self::Revert { .. } | Self::Download { .. } => Vec::new(),
+            Self::Revert { .. }
+            | Self::Download { .. }
+            | Self::LogDiff { .. }
+            | Self::MeldPair { .. } => Vec::new(),
             Self::Delete { paths, .. } => {
                 let mut args = s(&["delete", "--force"]);
                 args.extend(paths.iter().cloned());
@@ -307,9 +370,12 @@ impl SvnOp {
     /// 命令工作目录。
     pub fn cwd(&self) -> Option<&Path> {
         match self {
-            Self::Info { .. } | Self::List { .. } | Self::Export { .. } | Self::Download { .. } => {
-                None
-            }
+            Self::Info { .. }
+            | Self::List { .. }
+            | Self::Export { .. }
+            | Self::Download { .. }
+            | Self::LogDiff { .. }
+            | Self::MeldPair { .. } => None,
             Self::Status { wc }
             | Self::Update { wc }
             | Self::Add { wc, .. }

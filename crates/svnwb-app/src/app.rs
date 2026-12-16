@@ -14,11 +14,15 @@ use cpui::{
 use svnwb_config::ConfigStore;
 use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::download::LocalKind;
-use svnwb_core::encoding::{CAT_ENCODING_CHOICES, cat_display};
+use svnwb_core::encoding::{
+    CAT_ENCODING_CHOICES, DiffStats, cat_display, decode_text, diff_stats, truncate_lines,
+};
 use svnwb_core::paths::{APP_NAME, log_dir};
 use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
-use svnwb_core::urlutil::{decode_svn_url, is_excluded, topmost_paths};
+use svnwb_core::urlutil::{decode_svn_url, is_excluded, join_url, repo_path_to_url, topmost_paths};
+use svnwb_core::xml::LogEntry;
+use svnwb_svn::command::LogDiffTarget;
 use svnwb_svn::local::{read_local_kind, read_status_have};
 use svnwb_svn::{
     Event as SvnEvent, Hub, HubOptions, LogKind as SvnLogKind, Reply, SvnOp, TaskError,
@@ -108,6 +112,59 @@ enum ThemeAction {
     ReloadCustom,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogRequestTarget {
+    Url(String),
+    WorkCopy(PathBuf),
+}
+
+impl LogRequestTarget {
+    fn label(&self) -> String {
+        match self {
+            Self::Url(url) => short_url(url),
+            Self::WorkCopy(wc) => wc
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "工作副本".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogViewState {
+    entries: Vec<LogEntry>,
+    target: LogRequestTarget,
+    wc_url: String,
+    root: String,
+    label: String,
+    selected: Option<usize>,
+    selected_path: Option<usize>,
+    limit: u32,
+}
+
+#[derive(Debug, Clone)]
+struct DiffViewState {
+    title: String,
+    lines: Vec<String>,
+    stats: DiffStats,
+}
+
+#[derive(Debug, Clone)]
+enum DiffAskAction {
+    WorkCopy(String),
+    LogFile {
+        file_url: String,
+        rev: String,
+        title: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DiffAskState {
+    action: DiffAskAction,
+    remember: bool,
+}
+
 /// 正在等待结果的任务类型（用于把 Done 事件路由回界面状态）。
 #[derive(Debug, Clone)]
 enum PendingKind {
@@ -131,6 +188,23 @@ enum PendingKind {
         excludes: Vec<String>,
     },
     Export,
+    Diff {
+        title: String,
+    },
+    MeldBaseline {
+        path: String,
+    },
+    Log {
+        target: LogRequestTarget,
+        label: String,
+        limit: u32,
+    },
+    LogDiff {
+        title: String,
+    },
+    MeldPair {
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +383,11 @@ pub struct WorkbenchApp {
     export_name: String,
     checkout: Option<CheckoutState>,
     cat: Option<CatState>,
+    log_view: Option<LogViewState>,
+    diff_view: Option<DiffViewState>,
+    diff_ask: Option<DiffAskState>,
+    log_limit: String,
+    temp_counter: u64,
 
     log_expanded: bool,
     log_lines: Vec<LogLine>,
@@ -464,6 +543,11 @@ impl WorkbenchApp {
             export_name: String::new(),
             checkout: None,
             cat: None,
+            log_view: None,
+            diff_view: None,
+            diff_ask: None,
+            log_limit: "50".into(),
+            temp_counter: 0,
             log_expanded: false,
             log_lines: initial_log_lines(),
             status_text: "就绪".into(),
@@ -625,6 +709,55 @@ impl WorkbenchApp {
             .iter()
             .map(|item| (item.name.clone(), item.is_dir()))
             .collect()
+    }
+
+    /// 提交历史弹窗是否打开。
+    pub fn log_open(&self) -> bool {
+        self.log_view.is_some()
+    }
+
+    /// 提交历史里的版本号列表（最新在前）。
+    pub fn log_revisions(&self) -> Vec<String> {
+        self.log_view
+            .as_ref()
+            .map(|log| {
+                log.entries
+                    .iter()
+                    .map(|entry| entry.revision.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 提交历史当前选中版本在改动文件列表里选中的文件路径。
+    pub fn log_selected_path(&self) -> Option<String> {
+        let log = self.log_view.as_ref()?;
+        let entry = log.entries.get(log.selected?)?;
+        let path = entry.paths.get(log.selected_path?)?;
+        Some(path.path.clone())
+    }
+
+    /// 内置差异窗口是否打开。
+    pub fn diff_view_open(&self) -> bool {
+        self.diff_view.is_some()
+    }
+
+    /// 内置差异窗口标题。
+    pub fn diff_view_title(&self) -> Option<&str> {
+        self.diff_view.as_ref().map(|view| view.title.as_str())
+    }
+
+    /// 内置差异窗口内容行。
+    pub fn diff_lines(&self) -> Vec<String> {
+        self.diff_view
+            .as_ref()
+            .map(|view| view.lines.clone())
+            .unwrap_or_default()
+    }
+
+    /// 对比方式询问弹窗是否打开。
+    pub fn diff_ask_open(&self) -> bool {
+        self.diff_ask.is_some()
     }
 
     fn current_wc(&self) -> Option<PathBuf> {
@@ -1132,6 +1265,57 @@ impl WorkbenchApp {
                 self.commit_message.clear();
                 self.start_status(true);
             }
+            (Some(PendingKind::Diff { title }), TaskResult::Diff { lines, stats }) => {
+                self.status_text = format!("就绪 · 差异对比：{title}");
+                self.open_diff_view(title, lines, stats);
+            }
+            (Some(PendingKind::MeldBaseline { path }), TaskResult::Cat { path: left }) => {
+                let right = match self.current_wc() {
+                    Some(wc) if wc.join(&path).is_file() => wc.join(&path),
+                    _ => {
+                        let empty = self.temp_file("empty", &path);
+                        let _ = std::fs::write(&empty, b"");
+                        empty
+                    }
+                };
+                self.launch_meld(left, right, &path);
+            }
+            (
+                Some(PendingKind::Log {
+                    target,
+                    label,
+                    limit,
+                }),
+                TaskResult::Log {
+                    entries,
+                    wc_url,
+                    root,
+                },
+            ) => {
+                let count = entries.len();
+                let selected = (!entries.is_empty()).then_some(0);
+                self.log_view = Some(LogViewState {
+                    entries,
+                    target,
+                    wc_url,
+                    root,
+                    label,
+                    selected,
+                    selected_path: None,
+                    limit,
+                });
+                self.log_limit = limit.to_string();
+                self.status_text = format!("就绪 · 已读取 {count} 条提交历史");
+            }
+            (Some(PendingKind::LogDiff { title }), TaskResult::Diff { lines, stats }) => {
+                self.log_view = None;
+                self.status_text = format!("就绪 · 差异对比：{title}");
+                self.open_diff_view(title, lines, stats);
+            }
+            (Some(PendingKind::MeldPair { title }), TaskResult::Pair { left, right }) => {
+                self.log_view = None;
+                self.launch_meld(left, right, &title);
+            }
             (
                 Some(PendingKind::Download { dst, url, excludes }),
                 TaskResult::Downloaded { updated, .. },
@@ -1468,10 +1652,7 @@ impl WorkbenchApp {
                 self.status_text = format!("已复制地址：{decoded}");
             }
             BrowserMenuAction::ViewLog(url) => {
-                self.notify(
-                    NoticeKind::Info,
-                    format!("查看“{}”的提交记录将在阶段 5 接入", short_url(&url)),
-                );
+                self.open_log_for_url(url);
             }
         }
     }
@@ -1763,6 +1944,378 @@ impl WorkbenchApp {
         }
     }
 
+    // ---------------- 提交历史 / 差异 / meld ----------------
+
+    fn find_meld() -> Option<PathBuf> {
+        let paths = std::env::var_os("PATH")?;
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("meld"))
+            .find(|candidate| candidate.is_file())
+    }
+
+    fn temp_file(&mut self, tag: &str, name: &str) -> PathBuf {
+        self.temp_counter += 1;
+        let dir = std::env::temp_dir().join(format!(
+            "SVNWorkBench-{}-tmp",
+            svnwb_core::paths::current_user()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let safe = svnwb_core::urlutil::safe_filename(name);
+        dir.join(format!(
+            "{tag}-{}-{}-{safe}",
+            std::process::id(),
+            self.temp_counter
+        ))
+    }
+
+    fn effective_diff_tool(&self) -> &'static str {
+        match self.diff_mode {
+            DiffMode::Builtin => "builtin",
+            DiffMode::Meld => {
+                if Self::find_meld().is_some() {
+                    "meld"
+                } else {
+                    "builtin"
+                }
+            }
+            DiffMode::Ask => {
+                if Self::find_meld().is_some() {
+                    "ask"
+                } else {
+                    "builtin"
+                }
+            }
+        }
+    }
+
+    fn parse_log_limit(&self) -> u32 {
+        self.log_limit
+            .trim()
+            .parse::<u32>()
+            .map(|n| n.clamp(1, svnwb_svn::MAX_LOG_LIMIT))
+            .unwrap_or(50)
+    }
+
+    fn open_diff_view(&mut self, title: String, lines: Vec<String>, stats: DiffStats) {
+        self.diff_view = Some(DiffViewState {
+            title,
+            lines,
+            stats,
+        });
+    }
+
+    fn open_new_file_diff(&mut self, path: &str) {
+        let Some(wc) = self.current_wc() else {
+            return;
+        };
+        let local = wc.join(path);
+        let raw = std::fs::read(&local).unwrap_or_default();
+        let decoded = decode_text(&raw);
+        if decoded.binary {
+            self.open_diff_view(
+                format!("{path}（新增文件）"),
+                vec!["（二进制文件，不显示差异）".to_owned()],
+                DiffStats::default(),
+            );
+            return;
+        }
+        let text = decoded.text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut body: Vec<&str> = text.split('\n').collect();
+        if body.last().is_some_and(|line| line.is_empty()) {
+            body.pop();
+        }
+        let mut lines = vec![
+            format!("Index: {path}"),
+            "===================================================================".to_owned(),
+            "--- (revision 0)".to_owned(),
+            "+++ (working copy)".to_owned(),
+            format!("@@ -0,0 +1,{} @@", body.len()),
+        ];
+        lines.extend(body.iter().map(|line| format!("+{line}")));
+        let stats = diff_stats(&lines);
+        self.open_diff_view(format!("{path}（新增文件）"), lines, stats);
+    }
+
+    fn launch_meld(&mut self, left: PathBuf, right: PathBuf, title: &str) {
+        match std::process::Command::new("meld")
+            .arg(&left)
+            .arg(&right)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.append_log(
+                    LogKind::Info,
+                    format!(
+                        "启动 meld 对比: {} <-> {}（{title}）",
+                        left.display(),
+                        right.display()
+                    ),
+                );
+                self.notify(NoticeKind::Ok, "已启动 meld 对比");
+            }
+            Err(err) => {
+                self.notify(NoticeKind::Error, format!("启动 meld 失败：{err}"));
+            }
+        }
+    }
+
+    /// 改动列表某一行的对比入口：mode_override = Some("meld") / Some("builtin") 或按配置决定。
+    fn start_workcopy_diff(&mut self, row: usize, mode_override: Option<&str>) {
+        let Some(entry) = self.changes.items().get(row).cloned() else {
+            return;
+        };
+        let tool = match mode_override {
+            Some(mode) => mode,
+            None => self.effective_diff_tool(),
+        };
+        if tool == "ask" {
+            self.diff_ask = Some(DiffAskState {
+                action: DiffAskAction::WorkCopy(entry.path),
+                remember: false,
+            });
+            return;
+        }
+        let is_new = matches!(
+            entry.status,
+            svnwb_core::status::ItemStatus::Unversioned
+                | svnwb_core::status::ItemStatus::Ignored
+                | svnwb_core::status::ItemStatus::Added
+        );
+        if tool == "meld" && Self::find_meld().is_some() {
+            let Some(wc) = self.current_wc() else {
+                self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+                return;
+            };
+            let local = wc.join(&entry.path);
+            if is_new {
+                let left = self.temp_file("empty", &entry.path);
+                let _ = std::fs::write(&left, b"");
+                let right = if local.is_file() {
+                    local
+                } else {
+                    let empty = self.temp_file("empty", &entry.path);
+                    let _ = std::fs::write(&empty, b"");
+                    empty
+                };
+                self.launch_meld(left, right, &entry.path);
+            } else {
+                if self.busy_block() {
+                    return;
+                }
+                let out = self.temp_file("base", &entry.path);
+                let _ = self.start_op(
+                    SvnOp::Cat {
+                        wc,
+                        path: entry.path.clone(),
+                        out,
+                    },
+                    PendingKind::MeldBaseline {
+                        path: entry.path.clone(),
+                    },
+                );
+            }
+            return;
+        }
+        if is_new {
+            self.open_new_file_diff(&entry.path);
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        };
+        let path = entry.path.clone();
+        let _ = self.start_op(
+            SvnOp::Diff {
+                wc,
+                path: Some(path.clone()),
+            },
+            PendingKind::Diff { title: path },
+        );
+    }
+
+    fn start_log(&mut self, target: LogRequestTarget, label: String, limit: u32) {
+        if self.busy_block() {
+            return;
+        }
+        let source = match &target {
+            LogRequestTarget::Url(url) => svnwb_svn::LogSource::Url(url.clone()),
+            LogRequestTarget::WorkCopy(wc) => svnwb_svn::LogSource::WorkCopy(wc.clone()),
+        };
+        let _ = self.start_op(
+            SvnOp::Log { source, limit },
+            PendingKind::Log {
+                target,
+                label,
+                limit,
+            },
+        );
+    }
+
+    fn open_log_for_wc(&mut self) {
+        let limit = self.parse_log_limit();
+        if let Some(wc) = self.current_wc()
+            && wc.is_dir()
+        {
+            let label = LogRequestTarget::WorkCopy(wc.clone()).label();
+            self.start_log(LogRequestTarget::WorkCopy(wc), label, limit);
+        } else if !self.svn_url.trim().is_empty() {
+            let url = self.svn_url.trim().trim_end_matches('/').to_owned();
+            let label = short_url(&url);
+            self.start_log(LogRequestTarget::Url(url), label, limit);
+        } else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径或 SVN 地址");
+        }
+    }
+
+    fn open_log_for_url(&mut self, url: String) {
+        if self.browser_collection_roots.contains(&url) {
+            self.notify(NoticeKind::Warn, "仓库集合根不是具体仓库，不能查看提交记录");
+            return;
+        }
+        let limit = self.parse_log_limit();
+        let label = short_url(&url);
+        self.start_log(LogRequestTarget::Url(url), label, limit);
+    }
+
+    fn view_log_for_path(&mut self, path: Option<&str>) {
+        if let Some(path) = path
+            && let Some(entry) = self.changes.items().iter().find(|item| item.path == path)
+            && !matches!(
+                entry.status,
+                svnwb_core::status::ItemStatus::Unversioned
+                    | svnwb_core::status::ItemStatus::Ignored
+                    | svnwb_core::status::ItemStatus::Added
+            )
+            && !self.svn_url.trim().is_empty()
+        {
+            let url = join_url(self.svn_url.trim(), path);
+            self.open_log_for_url(url);
+            return;
+        }
+        self.open_log_for_wc();
+    }
+
+    fn start_log_whole_diff(&mut self, log: &LogViewState, entry_idx: usize) {
+        let Some(entry) = log.entries.get(entry_idx) else {
+            return;
+        };
+        let rev = entry.revision.clone();
+        let prev = rev
+            .parse::<u64>()
+            .map(|n| n.saturating_sub(1).to_string())
+            .unwrap_or_else(|_| "0".into());
+        let title = format!("r{rev} 相比上一版本 r{prev}");
+        let target = match &log.target {
+            LogRequestTarget::Url(url) => LogDiffTarget::Whole {
+                url: Some(url.clone()),
+                wc: None,
+            },
+            LogRequestTarget::WorkCopy(wc) => LogDiffTarget::Whole {
+                url: None,
+                wc: Some(wc.clone()),
+            },
+        };
+        if self.busy_block() {
+            return;
+        }
+        self.log_view = None;
+        let _ = self.start_op(
+            SvnOp::LogDiff { rev, target },
+            PendingKind::LogDiff {
+                title: title.clone(),
+            },
+        );
+    }
+
+    fn start_log_file_diff(&mut self, file_url: String, rev: String, title: String, mode: &str) {
+        if self.busy_block() {
+            return;
+        }
+        if mode == "meld" && Self::find_meld().is_some() {
+            let prev = rev
+                .parse::<u64>()
+                .map(|n| n.saturating_sub(1).to_string())
+                .unwrap_or_else(|_| "0".into());
+            let left = self.temp_file(&format!("r{prev}"), &title);
+            let right = self.temp_file(&format!("r{rev}"), &title);
+            self.log_view = None;
+            let _ = self.start_op(
+                SvnOp::MeldPair {
+                    url: file_url,
+                    rev,
+                    left,
+                    right,
+                },
+                PendingKind::MeldPair { title },
+            );
+        } else {
+            self.log_view = None;
+            let _ = self.start_op(
+                SvnOp::LogDiff {
+                    rev,
+                    target: LogDiffTarget::File(file_url),
+                },
+                PendingKind::LogDiff { title },
+            );
+        }
+    }
+
+    fn compare_log_selected(&mut self, log: &LogViewState, file_clicked: bool) {
+        let Some(entry_idx) = log.selected else {
+            self.notify(NoticeKind::Warn, "请先选中要对比的版本");
+            return;
+        };
+        if file_clicked
+            && let Some(path_idx) = log.selected_path
+            && let Some(entry) = log.entries.get(entry_idx)
+            && let Some(path) = entry.paths.get(path_idx)
+        {
+            let file_url = repo_path_to_url(&log.root, &path.path);
+            if file_url.is_empty() {
+                self.notify(NoticeKind::Info, "未能取得仓库根地址，降级为整版本对比");
+                self.start_log_whole_diff(log, entry_idx);
+                return;
+            }
+            let prev = entry
+                .revision
+                .parse::<u64>()
+                .map(|n| n.saturating_sub(1).to_string())
+                .unwrap_or_else(|_| "0".into());
+            let title = format!(
+                "r{} 相比上一版本 r{prev} · {}",
+                entry.revision,
+                path.path.trim_start_matches('/')
+            );
+            match self.effective_diff_tool() {
+                "meld" => self.start_log_file_diff(file_url, entry.revision.clone(), title, "meld"),
+                "ask" => {
+                    self.diff_ask = Some(DiffAskState {
+                        action: DiffAskAction::LogFile {
+                            file_url,
+                            rev: entry.revision.clone(),
+                            title,
+                        },
+                        remember: false,
+                    });
+                }
+                _ => self.start_log_file_diff(file_url, entry.revision.clone(), title, "builtin"),
+            }
+            return;
+        }
+        // 整版本对比始终用内置差异窗口，不询问 meld。
+        self.start_log_whole_diff(log, entry_idx);
+    }
+
     /// 选定主题后先挂起，在下一帧开头应用：避免在菜单项事件尚未收尾时 `set_theme`
     /// 触发重入，导致下拉菜单关不掉。
     fn queue_theme_action(&mut self, ui: &mut Ui<'_>, action: ThemeAction) {
@@ -1889,9 +2442,12 @@ impl WorkbenchApp {
                     .font_bold()
                     .text_size(18.0)
                     .text_color(color(palette.text));
-                ui.text(format!("v{} · 阶段 4 仓库浏览", env!("CARGO_PKG_VERSION")))
-                    .text_sm()
-                    .text_color(color(palette.muted));
+                ui.text(format!(
+                    "v{} · 阶段 5 差异与历史",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .text_sm()
+                .text_color(color(palette.muted));
                 ui.spacer();
 
                 ui.checkbox(&mut self.auto_refresh, "自动刷新");
@@ -1995,7 +2551,11 @@ impl WorkbenchApp {
                         self.open_browser();
                     }
                     if ui.button("显示日志").outline().clicked() {
-                        self.notify(NoticeKind::Info, "提交历史窗口将在阶段 5 接入");
+                        if self.preview_data {
+                            self.notify(NoticeKind::Info, "阶段 1 预览：提交历史窗口");
+                        } else {
+                            self.open_log_for_wc();
+                        }
                     }
                 });
 
@@ -2226,12 +2786,16 @@ impl WorkbenchApp {
         if let Some(row) = frame.double_clicked {
             clicked_list = true;
             self.changes.click_body(row, Modifiers::default());
-            if let Some(item) = self.changes.items().get(row) {
-                let path = item.path.clone();
-                self.notify(
-                    NoticeKind::Info,
-                    format!("阶段 1 预览：双击“{path}”打开差异窗口（阶段 5 接入）"),
-                );
+            if self.preview_data {
+                if let Some(item) = self.changes.items().get(row) {
+                    let path = item.path.clone();
+                    self.notify(
+                        NoticeKind::Info,
+                        format!("阶段 1 预览：双击“{path}”打开差异窗口（阶段 5 接入）"),
+                    );
+                }
+            } else {
+                self.start_workcopy_diff(row, None);
             }
         }
         if let Some((row, response)) = frame.secondary {
@@ -2270,25 +2834,39 @@ impl WorkbenchApp {
             .get(row)
             .map(|item| item.path.clone())
             .unwrap_or_default();
+        let preview = self.preview_data;
         ui.context_menu(response)
             .children(|ui| {
                 if ui.menu_item("用 meld 对比").clicked() {
-                    self.notify(
-                        NoticeKind::Info,
-                        format!("阶段 1 预览：用 meld 对比“{path}”（阶段 5 接入）"),
-                    );
+                    if preview {
+                        self.notify(
+                            NoticeKind::Info,
+                            format!("阶段 1 预览：用 meld 对比“{path}”（阶段 5 接入）"),
+                        );
+                    } else {
+                        self.start_workcopy_diff(row, Some("meld"));
+                    }
                 }
                 if ui.menu_item("用内置窗口对比").clicked() {
-                    self.notify(
-                        NoticeKind::Info,
-                        format!("阶段 1 预览：用内置窗口对比“{path}”（阶段 5 接入）"),
-                    );
+                    if preview {
+                        self.notify(
+                            NoticeKind::Info,
+                            format!("阶段 1 预览：用内置窗口对比“{path}”（阶段 5 接入）"),
+                        );
+                    } else {
+                        self.start_workcopy_diff(row, Some("builtin"));
+                    }
                 }
                 if ui.menu_item("查看提交历史").clicked() {
-                    self.notify(
-                        NoticeKind::Info,
-                        format!("阶段 1 预览：查看“{path}”的提交历史（阶段 5 接入）"),
-                    );
+                    if preview {
+                        self.notify(
+                            NoticeKind::Info,
+                            format!("阶段 1 预览：查看“{path}”的提交历史（阶段 5 接入）"),
+                        );
+                    } else {
+                        let path_opt = path.clone();
+                        self.view_log_for_path(Some(&path_opt));
+                    }
                 }
                 ui.menu_separator();
                 if ui.menu_item("勾选所选条目").clicked() {
@@ -3142,6 +3720,399 @@ impl WorkbenchApp {
         self.cat = Some(cat);
     }
 
+    fn draw_diff_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(diff) = self.diff_view.take() else {
+            return;
+        };
+        let key = "diff_view";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let palette = self.current_palette();
+        let lines = diff.lines.clone();
+        let (shown, total) = truncate_lines(&lines, 20_000);
+        let shown: Vec<String> = shown.to_vec();
+        let truncated = total > shown.len();
+        let mut close = false;
+        let mut copy = false;
+        let title = format!("差异对比 · {}", diff.title);
+        let _ = ui.dialog(key).title(title).children(|ui| {
+            ui.text(format!(
+                "新增 {} 行 · 删除 {} 行 · {} 个变更块",
+                diff.stats.added, diff.stats.removed, diff.stats.hunks
+            ))
+            .text_sm()
+            .text_color(color(palette.muted));
+            if shown.is_empty() {
+                ui.text("（没有差异）").text_color(color(palette.muted));
+            } else {
+                let shown_for = shown.clone();
+                let _ = ui
+                    .list(shown_for.len())
+                    .row_height(20.0)
+                    .h(320.0)
+                    .show(|ui, row| {
+                        let line = &shown_for[row];
+                        let line_color = if line.starts_with("+++")
+                            || line.starts_with("---")
+                            || line.starts_with("Index:")
+                            || line.starts_with("====")
+                        {
+                            palette.muted
+                        } else if line.starts_with("@@") {
+                            palette.log.cmd
+                        } else if line.starts_with('+') {
+                            palette.tree.added
+                        } else if line.starts_with('-') {
+                            palette.tree.deleted
+                        } else {
+                            palette.text
+                        };
+                        ui.text(line.as_str())
+                            .mono()
+                            .text_size(12.0)
+                            .text_color(color(line_color))
+                            .truncate();
+                    });
+            }
+            if truncated {
+                ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
+                    .text_sm()
+                    .text_color(color(palette.tree.conflicted));
+            }
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("复制全部").outline().clicked() {
+                    copy = true;
+                }
+                if ui.button("关闭").primary().clicked() {
+                    close = true;
+                }
+            });
+        });
+        if copy {
+            ui.copy_text(lines.join("\n"));
+            self.status_text = "已复制差异内容".into();
+        }
+        let dismissed = ui.dialog_dismissed(key);
+        if close || dismissed {
+            ui.close_dialog(key);
+            self.diff_view = None;
+            ui.request_repaint();
+        } else {
+            self.diff_view = Some(diff);
+            if copy {
+                ui.request_repaint();
+            }
+        }
+    }
+
+    fn draw_diff_ask_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut ask) = self.diff_ask.take() else {
+            return;
+        };
+        let key = "diff_ask";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut choice: Option<&'static str> = None;
+        let mut cancel = false;
+        let _ = ui.dialog(key).title("选择对比方式").children(|ui| {
+            ui.text("检测到已安装 meld，请选择本次对比方式：");
+            ui.checkbox(&mut ask.remember, "记住我的选择");
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("用内置窗口对比").outline().clicked() {
+                    choice = Some("builtin");
+                }
+                if ui.button("用 meld 对比").primary().clicked() {
+                    choice = Some("meld");
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.status_text = "已取消对比".into();
+            ui.request_repaint();
+            return;
+        }
+        if let Some(chosen) = choice {
+            ui.close_dialog(key);
+            if ask.remember {
+                self.diff_mode = if chosen == "meld" {
+                    DiffMode::Meld
+                } else {
+                    DiffMode::Builtin
+                };
+                self.persist_diff_tool(self.diff_mode.key());
+            }
+            match &ask.action {
+                DiffAskAction::WorkCopy(path) => {
+                    let path = path.clone();
+                    if let Some(row) = self
+                        .changes
+                        .items()
+                        .iter()
+                        .position(|item| item.path == path)
+                    {
+                        self.start_workcopy_diff(row, Some(chosen));
+                    }
+                }
+                DiffAskAction::LogFile {
+                    file_url,
+                    rev,
+                    title,
+                } => {
+                    let (file_url, rev, title) = (file_url.clone(), rev.clone(), title.clone());
+                    self.start_log_file_diff(file_url, rev, title, chosen);
+                }
+            }
+            ui.request_repaint();
+        } else {
+            self.diff_ask = Some(ask);
+        }
+    }
+
+    fn draw_log_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut log) = self.log_view.take() else {
+            return;
+        };
+        let key = "log_view";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let palette = self.current_palette();
+        let entries = log.entries.clone();
+        let selected = log.selected;
+        let selected_path = log.selected_path;
+        let mut select_entry: Option<usize> = None;
+        let mut select_path: Option<usize> = None;
+        let mut compare_whole = false;
+        let mut compare_file = false;
+        let mut refresh = false;
+        let mut close = false;
+        let title = format!("提交历史 · {}", log.label);
+        let source_url = log.wc_url.clone();
+        let _ = ui.dialog(key).title(title).children(|ui| {
+            if !source_url.is_empty() {
+                ui.text(source_url.as_str())
+                    .mono()
+                    .text_size(11.0)
+                    .text_color(color(palette.muted))
+                    .truncate();
+            }
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.text("条数").text_sm().text_color(color(palette.muted));
+                let _ = ui
+                    .text_input(&mut self.log_limit)
+                    .w(64.0)
+                    .aria_label("日志条数");
+                if ui.button("刷新").outline().small().clicked() {
+                    refresh = true;
+                }
+                ui.spacer();
+                ui.text(format!(
+                    "{} 条提交 · 最多 {} 条 · 最新在前",
+                    entries.len(),
+                    log.limit
+                ))
+                .text_sm()
+                .text_color(color(palette.muted));
+            });
+            ui.column()
+                .w_fill()
+                .h(150.0)
+                .bg(color(palette.surface))
+                .border(1.0, color(palette.border))
+                .rounded(3.0)
+                .children(|ui| {
+                    if entries.is_empty() {
+                        ui.container(Style::column().fill().p(8.0)).children(|ui| {
+                            ui.text("（没有提交历史）").text_color(color(palette.muted));
+                        });
+                        return;
+                    }
+                    let entries_for = entries.clone();
+                    let _ = ui
+                        .list(entries_for.len())
+                        .row_height(26.0)
+                        .fill()
+                        .show(|ui, row| {
+                            let entry = &entries_for[row];
+                            let bg = if selected == Some(row) {
+                                palette.up_cur_bg
+                            } else {
+                                palette.surface
+                            };
+                            let first = entry.message.lines().next().unwrap_or("");
+                            let date = entry.date.get(0..16).unwrap_or(&entry.date);
+                            let line = format!(
+                                "r{}  {}  {}  {}",
+                                entry.revision, entry.author, date, first
+                            );
+                            let ((), resp) = ui
+                                .row()
+                                .w_fill()
+                                .h(26.0)
+                                .px(8.0)
+                                .items_center()
+                                .bg(color(bg))
+                                .children_with_response(|ui| {
+                                    ui.text(line)
+                                        .mono()
+                                        .text_size(12.0)
+                                        .text_color(color(palette.text))
+                                        .truncate();
+                                });
+                            if resp.clicked() {
+                                select_entry = Some(row);
+                                if resp.clicks() >= 2 {
+                                    compare_whole = true;
+                                }
+                            }
+                        });
+                });
+            let current = select_entry.or(selected);
+            let msg = current
+                .and_then(|idx| entries.get(idx))
+                .map(|e| e.message.clone())
+                .unwrap_or_default();
+            let mut msg_shown = if msg.is_empty() {
+                "（无提交说明）".to_owned()
+            } else {
+                msg
+            };
+            ui.text("提交说明")
+                .text_sm()
+                .text_color(color(palette.muted));
+            let _ = ui
+                .textarea(&mut msg_shown)
+                .read_only()
+                .mono()
+                .multiline(3)
+                .w_fill();
+            ui.text("改动文件")
+                .text_sm()
+                .text_color(color(palette.muted));
+            ui.column()
+                .w_fill()
+                .h(90.0)
+                .bg(color(palette.surface))
+                .border(1.0, color(palette.border))
+                .rounded(3.0)
+                .children(|ui| {
+                    let paths = current
+                        .and_then(|idx| entries.get(idx))
+                        .map(|e| e.paths.clone())
+                        .unwrap_or_default();
+                    if paths.is_empty() {
+                        ui.container(Style::column().fill().p(8.0)).children(|ui| {
+                            ui.text("（无改动文件）").text_color(color(palette.muted));
+                        });
+                        return;
+                    }
+                    let shown_selected = select_entry.is_none() && selected_path.is_some();
+                    let sel_path = if shown_selected { selected_path } else { None };
+                    let _ = ui
+                        .list(paths.len())
+                        .row_height(24.0)
+                        .fill()
+                        .show(|ui, row| {
+                            let path = &paths[row];
+                            let bg = if sel_path == Some(row) {
+                                palette.up_cur_bg
+                            } else {
+                                palette.surface
+                            };
+                            let ((), resp) = ui
+                                .row()
+                                .w_fill()
+                                .h(24.0)
+                                .px(8.0)
+                                .items_center()
+                                .bg(color(bg))
+                                .children_with_response(|ui| {
+                                    ui.text(format!("{} {}", path.action, path.path))
+                                        .mono()
+                                        .text_size(12.0)
+                                        .text_color(color(palette.text))
+                                        .truncate();
+                                });
+                            if resp.clicked() {
+                                select_path = Some(row);
+                                if resp.clicks() >= 2 {
+                                    compare_file = true;
+                                }
+                            }
+                        });
+                });
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("关闭").outline().clicked() {
+                    close = true;
+                }
+                if ui.button("对比改动").primary().clicked() {
+                    if select_entry.is_none() && (select_path.is_some() || selected_path.is_some())
+                    {
+                        compare_file = true;
+                    } else {
+                        compare_whole = true;
+                    }
+                }
+            });
+            ui.text(
+                "双击版本对比整版本（始终内置）；选中文件行双击或点“对比改动”按对比方式比较单文件",
+            )
+            .text_sm()
+            .text_color(color(palette.muted))
+            .truncate();
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if let Some(idx) = select_entry {
+            log.selected = Some(idx);
+            log.selected_path = None;
+        }
+        if let Some(idx) = select_path {
+            log.selected_path = Some(idx);
+        }
+        if close || dismissed {
+            ui.close_dialog(key);
+            self.log_view = None;
+            ui.request_repaint();
+            return;
+        }
+        if refresh {
+            ui.close_dialog(key);
+            self.log_view = None;
+            let limit = self.parse_log_limit();
+            self.start_log(log.target.clone(), log.label.clone(), limit);
+            ui.request_repaint();
+            return;
+        }
+        if compare_whole {
+            ui.close_dialog(key);
+            self.log_view = None;
+            if let Some(idx) = log.selected {
+                self.start_log_whole_diff(&log, idx);
+            }
+            ui.request_repaint();
+            return;
+        }
+        if compare_file {
+            ui.close_dialog(key);
+            let log_snapshot = log.clone();
+            self.log_view = None;
+            self.compare_log_selected(&log_snapshot, true);
+            ui.request_repaint();
+            return;
+        }
+        self.log_view = Some(log);
+        if select_entry.is_some() || select_path.is_some() {
+            ui.request_repaint();
+        }
+    }
+
     /// 真实模式的确认对话框（提交/还原/删除）。
     fn draw_real_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
         let Some(confirm) = self.confirm.clone() else {
@@ -3348,6 +4319,9 @@ impl WorkbenchApp {
             || self.ask.is_some()
             || self.checkout.is_some()
             || self.cat.is_some()
+            || self.log_view.is_some()
+            || self.diff_view.is_some()
+            || self.diff_ask.is_some()
             || self.changes.is_empty()
         {
             return;
@@ -3496,6 +4470,9 @@ impl App for WorkbenchApp {
                 self.draw_ask_dialog(ui);
                 self.draw_checkout_dialog(ui, &palette);
                 self.draw_cat_dialog(ui);
+                self.draw_diff_ask_dialog(ui);
+                self.draw_log_dialog(ui);
+                self.draw_diff_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
                 self.draw_status_bar(ui, &palette);

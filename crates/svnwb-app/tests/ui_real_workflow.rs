@@ -577,3 +577,117 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     assert_eq!(saved.settings().svn_url, format!("{url}/docs"));
     assert_eq!(saved.settings().excludes, vec!["sub"]);
 }
+
+fn pump_diff_or_ask(harness: &mut Harness<WorkbenchApp>, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if !harness.app.hub_busy() && (harness.app.diff_view_open() || harness.app.diff_ask_open())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn choose_builtin_if_asked(harness: &mut Harness<WorkbenchApp>) {
+    if harness.app.diff_ask_open() {
+        assert!(harness.find(Role::Dialog, "选择对比方式").is_some());
+        harness.click(Role::Button, "用内置窗口对比");
+        pump_until(harness, "builtin diff", |app| {
+            app.diff_view_open() && !app.diff_ask_open()
+        });
+    }
+}
+
+#[test]
+fn change_list_diff_log_whole_and_file_diff_workflow() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping log/diff UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
+    run_svn(&wc, &["commit", "-m", "second commit"]);
+    // 本地未提交修改，供改动列表双击对比
+    fs::write(wc.join("a.txt"), "line1\nline2\nlocal change\n").unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup with local edit", |app| {
+        app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+
+    // 双击改动列表行 → 询问弹窗（meld 存在时）或直接内置差异
+    let row = row_names(&harness)[0].clone();
+    assert!(row.contains("M 修改") && row.ends_with("a.txt"), "{row}");
+    harness.double_click(Role::ListItem, &row);
+    pump_diff_or_ask(&mut harness, "change list diff");
+    choose_builtin_if_asked(&mut harness);
+    assert_eq!(harness.app.diff_view_title(), Some("a.txt"));
+    let lines = harness.app.diff_lines();
+    assert!(
+        lines.iter().any(|line| line == "+local change"),
+        "{lines:?}"
+    );
+    assert!(harness.find(Role::Dialog, "差异对比 · a.txt").is_some());
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(!harness.app.diff_view_open());
+
+    // 工作副本页“显示日志” → 两条提交（r2、r1 最新在前）
+    harness.click(Role::Button, "显示日志");
+    pump_until(&mut harness, "log dialog", |app| {
+        app.log_open() && app.log_revisions().len() == 2
+    });
+    assert_eq!(harness.app.log_revisions(), vec!["2", "1"]);
+    assert!(harness.find(Role::Dialog, "提交历史 · wc").is_some());
+
+    // 未选文件时“对比改动” → 整版本 r2 相比 r1（始终内置）
+    harness.click(Role::Button, "对比改动");
+    pump_until(&mut harness, "whole log diff", |app| {
+        app.diff_view_open() && !app.log_open() && !app.hub_busy()
+    });
+    let title = harness.app.diff_view_title().unwrap_or_default().to_owned();
+    assert!(title.contains("r2 相比上一版本 r1"), "{title}");
+    let lines = harness.app.diff_lines();
+    assert!(lines.iter().any(|line| line == "+line2"), "{lines:?}");
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(!harness.app.diff_view_open());
+
+    // 重新打开日志 → 选中 r2 的文件行 → “对比改动”走单文件对比
+    harness.click(Role::Button, "显示日志");
+    pump_until(&mut harness, "log dialog again", |app| {
+        app.log_open() && app.log_revisions().len() == 2
+    });
+    let path_label = harness
+        .all(Role::Label)
+        .into_iter()
+        .find(|e| e.name().is_some_and(|n| n == "M /a.txt"))
+        .expect("log path row label");
+    harness.click_at(path_label.center());
+    harness.advance(Duration::from_millis(40));
+    assert_eq!(harness.app.log_selected_path().as_deref(), Some("/a.txt"));
+    harness.click(Role::Button, "对比改动");
+    pump_diff_or_ask(&mut harness, "file log diff");
+    choose_builtin_if_asked(&mut harness);
+    let title = harness.app.diff_view_title().unwrap_or_default().to_owned();
+    assert!(
+        title.contains("r2 相比上一版本 r1") && title.contains("a.txt"),
+        "{title}"
+    );
+    let lines = harness.app.diff_lines();
+    assert!(lines.iter().any(|line| line == "+line2"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("b.txt")),
+        "单文件对比不应包含其他文件: {lines:?}"
+    );
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(!harness.app.diff_view_open());
+}

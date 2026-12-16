@@ -725,3 +725,93 @@ fn download_does_layered_set_depth_excludes_restores_and_rejects_conflicts() {
     );
     assert!(result.unwrap_err().message.contains("不是 SVN 工作副本"));
 }
+
+#[test]
+fn log_diff_and_meld_pair_diff_a_commit_against_its_parent() {
+    let Some(mut fx) = setup_fixture("logdiff") else {
+        return;
+    };
+    fs::write(fx.wc.join("a.txt"), "line1\n").unwrap();
+    run_svn(&fx.wc, &["add", "a.txt"]);
+    run_svn(&fx.wc, &["commit", "-m", "r1"]);
+    fs::write(fx.wc.join("a.txt"), "line1\nv2\n").unwrap();
+    fs::write(fx.wc.join("new.txt"), "brand new\n").unwrap();
+    run_svn(&fx.wc, &["add", "new.txt"]);
+    run_svn(&fx.wc, &["commit", "-m", "r2"]);
+
+    use svnwb_svn::command::LogDiffTarget;
+    // 整版本对比：r2 相比 r1
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::LogDiff {
+            rev: "2".into(),
+            target: LogDiffTarget::Whole {
+                url: Some(fx.url.clone()),
+                wc: None,
+            },
+        },
+    );
+    match result {
+        TaskResult::Diff { lines, stats } => {
+            assert!(lines.iter().any(|l| l == "+v2"), "{lines:?}");
+            assert!(lines.iter().any(|l| l == "+brand new"), "{lines:?}");
+            assert_eq!(stats.added, 2);
+            assert_eq!(stats.hunks, 2);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    // 单文件对比：一律按仓库地址
+    let file_url = format!("{}/a.txt", fx.url);
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::LogDiff {
+            rev: "2".into(),
+            target: LogDiffTarget::File(file_url.clone()),
+        },
+    );
+    match result {
+        TaskResult::Diff { lines, .. } => {
+            assert!(lines.iter().any(|l| l == "+v2"), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("new.txt")), "{lines:?}");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    // meld 两版原始内容：left = r1，right = r2
+    let left = fx._tmp.path().join("left.txt");
+    let right = fx._tmp.path().join("right.txt");
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::MeldPair {
+            url: file_url.clone(),
+            rev: "2".into(),
+            left: left.clone(),
+            right: right.clone(),
+        },
+    );
+    assert_eq!(
+        result,
+        TaskResult::Pair {
+            left: left.clone(),
+            right: right.clone()
+        }
+    );
+    assert_eq!(fs::read_to_string(&left).unwrap(), "line1\n");
+    assert_eq!(fs::read_to_string(&right).unwrap(), "line1\nv2\n");
+
+    // 本版本新增文件：上一版侧写空文件
+    let new_url = format!("{}/new.txt", fx.url);
+    let new_left = fx._tmp.path().join("new-left.txt");
+    let new_right = fx._tmp.path().join("new-right.txt");
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::MeldPair {
+            url: new_url,
+            rev: "2".into(),
+            left: new_left.clone(),
+            right: new_right.clone(),
+        },
+    );
+    assert!(matches!(result, TaskResult::Pair { .. }));
+    assert_eq!(fs::read_to_string(&new_left).unwrap(), "");
+    assert_eq!(fs::read_to_string(&new_right).unwrap(), "brand new\n");
+}

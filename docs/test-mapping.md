@@ -83,3 +83,14 @@
 | DL-OTHER-WORKCOPY | 异源工作副本/文件占用/非工作副本校验 | 同上下载测试（异源、文件占位、非空目录）；`core::download` 分类单测 | auto | |
 | DL-CHECKOUT-UI | 检出选择框勾选/懒加载/开始下载/回写配置 | `ui_real_workflow` 仓库浏览+检出测试 | auto | |
 | DL-EXISTING-WC-HAVE | 同源工作副本读取 `status -v` 初始化勾选与恢复清单 | `local::read_status_have` + Hub 同源恢复测试 | partial | 对话框同源交互 UI 断言阶段 6 补齐 |
+
+## 阶段 5 新增映射
+
+| 临时 ID | 源行为（Python 测试/模块） | Rust 测试 | 状态 | 备注 |
+|---|---|---|---|---|
+| LOG-LIST-UI | 提交历史列表/条数/说明全文/改动文件/刷新 | `ui_real_workflow::change_list_diff_log_whole_and_file_diff_workflow`；`svnwb-svn/src/command.rs` log 测试；`core::xml::parse_log_xml` | auto | 鼠标滚轮/键盘上下导航阶段 6 核对 |
+| LOG-WHOLE-DIFF | 整版本对比（`svn diff -c N` 始终内置） | `hub_real_svn::log_diff_and_meld_pair_diff_a_commit_against_its_parent`；`ui_real_workflow` 整版本断言 | auto | |
+| LOG-FILE-DIFF | 单文件对比（仓库地址，不因本地不存在失败） | 同上 svn 测试（File target）；`ui_real_workflow` 单文件断言 | auto | |
+| LOG-MELD-PAIR | meld 两版原始内容、本版本新增侧空文件 | 同上 svn 测试（MeldPair 新增/修改）；`ui_real_workflow` 对比方式选择 | auto | 真实启动 meld 依赖桌面环境，阶段 6 手动/冒烟 |
+| DIFF-VIEW | 内置差异视图统计/着色/截断/复制/关闭 | `ui_real_workflow` 差异弹窗断言；`core::encoding::tests::*diff*`；`core::encoding` truncate_lines | partial | 逐行复制/右键菜单阶段 6 |
+| DIFF-SETTING | 对比方式 ask/meld/builtin 持久化与记住选择 | `config` 单测；`ui_stage1` 主题/信任/对比方式持久化；`ui_real_workflow` 选择内置 | auto | |

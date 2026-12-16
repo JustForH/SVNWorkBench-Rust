@@ -20,7 +20,7 @@ use svnwb_core::xml::{
     parse_log_xml, parse_status_xml,
 };
 
-use crate::command::{LogSource, SvnOp};
+use crate::command::{LogDiffTarget, LogSource, SvnOp};
 use crate::local;
 use crate::types::{Event, LogKind, Reply, TaskError, TaskResult};
 
@@ -808,6 +808,24 @@ impl Runner {
         }
     }
 
+    fn cat_to_rev(&mut self, url: &str, rev: &str, out: &Path) -> Result<(), TaskError> {
+        let tag = format!("{url}@{rev}");
+        let args = vec!["cat".to_owned(), "-r".to_owned(), rev.to_owned(), tag];
+        match self.run_command(&args, None, Sink::File(out)) {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_cancelled() => Err(err),
+            Err(err) if err.message.contains("160013") || err.message.contains("E200009") => {
+                // 该版本不存在此路径（本版本新增/删除）：写空文件让左右对比继续。
+                let _ = fs::write(out, b"");
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(out);
+                Err(err)
+            }
+        }
+    }
+
     fn execute(&mut self, op: &SvnOp) -> Result<TaskResult, TaskError> {
         match op {
             SvnOp::Info { target: _ } => {
@@ -962,6 +980,76 @@ impl Runner {
                 let items = parse_list_xml(&Self::join_lines(&out.lines))
                     .map_err(|err| TaskError::parse(err.0))?;
                 Ok(TaskResult::List(items))
+            }
+            SvnOp::LogDiff { rev, target } => {
+                let (mut args, cwd) = match target {
+                    LogDiffTarget::File(url) => (
+                        vec![
+                            "diff".to_owned(),
+                            "--internal-diff".to_owned(),
+                            "-c".to_owned(),
+                            rev.clone(),
+                            url.clone(),
+                        ],
+                        None,
+                    ),
+                    LogDiffTarget::Whole { url: Some(url), .. } => (
+                        vec![
+                            "diff".to_owned(),
+                            "--internal-diff".to_owned(),
+                            "-c".to_owned(),
+                            rev.clone(),
+                            url.clone(),
+                        ],
+                        None,
+                    ),
+                    LogDiffTarget::Whole { wc: Some(wc), .. } => (
+                        vec![
+                            "diff".to_owned(),
+                            "--internal-diff".to_owned(),
+                            "-c".to_owned(),
+                            rev.clone(),
+                        ],
+                        Some(wc.as_path()),
+                    ),
+                    LogDiffTarget::Whole { .. } => {
+                        return Err(TaskError::invalid("请先指定 SVN 地址或工作副本路径"));
+                    }
+                };
+                let target_label = args
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "工作副本".to_owned());
+                let _ = &mut args;
+                self.log(
+                    LogKind::Phase,
+                    format!("生成版本差异: r{rev}（本次提交与上一版本）-> {target_label}"),
+                );
+                let out = self.run_command(&args, cwd, Sink::Bytes)?;
+                let lines = decode_diff_output(&out.raw);
+                let stats = diff_stats(&lines);
+                Ok(TaskResult::Diff { lines, stats })
+            }
+            SvnOp::MeldPair {
+                url,
+                rev,
+                left,
+                right,
+            } => {
+                let prev = rev
+                    .parse::<u64>()
+                    .map(|n| n.saturating_sub(1).to_string())
+                    .unwrap_or_else(|_| "0".to_owned());
+                self.log(
+                    LogKind::Phase,
+                    format!("生成两版内容: r{prev} -> r{rev}  {url}"),
+                );
+                self.cat_to_rev(url, &prev, left)?;
+                self.cat_to_rev(url, rev, right)?;
+                Ok(TaskResult::Pair {
+                    left: left.clone(),
+                    right: right.clone(),
+                })
             }
             SvnOp::Download {
                 url,
