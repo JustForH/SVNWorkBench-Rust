@@ -8,6 +8,7 @@ use cpui::Color;
 use cpui_test::{Harness, Role, Setup};
 use svnwb_app::WorkbenchApp;
 use svnwb_app::theme_registry::ThemeRegistry;
+use svnwb_config::ConfigStore;
 
 const MERGE: &str = "C 冲突 · 128 · src/merge.rs";
 const LOGO: &str = "! 缺失 · 128 · assets/logo.png";
@@ -263,7 +264,7 @@ fn log_panel_starts_collapsed_and_toggles_without_blocking() {
     assert!(harness.find(Role::Button, "▸ 运行日志 · 4 行").is_some());
     assert!(
         harness
-            .find(Role::Label, "SVNWorkBench 阶段 1 · 界面预览")
+            .find(Role::Label, "SVNWorkBench 阶段 2 · 核心层就绪")
             .is_none(),
         "折叠时日志正文不应出现在界面树里"
     );
@@ -272,13 +273,75 @@ fn log_panel_starts_collapsed_and_toggles_without_blocking() {
     assert!(harness.find(Role::Button, "▾ 运行日志 · 4 行").is_some());
     assert!(
         harness
-            .find(Role::Label, "SVNWorkBench 阶段 1 · 界面预览")
+            .find(Role::Label, "SVNWorkBench 阶段 2 · 核心层就绪")
             .is_some()
     );
 
     harness.click(Role::Button, "清空显示");
     assert!(harness.find(Role::Button, "▾ 运行日志 · 0 行").is_some());
     assert!(harness.find(Role::Label, "（暂无日志）").is_some());
+}
+
+#[test]
+fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "svnwb-app-ui-config-persist-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let legacy = dir.join("legacy.json");
+    let config_dir = dir.join("cfg");
+
+    // 第一次启动：配置为空 → 默认晴空、未信任证书、ask。
+    let store = ConfigStore::load_from(&config_dir, &legacy).unwrap();
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store));
+    let mut harness = harness(app);
+    assert_eq!(harness.app.theme_name(), "晴空");
+    assert_eq!(harness.app.toast_text(), None);
+
+    // 切换主题、信任证书、切换对比方式。
+    harness.click(Role::Button, "主题 · 晴空");
+    harness.click(Role::MenuItem, "暖阳");
+    harness.frame();
+    harness.settle();
+    assert_eq!(harness.app.theme_name(), "暖阳");
+
+    harness.click(Role::CheckBox, "信任自签名证书");
+    harness.frame();
+
+    // 右键改动列表行 → 对比方式 → 总是用内置窗口
+    let row = harness.get(Role::ListItem, APP_RS).center();
+    harness.move_to(row);
+    harness.frame();
+    harness.secondary_click_at(row);
+    assert!(
+        harness.find(Role::MenuItem, "用内置窗口对比").is_some(),
+        "右键应弹出改动列表菜单"
+    );
+    harness.click(Role::MenuItem, "对比方式");
+    harness.click(Role::MenuItem, "总是用内置窗口");
+    harness.frame();
+    assert_eq!(harness.app.diff_tool(), "builtin");
+
+    // 重新从磁盘读取配置。
+    let saved = ConfigStore::load_from(&config_dir, &legacy).unwrap();
+    assert_eq!(saved.settings().theme, "暖阳");
+    assert!(saved.settings().trust_server_cert);
+    assert_eq!(saved.settings().diff_tool, "builtin");
+
+    // 模拟重启：用磁盘配置重建应用。
+    let registry2 = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    let app2 =
+        WorkbenchApp::with_config(Instant::now(), None, registry2, String::new(), Some(saved));
+    let harness2 = self::harness(app2);
+    assert_eq!(harness2.app.theme_name(), "暖阳");
+    assert_eq!(harness2.app.diff_tool(), "builtin");
+    let trust = harness2.get(Role::CheckBox, "信任自签名证书");
+    assert_eq!(trust.node.toggled(), Some(cpui::accesskit::Toggled::True));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

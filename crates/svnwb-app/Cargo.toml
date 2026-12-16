@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 cpui.workspace = true
 svnwb-core.workspace = true
+svnwb-config.workspace = true
 
 [dev-dependencies]
 cpui-test = "=0.3.0"

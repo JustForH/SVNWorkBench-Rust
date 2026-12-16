@@ -1,0 +1,540 @@
+//! 类型化的 svn 操作、参数构造与输入校验。
+
+use std::path::{Path, PathBuf};
+
+/// `svn log` 的目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogSource {
+    WorkCopy(PathBuf),
+    Url(String),
+}
+
+/// 一次 svn 操作（参数在启动前由 Hub 校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SvnOp {
+    /// `svn info --xml <target>`；target 可以是工作副本路径或 URL。
+    Info { target: String },
+    /// `svn status --xml --no-ignore`（本地改动，不带 `-u`）。
+    Status { wc: PathBuf },
+    /// `svn update`（更新整个工作副本）。
+    Update { wc: PathBuf },
+    /// `svn add --force --parents <paths>`。
+    Add { wc: PathBuf, paths: Vec<String> },
+    /// 先 `svn revert --depth=empty <shallow>`，再 `--depth=infinity <deep_roots>`。
+    Revert {
+        wc: PathBuf,
+        shallow: Vec<String>,
+        deep_roots: Vec<String>,
+    },
+    /// `svn delete --force <paths>`。
+    Delete { wc: PathBuf, paths: Vec<String> },
+    /// `svn commit -m <message> [paths...]`。
+    Commit {
+        wc: PathBuf,
+        message: String,
+        paths: Vec<String>,
+    },
+    /// `svn diff --internal-diff [path]`，原始字节按实际编码解码。
+    Diff { wc: PathBuf, path: Option<String> },
+    /// `svn cat -r BASE <path>` 写入 `out`（二进制保真）。
+    Cat {
+        wc: PathBuf,
+        path: String,
+        out: PathBuf,
+    },
+    /// `svn log --xml -v -l N -r HEAD:1`，随后 `svn info --xml` 取来源与仓库根。
+    Log { source: LogSource, limit: u32 },
+    /// `svn list --xml <url>`。
+    List { url: String },
+    /// `svn export [--force] <url> <dst>`。
+    Export {
+        url: String,
+        dst: PathBuf,
+        force: bool,
+    },
+}
+
+/// `svn log` 默认条数。
+pub const DEFAULT_LOG_LIMIT: u32 = 50;
+/// `svn log` 条数上限。
+pub const MAX_LOG_LIMIT: u32 = 2000;
+
+impl SvnOp {
+    /// 日志文件名/界面使用的英文模式键。
+    pub fn mode_key(&self) -> &'static str {
+        match self {
+            Self::Info { .. } => "info",
+            Self::Status { .. } => "status",
+            Self::Update { .. } => "update",
+            Self::Add { .. } => "add",
+            Self::Revert { .. } => "revert",
+            Self::Delete { .. } => "delete",
+            Self::Commit { .. } => "commit",
+            Self::Diff { .. } => "diff",
+            Self::Cat { .. } => "cat",
+            Self::Log { .. } => "log",
+            Self::List { .. } => "list",
+            Self::Export { .. } => "export",
+        }
+    }
+
+    /// 中文模式名（与界面文案一致）。
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            Self::Info { .. } => "读取信息",
+            Self::Status { .. } => "读取状态",
+            Self::Update { .. } => "更新",
+            Self::Add { .. } => "加入版本控制",
+            Self::Revert { .. } => "恢复",
+            Self::Delete { .. } => "删除",
+            Self::Commit { .. } => "提交",
+            Self::Diff { .. } => "生成差异",
+            Self::Cat { .. } => "准备对比",
+            Self::Log { .. } => "读取提交历史",
+            Self::List { .. } => "读取目录",
+            Self::Export { .. } => "导出",
+        }
+    }
+
+    /// 日志文件名里的目标名。
+    pub fn target_name(&self) -> String {
+        let from_path = |path: &Path| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "run".to_owned())
+        };
+        let from_url = |url: &str| {
+            let trimmed = url.trim_end_matches('/');
+            let tail = trimmed.rsplit('/').next().unwrap_or("");
+            let decoded = svnwb_core::urlutil::decode_svn_url(tail);
+            if decoded.is_empty() {
+                "run".to_owned()
+            } else {
+                decoded
+            }
+        };
+        let non_empty = |value: String| {
+            if value.is_empty() {
+                "run".to_owned()
+            } else {
+                value
+            }
+        };
+        match self {
+            Self::Info { target } => {
+                if target.contains("://") {
+                    non_empty(from_url(target))
+                } else {
+                    non_empty(from_path(Path::new(target)))
+                }
+            }
+            Self::Status { wc }
+            | Self::Update { wc }
+            | Self::Add { wc, .. }
+            | Self::Revert { wc, .. }
+            | Self::Delete { wc, .. }
+            | Self::Commit { wc, .. }
+            | Self::Diff { wc, .. }
+            | Self::Cat { wc, .. } => non_empty(from_path(wc)),
+            Self::Log { source, .. } => match source {
+                LogSource::WorkCopy(wc) => non_empty(from_path(wc)),
+                LogSource::Url(url) => non_empty(from_url(url)),
+            },
+            Self::List { url } | Self::Export { url, .. } => non_empty(from_url(url)),
+        }
+    }
+
+    /// 校验输入（失败时不启动任务，直接作为状态栏警告）。
+    pub fn validate(&self) -> Result<(), String> {
+        let check_wc = |wc: &Path| -> Result<(), String> {
+            if wc.as_os_str().is_empty() {
+                return Err("请先填写工作副本路径".to_owned());
+            }
+            if !wc.is_dir() {
+                return Err(format!("工作副本目录不存在: {}", wc.display()));
+            }
+            Ok(())
+        };
+        match self {
+            Self::Info { target } => {
+                if target.trim().is_empty() {
+                    return Err("请填写 SVN 地址或工作副本路径".to_owned());
+                }
+            }
+            Self::Status { wc } | Self::Update { wc } | Self::Diff { wc, .. } => check_wc(wc)?,
+            Self::Add { wc, paths } | Self::Delete { wc, paths } => {
+                check_wc(wc)?;
+                if paths.is_empty() {
+                    return Err("请先勾选要操作的条目".to_owned());
+                }
+            }
+            Self::Revert {
+                wc,
+                shallow,
+                deep_roots,
+            } => {
+                check_wc(wc)?;
+                if shallow.is_empty() && deep_roots.is_empty() {
+                    return Err("请先勾选要恢复的条目".to_owned());
+                }
+            }
+            Self::Commit { wc, message, .. } => {
+                check_wc(wc)?;
+                if message.trim().is_empty() {
+                    return Err("请填写提交说明".to_owned());
+                }
+            }
+            Self::Cat { wc, path, out } => {
+                check_wc(wc)?;
+                if path.trim().is_empty() {
+                    return Err("请选择要对比的条目".to_owned());
+                }
+                if out.as_os_str().is_empty() {
+                    return Err("缺少对比基线的输出路径".to_owned());
+                }
+            }
+            Self::Log { source, .. } => match source {
+                LogSource::WorkCopy(wc) => check_wc(wc)?,
+                LogSource::Url(url) => {
+                    if url.trim().is_empty() {
+                        return Err("请先指定 SVN 地址或工作副本路径".to_owned());
+                    }
+                }
+            },
+            Self::List { url } => {
+                if url.trim().is_empty() {
+                    return Err("请填写 SVN 地址".to_owned());
+                }
+            }
+            Self::Export { url, dst, .. } => {
+                if url.trim().is_empty() {
+                    return Err("请先选择要导出的目录或文件".to_owned());
+                }
+                if dst.as_os_str().is_empty() {
+                    return Err("请选择导出到的本地文件夹".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 单条 svn 命令的基础参数（不含 "svn"、证书、凭据；Revert 在 Runner 里拆成两条）。
+    pub fn base_args(&self) -> Vec<String> {
+        match self {
+            Self::Info { target } => s(&["info", "--xml", target]),
+            Self::Status { .. } => s(&["status", "--xml", "--no-ignore"]),
+            Self::Update { .. } => s(&["update"]),
+            Self::Add { paths, .. } => {
+                let mut args = s(&["add", "--force", "--parents"]);
+                args.extend(paths.iter().cloned());
+                args
+            }
+            Self::Revert { .. } => Vec::new(),
+            Self::Delete { paths, .. } => {
+                let mut args = s(&["delete", "--force"]);
+                args.extend(paths.iter().cloned());
+                args
+            }
+            Self::Commit { message, paths, .. } => {
+                let mut args = s(&["commit", "-m", message]);
+                args.extend(paths.iter().cloned());
+                args
+            }
+            Self::Diff { path, .. } => {
+                let mut args = s(&["diff", "--internal-diff"]);
+                if let Some(path) = path.as_ref().filter(|p| !p.trim().is_empty()) {
+                    args.push(path.clone());
+                }
+                args
+            }
+            Self::Cat { path, .. } => s(&["cat", "-r", "BASE", path]),
+            Self::Log { source, limit } => {
+                let limit = if *limit == 0 {
+                    DEFAULT_LOG_LIMIT
+                } else {
+                    (*limit).clamp(1, MAX_LOG_LIMIT)
+                };
+                let mut args = s(&[
+                    "log",
+                    "--xml",
+                    "-v",
+                    "-l",
+                    &limit.to_string(),
+                    "-r",
+                    "HEAD:1",
+                ]);
+                if let LogSource::Url(url) = source {
+                    args.push(url.clone());
+                }
+                args
+            }
+            Self::List { url } => s(&["list", "--xml", url]),
+            Self::Export { url, dst, force } => {
+                let mut args = s(&["export"]);
+                if *force {
+                    args.push("--force".to_owned());
+                }
+                args.push(url.clone());
+                args.push(dst.to_string_lossy().into_owned());
+                args
+            }
+        }
+    }
+
+    /// 命令工作目录。
+    pub fn cwd(&self) -> Option<&Path> {
+        match self {
+            Self::Info { .. } | Self::List { .. } | Self::Export { .. } => None,
+            Self::Status { wc }
+            | Self::Update { wc }
+            | Self::Add { wc, .. }
+            | Self::Revert { wc, .. }
+            | Self::Delete { wc, .. }
+            | Self::Commit { wc, .. }
+            | Self::Diff { wc, .. }
+            | Self::Cat { wc, .. } => Some(wc.as_path()),
+            Self::Log { source, .. } => match source {
+                LogSource::WorkCopy(wc) => Some(wc.as_path()),
+                LogSource::Url(_) => None,
+            },
+        }
+    }
+}
+
+fn s(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_wc() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[test]
+    fn status_and_add_delete_arguments() {
+        let wc = temp_wc();
+        let status = SvnOp::Status { wc: wc.clone() };
+        assert_eq!(status.base_args(), vec!["status", "--xml", "--no-ignore"]);
+        assert_eq!(status.cwd(), Some(wc.as_path()));
+        assert_eq!(status.mode_key(), "status");
+        assert_eq!(status.mode_label(), "读取状态");
+
+        let add = SvnOp::Add {
+            wc: wc.clone(),
+            paths: vec!["a.c".into(), "docs".into()],
+        };
+        assert_eq!(
+            add.base_args(),
+            vec!["add", "--force", "--parents", "a.c", "docs"]
+        );
+        let delete = SvnOp::Delete {
+            wc,
+            paths: vec!["x.txt".into()],
+        };
+        assert_eq!(delete.base_args(), vec!["delete", "--force", "x.txt"]);
+    }
+
+    #[test]
+    fn commit_and_diff_arguments() {
+        let wc = temp_wc();
+        let commit = SvnOp::Commit {
+            wc: wc.clone(),
+            message: "修复 问题".into(),
+            paths: vec!["src/a.c".into()],
+        };
+        assert_eq!(
+            commit.base_args(),
+            vec!["commit", "-m", "修复 问题", "src/a.c"]
+        );
+        let diff_all = SvnOp::Diff {
+            wc: wc.clone(),
+            path: None,
+        };
+        assert_eq!(diff_all.base_args(), vec!["diff", "--internal-diff"]);
+        let diff_one = SvnOp::Diff {
+            wc,
+            path: Some("src/a.c".into()),
+        };
+        assert_eq!(
+            diff_one.base_args(),
+            vec!["diff", "--internal-diff", "src/a.c"]
+        );
+    }
+
+    #[test]
+    fn log_arguments_force_head_to_first_and_clamp_limit() {
+        let wc = temp_wc();
+        let op = SvnOp::Log {
+            source: LogSource::WorkCopy(wc.clone()),
+            limit: 50,
+        };
+        assert_eq!(
+            op.base_args(),
+            vec!["log", "--xml", "-v", "-l", "50", "-r", "HEAD:1"]
+        );
+        assert_eq!(op.cwd(), Some(wc.as_path()));
+
+        let op = SvnOp::Log {
+            source: LogSource::Url("https://x/repo/trunk".into()),
+            limit: 0,
+        };
+        assert_eq!(
+            op.base_args(),
+            vec![
+                "log",
+                "--xml",
+                "-v",
+                "-l",
+                "50",
+                "-r",
+                "HEAD:1",
+                "https://x/repo/trunk"
+            ]
+        );
+        assert_eq!(op.cwd(), None);
+
+        let op = SvnOp::Log {
+            source: LogSource::Url("https://x/repo".into()),
+            limit: 99999,
+        };
+        assert!(op.base_args().contains(&"2000".to_owned()));
+    }
+
+    #[test]
+    fn info_list_cat_export_arguments() {
+        let wc = temp_wc();
+        assert_eq!(
+            SvnOp::Info {
+                target: "https://x/repo".into()
+            }
+            .base_args(),
+            vec!["info", "--xml", "https://x/repo"]
+        );
+        assert_eq!(
+            SvnOp::List {
+                url: "https://x/repo/trunk".into()
+            }
+            .base_args(),
+            vec!["list", "--xml", "https://x/repo/trunk"]
+        );
+        assert_eq!(
+            SvnOp::Cat {
+                wc: wc.clone(),
+                path: "a.txt".into(),
+                out: "/tmp/out".into()
+            }
+            .base_args(),
+            vec!["cat", "-r", "BASE", "a.txt"]
+        );
+        assert_eq!(
+            SvnOp::Export {
+                url: "https://x/repo/trunk".into(),
+                dst: "/tmp/exp".into(),
+                force: true
+            }
+            .base_args(),
+            vec!["export", "--force", "https://x/repo/trunk", "/tmp/exp"]
+        );
+        let no_force = SvnOp::Export {
+            url: "u".into(),
+            dst: "d".into(),
+            force: false,
+        };
+        assert_eq!(no_force.base_args(), vec!["export", "u", "d"]);
+    }
+
+    #[test]
+    fn validation_rejects_empty_and_missing_inputs() {
+        let wc = std::env::temp_dir();
+        assert!(SvnOp::Status { wc: wc.clone() }.validate().is_ok());
+        assert!(SvnOp::Status { wc: PathBuf::new() }.validate().is_err());
+        assert!(
+            SvnOp::Status {
+                wc: "/definitely/not/here".into()
+            }
+            .validate()
+            .unwrap_err()
+            .contains("工作副本目录不存在")
+        );
+        assert_eq!(
+            SvnOp::Add {
+                wc: wc.clone(),
+                paths: vec![]
+            }
+            .validate()
+            .unwrap_err(),
+            "请先勾选要操作的条目"
+        );
+        assert_eq!(
+            SvnOp::Revert {
+                wc: wc.clone(),
+                shallow: vec![],
+                deep_roots: vec![]
+            }
+            .validate()
+            .unwrap_err(),
+            "请先勾选要恢复的条目"
+        );
+        assert_eq!(
+            SvnOp::Commit {
+                wc,
+                message: "  ".into(),
+                paths: vec![]
+            }
+            .validate()
+            .unwrap_err(),
+            "请填写提交说明"
+        );
+        assert_eq!(
+            SvnOp::List { url: " ".into() }.validate().unwrap_err(),
+            "请填写 SVN 地址"
+        );
+        assert!(SvnOp::Info { target: "".into() }.validate().is_err());
+        assert!(
+            SvnOp::Cat {
+                wc: std::env::temp_dir(),
+                path: "a".into(),
+                out: PathBuf::new()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn target_names_for_logs() {
+        assert_eq!(
+            SvnOp::Status {
+                wc: "/home/u/project".into()
+            }
+            .target_name(),
+            "project"
+        );
+        assert_eq!(
+            SvnOp::List {
+                url: "https://x/svn/%E4%B8%AD%E6%96%87/".into()
+            }
+            .target_name(),
+            "中文"
+        );
+        assert_eq!(
+            SvnOp::Info {
+                target: "/home/u/wc".into()
+            }
+            .target_name(),
+            "wc"
+        );
+        assert_eq!(SvnOp::Update { wc: "/".into() }.target_name(), "run");
+        assert_eq!(
+            SvnOp::Log {
+                source: LogSource::Url("https://x/repo/".into()),
+                limit: 1
+            }
+            .target_name(),
+            "repo"
+        );
+    }
+}

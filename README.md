@@ -2,112 +2,114 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），视觉目标对齐 Winc 的扁平、克制、清晰的质感；功能复刻 TortoiseSVN 核心工作流。
 
-> **当前进度：阶段 1（骨架与 UI 基础）已完成。** 改动列表目前是**示例数据**，还没有调用 `svn`；真实 SVN 命令层将在阶段 2 接入。技术选型见 [`docs/stage-0-tech-selection.md`](docs/stage-0-tech-selection.md)，阶段 1 验证记录见 [`docs/stage-1-report.md`](docs/stage-1-report.md)。
+> **当前进度：阶段 2（核心 SVN 层与配置存储）已完成。** 主界面仍是界面预览，改动列表为**示例数据**；真实 `svn info/status/提交/还原/…` 命令层、任务调度、凭据/证书重试与配置持久化已经就绪，阶段 3 接入主界面。
+>
+> 文档：[阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1 报告](docs/stage-1-report.md) · [阶段 2 报告](docs/stage-2-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
-## 阶段 1 已实现
+## 已实现
 
-- 基于 CPUI 0.3.0 的 Linux 原生窗口（X11 实测 + 虚拟 KWin Wayland 实测）
-- 10 套内置主题（色值与派生算法逐项对齐原版）+ JSON 自定义主题，运行时即时切换、不重建状态、不丢输入/选区/勾选
-- 扁平化主题令牌：1px 细边框、`control_height = 32`、小圆角、无立体浮雕、状态色保持语义（修改蓝/新增绿/删除红/冲突橙）
-- 中文界面、等宽字体栈（Noto Sans Mono CJK SC 等）、状态栏常驻结果、默认折叠的运行日志
-- 基础控件：按钮、单行输入框、复选框、下拉菜单、确认对话框、文件/目录选择对话框、toast 提示
-- 自绘 `ChangeList`：虚拟列表、状态着色、独立勾选框命中区、**行选择与勾选完全分离**、Ctrl/Shift 多选、空格批量勾选、键盘移动、右键菜单
-- 提交确认框演示（空勾选/空说明拦截，取消/Esc 关闭）
-- 无窗口测试（`cpui-test` 0.3.0）覆盖选择/勾选、主题切换保持状态、连续切换、JSON 自定义主题、确认框
+### 阶段 2：核心 SVN 层与配置
 
-### 界面截图
+- `svnwb-core`：`status/info/log/list` XML 解析、仓库集合根索引解析、排除规则与顶层化算法、提交版本号中英文解析、UTF-8/GB18030/Big5/Shift-JIS/EUC-KR/Latin-1 与 UTF-16/UTF-32 编码识别、差异正文按文件段解码、`cat` 展示截断、`svn.simple` 凭据解析与同源匹配、还原计划（单节点 vs 整棵子树）。
+- `svnwb-config`：`_settings.json` 原子读写、旧版 `configs/_settings.json` 一次性迁移、字段规范化、自定义主题名保留、最近地址管理。
+- `svnwb-svn`：类型化 `SvnOp`（info/status/update/add/revert/delete/commit/diff/cat/log/list/export）、统一装饰（`--non-interactive`、证书、凭据、记住密码的 `servers:global:store-plaintext-passwords=yes`）、密码打码、取消、认证/证书重试（最多 3 次，探测 `--trust-server-cert-failures` 并支持旧版 `--trust-server-cert`）、单任务 Hub（Busy 拒绝并发）、线程事件通道与运行日志落盘。
+- 主界面：`_settings.json` 持久化主题、对比方式、信任证书选项，重启自动恢复；修复右键菜单跨帧保持；兼容 `SVNWB_THEME` 调试覆盖与启动参数工作副本目录。
 
-| 晴空（默认） | 樱雾（JSON 自定义） | 深海夜（JSON 自定义 · 暗色） |
+### 阶段 1：骨架与 UI 基础
+
+- CPUI 0.3.0 原生窗口（X11 实测 + KWin 虚拟 Wayland 实测），冷启动首帧（release、缓存已热）约 133–186 ms（X11）。
+- 10 套内置皮肤（色值与派生算法逐项对齐原版）+ JSON 自定义主题；运行时即时切换，不丢输入/选区/勾选。
+- 基础控件：按钮、输入框、复选框、下拉菜单、窗口内模态确认框、目录选择、toast/状态栏、默认折叠日志。
+- 自绘 `ChangeList`：虚拟列表、状态着色、独立勾选命中区、选择与勾选完全分离、Ctrl/Shift 多选、空格批量勾选、键盘导航、右键菜单。
+
+### 截图
+
+| 晴空（阶段 1 界面） | 樱雾（JSON 自定义） | 深海夜（JSON 暗色） |
 |---|---|---|
 | ![晴空](docs/images/stage1-clear.png) | ![樱雾](docs/images/stage1-sakura.png) | ![深海夜](docs/images/stage1-ocean.png) |
 
+![阶段 2：配置持久化与右键菜单](docs/images/stage2-context.png)
+
 ## 运行
 
-环境要求：Linux x86_64（或 ARM64）、glibc ≥ 2.28、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）。
+环境要求：Linux x86_64（或 ARM64）、glibc ≥ 2.28、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行（测试还需 `svnadmin`）。
 
 ```bash
-# 首次构建（依赖较多，需几分钟）
 cargo run -p svnwb --bin svnworkbench
-
-# 或先构建再运行
-cargo build -p svnwb
-./target/debug/svnworkbench
-
-# 带工作副本目录参数（阶段 1 只填入输入框）
+cargo build -p svnwb && ./target/debug/svnworkbench
 ./target/debug/svnworkbench /path/to/wc
 ```
-
-首次运行需要能访问 crates.io 拉取依赖。常用参数与环境变量：
 
 | 变量 | 说明 |
 |---|---|
 | `SVNWB_CONFIG_DIR` | 覆盖配置目录（默认 `$XDG_CONFIG_HOME/SVNWorkBench` 或 `~/.config/SVNWorkBench`） |
-| `SVNWB_THEME` | 启动时使用的主题名（内置或自定义，例如 `深空`） |
-| `SVNWB_TRACE_STARTUP` | 设为任意值时在标准错误输出去首帧耗时 `SVNWB_FIRST_FRAME_MS=…` |
+| `SVNWB_LEGACY_SETTINGS` | 覆盖旧配置迁移源（默认可执行文件旁 `configs/_settings.json`） |
+| `SVNWB_LOG_DIR` | 覆盖运行日志目录（默认 `/tmp/SVNWorkBench-<user>/logs/`） |
+| `SVNWB_SUBVERSION_DIR` | 覆盖 `.subversion` 根目录（凭据缓存解析用） |
+| `SVNWB_THEME` | 启动时临时指定主题名（调试/演示） |
+| `SVNWB_TRACE_STARTUP` | 输出首帧/首次 update 耗时打点 |
 
-## 自定义 JSON 主题
+## 配置与自定义主题
 
-把主题文件放进 `~/.config/SVNWorkBench/themes/*.json`（或 `$SVNWB_CONFIG_DIR/themes/`），在界面右上角 **主题** 菜单点击“重新加载自定义主题”即可看到。
+配置保存在 `~/.config/SVNWorkBench/_settings.json`（尊重 `XDG_CONFIG_HOME`）：
 
-示例见 [`examples/themes/sakura.json`](examples/themes/sakura.json)（浅色）与 [`examples/themes/ocean-night.json`](examples/themes/ocean-night.json)（暗色）：
+```json
+{
+  "svn_url": "",
+  "dst": "",
+  "excludes": [],
+  "trust_server_cert": false,
+  "diff_tool": "ask",
+  "theme": "晴空",
+  "recent_repo_urls": [],
+  "migrated": true
+}
+```
+
+自定义主题放进 `~/.config/SVNWorkBench/themes/*.json`（运行示例见 `examples/themes/`）：
 
 ```bash
 mkdir -p ~/.config/SVNWorkBench/themes
 cp examples/themes/*.json ~/.config/SVNWorkBench/themes/
 ```
 
-```json
-{
-  "name": "樱雾",
-  "bg": "#FBF4F6",
-  "panel": "#FFFFFF",
-  "primary": "#D6557A",
-  "primary_active": "#B94466",
-  "accent": "#7C6FD6",
-  "text": "#2B1B22",
-  "text_dim": "#8A7079",
-  "border": "#EAD5DC"
-}
-```
-
-规则：8 个颜色键必填且必须是 `#RRGGBB`；`name` 不能与内置主题重名、最长 32 字符；单文件不超过 64 KiB；明暗属性由 `panel` 亮度自动推断。坏文件会在菜单里提示数量，原因写入日志，不影响其他主题。
+规则：8 个颜色键必填且为 `#RRGGBB`；`name` 不与内置主题重名、最长 32 字符；单文件 ≤ 64 KiB；明暗由 `panel` 亮度推断。
 
 ## 测试与检查
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
-阶段 1 的无窗口 UI 测试在 `crates/svnwb-app/tests/ui_stage1.rs`，核心逻辑（主题、JSON 主题、状态模型、改动列表状态机、路径）单测在 `crates/svnwb-core`。
+当前 **134 项测试**：core 84、config 9、svn 单元 12、假 svn 集成 6、真实 `svn`/`svnadmin` 集成 5、app 单元 10、无窗口 UI 8。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 
 ```text
 .
 ├── crates/
-│   ├── svnwb-core/     纯逻辑：主题色板/对比度、JSON 主题校验、状态模型、改动列表状态机、路径
-│   ├── svnwb-app/      CPUI 应用：主题令牌映射、主题注册表、自绘改动列表、主窗口
+│   ├── svnwb-core/     纯逻辑：主题/JSON 主题、状态模型、改动列表状态机、XML/编码/URL/凭据/还原计划
+│   ├── svnwb-config/   _settings.json、旧配置迁移、原子写入
+│   ├── svnwb-svn/      SvnOp 参数与校验、Runner 执行/重试/日志、单任务 Hub、事件/结果类型
+│   ├── svnwb-app/      CPUI 应用：主题映射/注册表、自绘改动列表、主窗口（预览）
 │   └── svnwb/          可执行入口（二进制名 svnworkbench）
-├── docs/               阶段报告与截图
-├── examples/themes/    可复制的 JSON 自定义主题示例
-├── .github/workflows/  CI（x86_64 + ARM64 测试、X11 + Wayland 冒烟）
-└── scripts/            （阶段 6 起）打包与基线校验脚本
+├── docs/               各阶段报告、测试迁移映射、截图
+├── examples/themes/    JSON 自定义主题示例
+└── .github/workflows/  CI：x86_64 + ARM64 测试、X11/Wayland 冒烟
 ```
-
-依赖方向：`svnwb-core` ← `svnwb-app` ← `svnwb`。后续阶段新增 `svnwb-config`、`svnwb-svn`。
 
 ## 路线图
 
 - [x] 阶段 0：调研与决策（[报告](docs/stage-0-tech-selection.md)）
-- [x] 阶段 1：骨架与 UI 基础
-- [ ] 阶段 2：核心 SVN 层（命令封装、XML/编码解析、任务调度、配置、凭据）
-- [ ] 阶段 3：主工作副本页（真实改动列表、提交/还原/添加/删除/刷新）
-- [ ] 阶段 4：仓库浏览器与检出/更新（懒加载树、集合根索引、set-depth、导出、查看内容）
-- [ ] 阶段 5：差异与提交历史（内置差异、编码、meld、版本对比）
-- [ ] 阶段 6：凭据/证书、完整 343 项回归测试迁移、AppImage 与 .deb 打包
+- [x] 阶段 1：骨架与 UI 基础（[报告](docs/stage-1-report.md)）
+- [x] 阶段 2：核心 SVN 层与配置存储（[报告](docs/stage-2-report.md)）
+- [ ] 阶段 3：主工作副本页（真实 info/status、提交/还原/添加/删除/更新、认证/证书弹窗、日志/状态事件接入）
+- [ ] 阶段 4：仓库浏览器与检出/更新（懒加载树、集合根 HTTP 索引、逐层 set-depth、导出、查看内容）
+- [ ] 阶段 5：差异与提交历史（内置差异视图、编码、meld、版本对比）
+- [ ] 阶段 6：凭据管理、343 项回归测试逐条映射补齐、AppImage 与 .deb 打包、ARM64/Wayland CI 验证
 
 ## 许可证
 
-MIT，见 [`LICENSE`](LICENSE)。原 SVNWorkBench 版权归 JustForH 所有；界面依赖 CPUI（Apache-2.0），发行时随附第三方许可与 NOTICE。SVNWorkBench 名称与图标沿用原项目（MIT）。
+MIT，见 [`LICENSE`](LICENSE)。原 SVNWorkBench 版权归 JustForH 所有；界面依赖 CPUI（Apache-2.0），发行时随附第三方许可与 NOTICE。

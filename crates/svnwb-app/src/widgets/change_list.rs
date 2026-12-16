@@ -49,6 +49,8 @@ pub struct ChangeListFrame {
     pub double_clicked: Option<usize>,
     /// 右键点击行及其响应（用于挂载上下文菜单）。
     pub secondary: Option<(usize, Response)>,
+    /// 当前挂载上下文菜单那一行的本帧最新响应（不含过期的右键状态）。
+    pub context_response: Option<Response>,
 }
 
 fn fit_text(p: &cpui::Painter<'_>, font: Font, text: &str, max_width: f32) -> String {
@@ -142,11 +144,20 @@ fn draw_row(
 }
 
 /// 绘制改动列表；调用方在返回后把交互结果应用到 [`ChangeListState`]。
-pub fn show(ui: &mut Ui<'_>, state: &ChangeListState, palette: &Palette) -> ChangeListFrame {
+///
+/// `context_row` 是当前挂着上下文菜单的行；每帧把该行的最新响应放入
+/// [`ChangeListFrame::context_response`]，供菜单在后续帧继续声明。
+pub fn show(
+    ui: &mut Ui<'_>,
+    state: &ChangeListState,
+    palette: &Palette,
+    context_row: Option<usize>,
+) -> ChangeListFrame {
     let mut hovered = None;
     let mut clicked = None;
     let mut double_clicked = None;
     let mut secondary = None;
+    let mut context_response = None;
     let pointer = ui.pointer();
     let command = ui.input().command;
     let shift = ui.input().shift;
@@ -174,6 +185,9 @@ pub fn show(ui: &mut Ui<'_>, state: &ChangeListState, palette: &Palette) -> Chan
                 .aria_description(if is_checked { "已勾选" } else { "未勾选" })
                 .paint(|p| draw_row(p, palette, entry, selected, is_checked));
 
+            if context_row == Some(row) {
+                context_response = Some(response);
+            }
             if response.hovered() {
                 hovered = Some(row);
             }
@@ -204,5 +218,6 @@ pub fn show(ui: &mut Ui<'_>, state: &ChangeListState, palette: &Palette) -> Chan
         clicked,
         double_clicked,
         secondary,
+        context_response,
     }
 }

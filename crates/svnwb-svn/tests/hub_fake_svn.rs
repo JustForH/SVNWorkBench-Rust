@@ -1,0 +1,346 @@
+//! 阶段 2 集成测试：用可注入的假 `svn` 脚本验证凭据/证书重试、取消、Busy 与缺失命令。
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use svnwb_svn::{Event, Hub, HubOptions, Reply, StartError, SvnOp, TaskErrorKind, TaskResult};
+
+const INFO_XML: &str = r#"<?xml version="1.0"?>
+<info><entry kind="dir" path="." revision="1"><url>https://example.com/svn/repo</url><repository><root>https://example.com/svn/repo</root></repository></entry></info>"#;
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+fn hub_for(tmp: &Path, script: &Path) -> Hub {
+    Hub::new(HubOptions {
+        trust_server_cert: false,
+        log_dir: tmp.join("logs"),
+        svn_bin: script.display().to_string(),
+    })
+}
+
+fn recv_until_done(
+    hub: &mut Hub,
+    deadline: Duration,
+    mut on_event: impl FnMut(&mut Hub, &Event),
+) -> (Result<TaskResult, svnwb_svn::TaskError>, PathBuf) {
+    let end = Instant::now() + deadline;
+    loop {
+        assert!(Instant::now() < end, "timed out waiting for Done");
+        match hub.recv_timeout(Duration::from_millis(100)) {
+            Ok(Event::Done {
+                result, log_path, ..
+            }) => return (result, log_path),
+            Ok(event) => on_event(hub, &event),
+            Err(_) => continue,
+        }
+    }
+}
+
+fn auth_script(dir: &Path, tag: &str) -> (PathBuf, PathBuf) {
+    let args_log = dir.join(format!("args-{tag}.log"));
+    let script = write_script(
+        dir,
+        &format!("svn-auth-{tag}"),
+        &format!(
+            r#"LOG='{log}'
+printf '%s\n' "$@" >> "$LOG"
+if [ "$1" = "help" ]; then exit 0; fi
+case " $* " in
+  *" --username alice "*"--password secret "*) ;;
+  *) printf 'svn: E170001: Authentication error\n' >&2; exit 1 ;;
+esac
+cat <<'XML'
+{xml}
+XML"#,
+            log = args_log.display(),
+            xml = INFO_XML
+        ),
+    );
+    (script, args_log)
+}
+
+#[test]
+fn auth_retry_prompts_and_masks_password_in_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (script, args_log) = auth_script(tmp.path(), "nocache");
+    let mut hub = hub_for(tmp.path(), &script);
+
+    let run_id = hub
+        .start(SvnOp::Info {
+            target: "https://example.com/svn/repo".into(),
+        })
+        .unwrap();
+    let mut asked = 0;
+    let (result, log_path) = recv_until_done(&mut hub, Duration::from_secs(5), |hub, event| {
+        if let Event::AskAuth {
+            run_id: id,
+            message,
+        } = event
+        {
+            assert_eq!(*id, run_id);
+            assert!(message.contains("E170001"), "{message}");
+            asked += 1;
+            assert!(hub.respond(Reply::Auth {
+                username: "alice".into(),
+                password: "secret".into(),
+                remember: false,
+            }));
+        }
+    });
+    assert_eq!(asked, 1);
+    match result {
+        Ok(TaskResult::Info(info)) => assert_eq!(info.url, "https://example.com/svn/repo"),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("--password ******"), "{log}");
+    assert!(!log.contains("secret"), "password leaked into log:\n{log}");
+    assert!(log.contains("--no-auth-cache"), "{log}");
+    assert!(log.contains("# 第 2 次重试"), "{log}");
+    assert!(log.contains("--non-interactive"), "{log}");
+
+    let args = fs::read_to_string(&args_log).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert!(args.contains(&"--username") && args.contains(&"alice"));
+    assert!(args.contains(&"--password") && args.contains(&"secret"));
+    assert!(args.contains(&"--no-auth-cache"));
+    assert!(!args.contains(&"servers:global:store-plaintext-passwords=yes"));
+}
+
+#[test]
+fn auth_remember_uses_plaintext_config_option_and_can_be_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (script, args_log) = auth_script(tmp.path(), "remember");
+    let mut hub = hub_for(tmp.path(), &script);
+
+    hub.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let (result, log_path) = recv_until_done(&mut hub, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskAuth { .. }) {
+            assert!(hub.respond(Reply::Auth {
+                username: "alice".into(),
+                password: "secret".into(),
+                remember: true,
+            }));
+        }
+    });
+    assert!(matches!(result, Ok(TaskResult::Info(_))));
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("--config-option servers:global:store-plaintext-passwords=yes"),
+        "{log}"
+    );
+    assert!(!log.contains("--no-auth-cache"), "{log}");
+    assert!(!log.contains("secret"), "{log}");
+    let args = fs::read_to_string(&args_log).unwrap();
+    assert!(args.contains("servers:global:store-plaintext-passwords=yes"));
+    assert!(!args.contains("--no-auth-cache"));
+
+    // 拒绝认证弹窗（取消）→ 任务取消，不会无限重试。
+    let run_id = hub
+        .start(SvnOp::Info {
+            target: "https://example.com/svn/repo".into(),
+        })
+        .unwrap();
+    let mut cancelled_asks = 0;
+    let (result, _) = recv_until_done(&mut hub, Duration::from_secs(5), |hub, event| {
+        if let Event::AskAuth { run_id: id, .. } = event {
+            assert_eq!(*id, run_id);
+            cancelled_asks += 1;
+            assert!(hub.respond(Reply::Cancel));
+        }
+    });
+    assert_eq!(cancelled_asks, 1);
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, TaskErrorKind::Cancelled);
+}
+
+fn cert_script(dir: &Path) -> (PathBuf, PathBuf) {
+    let args_log = dir.join("args-cert.log");
+    let script = write_script(
+        dir,
+        "svn-cert",
+        &format!(
+            r#"LOG='{log}'
+printf '%s\n' "$@" >> "$LOG"
+if [ "$1" = "help" ]; then
+  printf '  --trust-server-cert-failures=unknown-ca,cn-mismatch,expired,not-yet-valid,other\n'
+  exit 0
+fi
+case " $* " in
+  *" --trust-server-cert-failures="*) ;;
+  *) printf 'svn: E230001: Server SSL certificate verification failed\n' >&2; exit 1 ;;
+esac
+cat <<'XML'
+{xml}
+XML"#,
+            log = args_log.display(),
+            xml = INFO_XML
+        ),
+    );
+    (script, args_log)
+}
+
+#[test]
+fn cert_retry_detects_new_flag_and_trusts_or_cancels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (script, _args_log) = cert_script(tmp.path());
+    let mut hub = hub_for(tmp.path(), &script);
+
+    hub.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let mut asked = 0;
+    let (result, log_path) = recv_until_done(&mut hub, Duration::from_secs(5), |hub, event| {
+        if let Event::AskCert { message, .. } = event {
+            assert!(message.contains("E230001"), "{message}");
+            asked += 1;
+            assert!(hub.respond(Reply::Cert { accept: true }));
+        }
+    });
+    assert_eq!(asked, 1);
+    assert!(matches!(result, Ok(TaskResult::Info(_))));
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains(
+            "--trust-server-cert-failures=unknown-ca,cn-mismatch,expired,not-yet-valid,other"
+        ),
+        "{log}"
+    );
+
+    // 证书弹窗拒绝 → 取消，不再重试。
+    hub.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let mut asked = 0;
+    let (result, _) = recv_until_done(&mut hub, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskCert { .. }) {
+            asked += 1;
+            assert!(hub.respond(Reply::Cert { accept: false }));
+        }
+    });
+    assert_eq!(asked, 1);
+    assert_eq!(result.unwrap_err().kind, TaskErrorKind::Cancelled);
+}
+
+#[test]
+fn cert_retry_falls_back_to_old_trust_server_cert_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_script(
+        tmp.path(),
+        "svn-cert-old",
+        &format!(
+            r#"if [ "$1" = "help" ]; then echo "  --trust-server-cert"; exit 0; fi
+case " $* " in
+  *" --trust-server-cert "*) ;;
+  *) printf 'svn: E230001: certificate verification failed\n' >&2; exit 1 ;;
+esac
+cat <<'XML'
+{xml}
+XML"#,
+            xml = INFO_XML
+        ),
+    );
+    let mut hub = hub_for(tmp.path(), &script);
+    hub.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let (result, log_path) = recv_until_done(&mut hub, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskCert { .. }) {
+            assert!(hub.respond(Reply::Cert { accept: true }));
+        }
+    });
+    assert!(matches!(result, Ok(TaskResult::Info(_))));
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("--trust-server-cert --non-interactive"),
+        "{log}"
+    );
+    assert!(!log.contains("--trust-server-cert-failures="), "{log}");
+}
+
+#[test]
+fn cancel_kills_task_and_busy_rejects_concurrent_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("started");
+    let script = write_script(
+        tmp.path(),
+        "svn-sleep",
+        &format!(
+            r#"if [ "$1" = "help" ]; then exit 0; fi
+echo started > '{marker}'
+exec sleep 30"#,
+            marker = marker.display()
+        ),
+    );
+    let mut hub = hub_for(tmp.path(), &script);
+    let run_id = hub
+        .start(SvnOp::Info {
+            target: "https://example.com/svn/repo".into(),
+        })
+        .unwrap();
+    assert_eq!(run_id, 1);
+
+    // 等假脚本真正跑起来
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "fake svn did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(hub.is_busy());
+    let err = hub
+        .start(SvnOp::List {
+            url: "https://example.com/svn/repo".into(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, StartError::Busy(_)));
+    assert_eq!(err.to_string(), "已有任务在运行，请先等待完成或取消");
+
+    hub.cancel();
+    let started = Instant::now();
+    let (result, log_path) = recv_until_done(&mut hub, Duration::from_secs(5), |_, _| {});
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "cancel took too long"
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, TaskErrorKind::Cancelled);
+    assert_eq!(err.message, "任务已取消");
+    assert!(!hub.is_busy());
+    // 被取消的 svn 输出不包含成功日志
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("# 目标: repo  模式: info"), "{log}");
+}
+
+#[test]
+fn missing_svn_binary_reports_spawn_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut hub = Hub::new(HubOptions {
+        trust_server_cert: false,
+        log_dir: tmp.path().join("logs"),
+        svn_bin: "/nonexistent/svnwb-fake-svn".into(),
+    });
+    hub.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let (result, _) = recv_until_done(&mut hub, Duration::from_secs(3), |_, _| {});
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, TaskErrorKind::Spawn);
+    assert!(err.message.contains("未找到 svn 命令"), "{}", err.message);
+}

@@ -9,6 +9,7 @@ use cpui::{
     Align, App, Color, FileDialog, FileDialogOutcome, IconName, Key, Locale, Options, Response,
     Shortcut, Style, Theme, Ui,
 };
+use svnwb_config::ConfigStore;
 use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::paths::APP_NAME;
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
@@ -71,6 +72,22 @@ impl DiffMode {
             Self::Builtin => "内置窗口",
         }
     }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Meld => "meld",
+            Self::Builtin => "builtin",
+        }
+    }
+
+    fn from_key(value: &str) -> Self {
+        match value {
+            "meld" => Self::Meld,
+            "builtin" => Self::Builtin,
+            _ => Self::Ask,
+        }
+    }
 }
 
 enum ThemeAction {
@@ -86,6 +103,7 @@ pub struct WorkbenchApp {
     first_frame_seen: bool,
     first_update_seen: bool,
 
+    config: Option<ConfigStore>,
     registry: ThemeRegistry,
     theme_name: String,
     pending_theme: Option<ThemeAction>,
@@ -98,6 +116,8 @@ pub struct WorkbenchApp {
 
     changes: ChangeListState,
     last_list_response: Option<Response>,
+    context_row: Option<usize>,
+    context_target: Option<Response>,
     diff_mode: DiffMode,
     commit_dialog_open: bool,
 
@@ -108,30 +128,68 @@ pub struct WorkbenchApp {
 }
 
 impl WorkbenchApp {
-    /// 创建应用。`initial_wc` 是命令行传入的工作副本目录（阶段 1 只填入输入框）。
+    /// 创建应用：加载配置与自定义主题；命令行传入的工作副本目录优先于配置。
     pub fn new(started_at: Instant, initial_wc: Option<String>) -> Self {
         let registry = ThemeRegistry::load();
-        let requested = std::env::var("SVNWB_THEME").unwrap_or_default();
-        let theme_name = if registry.contains(&requested) {
-            requested
-        } else {
-            THEME_DEFAULT.to_owned()
+        let (config, load_error) = match ConfigStore::try_load() {
+            Ok(store) => (Some(store), None),
+            Err(err) => (None, Some(err.to_string())),
         };
-        Self::with_registry(started_at, initial_wc, registry, theme_name)
+        let env_theme = std::env::var("SVNWB_THEME").unwrap_or_default();
+        let requested = if registry.contains(&env_theme) {
+            env_theme
+        } else {
+            config
+                .as_ref()
+                .map(|store| store.settings().theme.clone())
+                .unwrap_or_default()
+        };
+        let mut app = Self::with_config(started_at, initial_wc, registry, requested, config);
+        if let Some(err) = load_error {
+            app.append_log(LogKind::Warn, format!("读取配置失败，使用默认值: {err}"));
+        }
+        app
     }
 
-    /// 用指定主题注册表与初始主题创建应用（测试与嵌入式使用；未知主题回退“晴空”）。
-    pub fn with_registry(
+    /// 用指定主题注册表与可选配置存储创建应用（测试与嵌入式使用）。
+    pub fn with_config(
         started_at: Instant,
         initial_wc: Option<String>,
         registry: ThemeRegistry,
         requested_theme: String,
+        config: Option<ConfigStore>,
     ) -> Self {
+        let saved_theme = config
+            .as_ref()
+            .map(|store| store.settings().theme.clone())
+            .unwrap_or_default();
         let theme_name = if registry.contains(&requested_theme) {
             requested_theme
+        } else if registry.contains(&saved_theme) {
+            saved_theme
         } else {
             THEME_DEFAULT.to_owned()
         };
+
+        let (wc_path, svn_url) = match initial_wc {
+            Some(wc) if !wc.trim().is_empty() => (wc, String::new()),
+            _ => config
+                .as_ref()
+                .map(|store| {
+                    (
+                        store.settings().dst.clone(),
+                        store.settings().svn_url.clone(),
+                    )
+                })
+                .unwrap_or_default(),
+        };
+        let trust_cert = config
+            .as_ref()
+            .is_some_and(|store| store.settings().trust_server_cert);
+        let diff_mode = config
+            .as_ref()
+            .map(|store| DiffMode::from_key(&store.settings().diff_tool))
+            .unwrap_or(DiffMode::Ask);
 
         let mut changes = ChangeListState::new();
         changes.reset(sample_changes());
@@ -142,40 +200,55 @@ impl WorkbenchApp {
             bench_quit: std::env::var_os("SVNWB_BENCH_QUIT").is_some(),
             first_frame_seen: false,
             first_update_seen: false,
+            config,
             registry,
             theme_name,
             pending_theme: None,
-            wc_path: initial_wc.unwrap_or_default(),
-            svn_url: String::new(),
+            wc_path,
+            svn_url,
             commit_message: String::new(),
             auto_refresh: true,
-            trust_cert: false,
+            trust_cert,
             changes,
             last_list_response: None,
-            diff_mode: DiffMode::Ask,
+            context_row: None,
+            context_target: None,
+            diff_mode,
             commit_dialog_open: false,
             log_expanded: false,
             log_lines: vec![
                 LogLine {
-                    text: "SVNWorkBench 阶段 1 · 界面预览".into(),
+                    text: "SVNWorkBench 阶段 2 · 核心层就绪".into(),
                     kind: LogKind::Phase,
                 },
                 LogLine {
-                    text: "$ svn info --xml --non-interactive   # 阶段 2 接入真实命令".into(),
+                    text:
+                        "$ svn info --xml --non-interactive   # 真实命令层已就绪，阶段 3 接入主界面"
+                            .into(),
                     kind: LogKind::Cmd,
                 },
                 LogLine {
-                    text: "改动列表为示例数据；SVN 命令层将在阶段 2 接入".into(),
+                    text: "改动列表仍为示例数据；阶段 3 接入真实 status/提交/还原".into(),
                     kind: LogKind::Info,
                 },
                 LogLine {
-                    text: "可交互：主题切换、列表选择/勾选分离、右键菜单、提交确认框".into(),
+                    text: "主题、对比方式与信任证书选项已持久化到 _settings.json".into(),
                     kind: LogKind::Info,
                 },
             ],
-            status_text: "就绪 · 阶段 1 界面预览".into(),
+            status_text: "就绪 · 阶段 2 核心层已就绪".into(),
             toast: None,
         }
+    }
+
+    /// 用指定主题注册表与初始主题创建应用，不读写磁盘配置（测试与嵌入式使用）。
+    pub fn with_registry(
+        started_at: Instant,
+        initial_wc: Option<String>,
+        registry: ThemeRegistry,
+        requested_theme: String,
+    ) -> Self {
+        Self::with_config(started_at, initial_wc, registry, requested_theme, None)
     }
 
     /// 当前主题名。
@@ -201,6 +274,40 @@ impl WorkbenchApp {
     /// 状态栏右下角常驻结果文本（没有时为 `None`）。
     pub fn toast_text(&self) -> Option<&str> {
         self.toast.as_ref().map(|(message, _)| message.as_str())
+    }
+
+    /// 当前对比方式（`ask` / `meld` / `builtin`）。
+    pub fn diff_tool(&self) -> &'static str {
+        self.diff_mode.key()
+    }
+
+    fn persist_theme(&mut self) {
+        let name = self.theme_name.clone();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_theme(&name)
+        {
+            self.append_log(LogKind::Warn, format!("保存主题设置失败: {err}"));
+            self.toast = Some((format!("保存主题设置失败：{err}"), NoticeKind::Warn));
+        }
+    }
+
+    fn persist_trust(&mut self) {
+        let trust = self.trust_cert;
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_trust_server_cert(trust)
+        {
+            self.append_log(LogKind::Warn, format!("保存证书信任设置失败: {err}"));
+            self.toast = Some((format!("保存证书信任设置失败：{err}"), NoticeKind::Warn));
+        }
+    }
+
+    fn persist_diff_tool(&mut self, tool: &str) {
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_diff_tool(tool)
+        {
+            self.append_log(LogKind::Warn, format!("保存对比方式失败: {err}"));
+            self.toast = Some((format!("保存对比方式失败：{err}"), NoticeKind::Warn));
+        }
     }
 
     /// 按当前主题生成 CPUI 主题（用于启动 `Options::themes`）。
@@ -283,6 +390,7 @@ impl WorkbenchApp {
                 self.append_log(LogKind::Info, format!("重新加载自定义主题：{count} 套可用"));
             }
         }
+        self.persist_theme();
         ui.request_repaint();
     }
 
@@ -322,13 +430,18 @@ impl WorkbenchApp {
                     .font_bold()
                     .text_size(18.0)
                     .text_color(color(palette.text));
-                ui.text(format!("v{} · 阶段 1 界面预览", env!("CARGO_PKG_VERSION")))
+                ui.text(format!("v{} · 阶段 2 核心层", env!("CARGO_PKG_VERSION")))
                     .text_sm()
                     .text_color(color(palette.muted));
                 ui.spacer();
 
                 ui.checkbox(&mut self.auto_refresh, "自动刷新");
-                ui.checkbox(&mut self.trust_cert, "信任自签名证书");
+                if ui
+                    .checkbox(&mut self.trust_cert, "信任自签名证书")
+                    .changed()
+                {
+                    self.persist_trust();
+                }
 
                 let theme_button = ui
                     .button(format!("主题 · {}", self.theme_name))
@@ -613,13 +726,19 @@ impl WorkbenchApp {
                                 ui.text("没有本地改动").text_color(color(palette.muted));
                             });
                     } else {
-                        pending_frame = Some(change_list::show(ui, &self.changes, palette));
+                        pending_frame = Some(change_list::show(
+                            ui,
+                            &self.changes,
+                            palette,
+                            self.context_row,
+                        ));
                     }
                 });
 
             if let Some(frame) = pending_frame {
                 self.apply_change_list_frame(ui, frame);
             }
+            self.draw_context_menu(ui);
 
             self.draw_commit_row(ui, palette);
             self.draw_log_panel(ui, palette);
@@ -652,62 +771,84 @@ impl WorkbenchApp {
         if let Some((row, response)) = frame.secondary {
             clicked_list = true;
             self.changes.right_click_row(row);
-            self.show_context_menu(ui, row, &response);
+            self.context_row = Some(row);
+            self.context_target = Some(response);
+        } else if self.context_row.is_some() {
+            // 菜单要在后续每一帧继续声明；用该行本帧的最新响应，避免旧的
+            // `secondary_clicked=true` 让菜单反复“重新打开”。
+            self.context_target = frame.context_response;
+            if self.context_target.is_none() {
+                self.context_row = None;
+            }
         }
         if clicked_list {
             ui.clear_focus();
         }
     }
 
-    fn show_context_menu(&mut self, ui: &mut Ui<'_>, row: usize, response: &Response) {
+    fn draw_context_menu(&mut self, ui: &mut Ui<'_>) {
+        let (Some(row), Some(response)) = (self.context_row, self.context_target) else {
+            return;
+        };
+        if !self.show_context_menu(ui, row, &response) {
+            self.context_row = None;
+            self.context_target = None;
+        }
+    }
+
+    /// 声明右键菜单；返回菜单是否仍在显示（下一帧继续声明，关闭后清空状态）。
+    fn show_context_menu(&mut self, ui: &mut Ui<'_>, row: usize, response: &Response) -> bool {
         let path = self
             .changes
             .items()
             .get(row)
             .map(|item| item.path.clone())
             .unwrap_or_default();
-        let _ = ui.context_menu(response).children(|ui| {
-            if ui.menu_item("用 meld 对比").clicked() {
-                self.notify(
-                    NoticeKind::Info,
-                    format!("阶段 1 预览：用 meld 对比“{path}”（阶段 5 接入）"),
-                );
-            }
-            if ui.menu_item("用内置窗口对比").clicked() {
-                self.notify(
-                    NoticeKind::Info,
-                    format!("阶段 1 预览：用内置窗口对比“{path}”（阶段 5 接入）"),
-                );
-            }
-            if ui.menu_item("查看提交历史").clicked() {
-                self.notify(
-                    NoticeKind::Info,
-                    format!("阶段 1 预览：查看“{path}”的提交历史（阶段 5 接入）"),
-                );
-            }
-            ui.menu_separator();
-            if ui.menu_item("勾选所选条目").clicked() {
-                self.changes.set_selection_checked(true);
-            }
-            if ui.menu_item("取消勾选所选条目").clicked() {
-                self.changes.set_selection_checked(false);
-            }
-            ui.menu_separator();
-            let _ = ui.submenu("对比方式").children(|ui| {
-                for (mode, label) in DiffMode::ALL {
-                    let item = ui.menu_item(label);
-                    let item = if self.diff_mode == mode {
-                        item.icon(IconName::Check)
-                    } else {
-                        item
-                    };
-                    if item.clicked() {
-                        self.diff_mode = mode;
-                        self.status_text = format!("对比方式：{}", mode.label());
-                    }
+        ui.context_menu(response)
+            .children(|ui| {
+                if ui.menu_item("用 meld 对比").clicked() {
+                    self.notify(
+                        NoticeKind::Info,
+                        format!("阶段 1 预览：用 meld 对比“{path}”（阶段 5 接入）"),
+                    );
                 }
-            });
-        });
+                if ui.menu_item("用内置窗口对比").clicked() {
+                    self.notify(
+                        NoticeKind::Info,
+                        format!("阶段 1 预览：用内置窗口对比“{path}”（阶段 5 接入）"),
+                    );
+                }
+                if ui.menu_item("查看提交历史").clicked() {
+                    self.notify(
+                        NoticeKind::Info,
+                        format!("阶段 1 预览：查看“{path}”的提交历史（阶段 5 接入）"),
+                    );
+                }
+                ui.menu_separator();
+                if ui.menu_item("勾选所选条目").clicked() {
+                    self.changes.set_selection_checked(true);
+                }
+                if ui.menu_item("取消勾选所选条目").clicked() {
+                    self.changes.set_selection_checked(false);
+                }
+                ui.menu_separator();
+                let _ = ui.submenu("对比方式").children(|ui| {
+                    for (mode, label) in DiffMode::ALL {
+                        let item = ui.menu_item(label);
+                        let item = if self.diff_mode == mode {
+                            item.icon(IconName::Check)
+                        } else {
+                            item
+                        };
+                        if item.clicked() {
+                            self.diff_mode = mode;
+                            self.persist_diff_tool(mode.key());
+                            self.status_text = format!("对比方式：{}", mode.label());
+                        }
+                    }
+                });
+            })
+            .is_some()
     }
 
     fn draw_commit_dialog(&mut self, ui: &mut Ui<'_>) {

@@ -1,0 +1,938 @@
+//! svn 子进程执行、统一参数装饰、认证/证书重试、输出解析与日志落盘。
+
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use svnwb_core::encoding::{decode_diff_output, diff_stats};
+use svnwb_core::urlutil::decode_svn_url;
+use svnwb_core::xml::{
+    find_commit_revision, parse_info, parse_info_repo, parse_list_xml, parse_log_xml,
+    parse_status_xml,
+};
+
+use crate::command::{LogSource, SvnOp};
+use crate::types::{Event, LogKind, Reply, TaskError, TaskResult};
+
+/// 认证失败的典型 svn 输出片段。
+pub const AUTH_HINTS: [&str; 7] = [
+    "E170001",
+    "E215004",
+    "Authentication error",
+    "authorization failed",
+    "Authentication failed",
+    "No more credentials",
+    "password for",
+];
+
+/// 证书校验失败的典型 svn 输出片段。
+pub const CERT_HINTS: [&str; 3] = [
+    "E230001",
+    "certificate verification failed",
+    "Server SSL certificate",
+];
+
+/// 一次任务的 svn 登录凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+    pub remember: bool,
+}
+
+/// 判断文本是否包含任一提示（大小写不敏感）。
+pub fn contains_any(text: &str, hints: &[&str]) -> bool {
+    let lower = text.to_lowercase();
+    hints
+        .iter()
+        .any(|hint| lower.contains(&hint.to_lowercase()))
+}
+
+fn shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_owned();
+    }
+    if arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// 命令转显示文本：`--password` 的值打码为 `******`，其余参数按 shell 规则引用。
+pub fn render_command(args: &[String]) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--password" && i + 1 < args.len() {
+            out.push(shell_quote(arg));
+            out.push("******".to_owned());
+            i += 2;
+            continue;
+        }
+        out.push(shell_quote(arg));
+        i += 1;
+    }
+    out.join(" ")
+}
+
+/// 统一装饰：证书参数 + `--non-interactive` + 凭据参数。返回的 `[0]` 固定为占位 `"svn"`。
+pub fn decorate(
+    base: &[String],
+    creds: Option<&Credentials>,
+    trust_flags: &[String],
+) -> Vec<String> {
+    let mut real = vec!["svn".to_owned()];
+    real.extend(trust_flags.iter().cloned());
+    real.push("--non-interactive".to_owned());
+    if let Some(creds) = creds {
+        real.push("--username".to_owned());
+        real.push(creds.username.clone());
+        if !creds.password.is_empty() {
+            real.push("--password".to_owned());
+            real.push(creds.password.clone());
+        }
+        if creds.remember {
+            real.push("--config-option".to_owned());
+            real.push("servers:global:store-plaintext-passwords=yes".to_owned());
+        } else {
+            real.push("--no-auth-cache".to_owned());
+        }
+    }
+    real.extend(base.iter().cloned());
+    real
+}
+
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn utc_parts(now: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+/// 日志文件名时间戳 `YYYYMMDD_HHMMSS`（UTC）。
+pub(crate) fn utc_stamp_compact() -> String {
+    let (y, m, d, hh, mm, ss) = utc_parts(SystemTime::now());
+    format!("{y:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
+}
+
+fn utc_display() -> String {
+    let (y, m, d, hh, mm, ss) = utc_parts(SystemTime::now());
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+struct LogFile {
+    file: Option<File>,
+}
+
+impl LogFile {
+    fn open(path: &Path, target: &str, mode: &str) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = File::create(path).ok().map(|mut file| {
+            let _ = writeln!(
+                file,
+                "# 目标: {target}  模式: {mode}  时间: {} (UTC)",
+                utc_display()
+            );
+            let _ = file.flush();
+            file
+        });
+        Self { file }
+    }
+
+    fn write(&mut self, text: &str) {
+        if let Some(file) = &mut self.file {
+            let _ = writeln!(file, "{text}");
+            let _ = file.flush();
+        }
+    }
+
+    fn close(&mut self) {
+        self.file = None;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Sink<'a> {
+    Log,
+    Buffer,
+    Bytes,
+    File(&'a Path),
+}
+
+enum StreamLine {
+    Out(String),
+    Err(String),
+}
+
+struct ExecOutput {
+    code: i32,
+    lines: Vec<String>,
+    raw: Vec<u8>,
+    err_lines: Vec<String>,
+}
+
+fn spawn_line_reader<R: Read + Send + 'static>(
+    reader: R,
+    is_err: bool,
+    tx: Sender<StreamLine>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    let message = if is_err {
+                        StreamLine::Err(line)
+                    } else {
+                        StreamLine::Out(line)
+                    };
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub(crate) struct Runner {
+    run_id: u64,
+    svn_bin: String,
+    cancel: Arc<AtomicBool>,
+    events: Sender<Event>,
+    replies: Receiver<Reply>,
+    log: LogFile,
+    creds: Option<Credentials>,
+    trust_cert: bool,
+    trust_flags_cache: Option<Vec<String>>,
+    ask_count: u32,
+}
+
+impl Runner {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        run_id: u64,
+        svn_bin: String,
+        cancel: Arc<AtomicBool>,
+        events: Sender<Event>,
+        replies: Receiver<Reply>,
+        log_path: &Path,
+        target: &str,
+        mode: &str,
+        trust_cert: bool,
+    ) -> Self {
+        Self {
+            run_id,
+            svn_bin,
+            cancel,
+            events,
+            replies,
+            log: LogFile::open(log_path, target, mode),
+            creds: None,
+            trust_cert,
+            trust_flags_cache: None,
+            ask_count: 0,
+        }
+    }
+
+    fn log(&mut self, kind: LogKind, text: impl Into<String>) {
+        let text = text.into();
+        let _ = self.events.send(Event::Log {
+            run_id: self.run_id,
+            text: text.clone(),
+            kind,
+        });
+        self.log.write(&text);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// 执行一个操作；错误只记录日志，由调用方统一发送 Done。
+    pub(crate) fn run(mut self, op: &SvnOp) -> Result<TaskResult, TaskError> {
+        let result = self.execute(op);
+        if let Err(err) = &result
+            && !err.is_cancelled()
+        {
+            self.log(LogKind::Err, format!("错误: {}", err.message));
+        }
+        self.log.close();
+        result
+    }
+
+    fn wait_reply(&mut self) -> Result<Reply, TaskError> {
+        loop {
+            if self.is_cancelled() {
+                return Err(TaskError::cancelled());
+            }
+            match self.replies.recv_timeout(Duration::from_millis(25)) {
+                Ok(reply) => return Ok(reply),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(TaskError::cancelled()),
+            }
+        }
+    }
+
+    fn ask_auth(&mut self, message: &str) -> Result<(), TaskError> {
+        self.ask_count += 1;
+        if self.ask_count > 3 {
+            return Err(TaskError::failed(None, "多次验证未通过，已中止本次操作"));
+        }
+        let _ = self.events.send(Event::AskAuth {
+            run_id: self.run_id,
+            message: message.to_owned(),
+        });
+        match self.wait_reply()? {
+            Reply::Auth {
+                username,
+                password,
+                remember,
+            } => {
+                self.creds = Some(Credentials {
+                    username,
+                    password,
+                    remember,
+                });
+                Ok(())
+            }
+            Reply::Cancel => Err(TaskError::cancelled()),
+            Reply::Cert { .. } => Err(TaskError::failed(None, "认证答复类型不匹配")),
+        }
+    }
+
+    fn ask_cert(&mut self, message: &str) -> Result<(), TaskError> {
+        self.ask_count += 1;
+        if self.ask_count > 3 {
+            return Err(TaskError::failed(None, "多次验证未通过，已中止本次操作"));
+        }
+        let _ = self.events.send(Event::AskCert {
+            run_id: self.run_id,
+            message: message.to_owned(),
+        });
+        match self.wait_reply()? {
+            Reply::Cert { accept: true } => {
+                self.trust_cert = true;
+                self.trust_flags_cache = None;
+                Ok(())
+            }
+            Reply::Cert { accept: false } | Reply::Cancel => Err(TaskError::cancelled()),
+            Reply::Auth { .. } => Err(TaskError::failed(None, "证书答复类型不匹配")),
+        }
+    }
+
+    fn trust_flags(&mut self) -> Vec<String> {
+        if let Some(cached) = &self.trust_flags_cache {
+            return cached.clone();
+        }
+        let flags = if self.trust_cert {
+            let has_new_flag = Command::new(&self.svn_bin)
+                .args(["help", "checkout"])
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+                .map(|out| {
+                    String::from_utf8_lossy(&out.stdout).contains("--trust-server-cert-failures")
+                })
+                .unwrap_or(false);
+            if has_new_flag {
+                vec![
+                    "--trust-server-cert-failures=unknown-ca,cn-mismatch,expired,not-yet-valid,other"
+                        .to_owned(),
+                ]
+            } else {
+                vec!["--trust-server-cert".to_owned()]
+            }
+        } else {
+            Vec::new()
+        };
+        self.trust_flags_cache = Some(flags.clone());
+        flags
+    }
+
+    /// 运行一条基础命令，失败时按提示弹认证/证书并重试；返回最后一次成功输出。
+    fn run_command(
+        &mut self,
+        base: &[String],
+        cwd: Option<&Path>,
+        sink: Sink<'_>,
+    ) -> Result<ExecOutput, TaskError> {
+        let mut last_code: Option<i32> = None;
+        for attempt in 0..5 {
+            if self.is_cancelled() {
+                return Err(TaskError::cancelled());
+            }
+            let flags = self.trust_flags();
+            let real = decorate(base, self.creds.as_ref(), &flags);
+            let mut label = format!("$ {}", render_command(&real));
+            if attempt > 0 {
+                label.push_str(&format!("    # 第 {} 次重试", attempt + 1));
+            }
+            self.log(LogKind::Cmd, label);
+            let output = self.exec(&real, cwd, sink)?;
+            if output.code == 0 {
+                return Ok(output);
+            }
+            last_code = Some(output.code);
+            if self.is_cancelled() {
+                return Err(TaskError::cancelled());
+            }
+            let mut all = output.lines.clone();
+            all.extend(output.err_lines.iter().cloned());
+            let text = all.join("\n");
+            if contains_any(&text, &CERT_HINTS) && flags.is_empty() {
+                self.ask_cert(&text)?;
+                continue;
+            }
+            if contains_any(&text, &AUTH_HINTS) {
+                self.ask_auth(&text)?;
+                continue;
+            }
+            let mut tail = output.lines.clone();
+            if tail.len() > 8 {
+                tail = tail.split_off(tail.len() - 8);
+            }
+            let mut err_tail = output.err_lines.clone();
+            if err_tail.len() > 4 {
+                err_tail = err_tail.split_off(err_tail.len() - 4);
+            }
+            tail.extend(err_tail);
+            let detail = tail.join("\n").trim().to_owned();
+            let message = if detail.is_empty() {
+                format!("svn 命令失败（退出码 {}）", output.code)
+            } else {
+                format!("svn 命令失败（退出码 {}）\n{detail}", output.code)
+            };
+            return Err(TaskError::failed(last_code, message));
+        }
+        Err(TaskError::failed(
+            last_code,
+            "多次验证未通过，已中止本次操作",
+        ))
+    }
+
+    fn spawn_command(&self, real: &[String], cwd: Option<&Path>) -> Result<Child, TaskError> {
+        let mut cmd = Command::new(&self.svn_bin);
+        if real.len() > 1 {
+            cmd.args(&real[1..]);
+        }
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.spawn().map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                TaskError::spawn(format!(
+                    "未找到 svn 命令（{}），请先安装 Subversion 客户端",
+                    self.svn_bin
+                ))
+            } else {
+                TaskError::spawn(format!("无法启动 svn 命令: {err}"))
+            }
+        })
+    }
+
+    fn exec(
+        &mut self,
+        real: &[String],
+        cwd: Option<&Path>,
+        sink: Sink<'_>,
+    ) -> Result<ExecOutput, TaskError> {
+        match sink {
+            Sink::Log | Sink::Buffer => self.exec_lines(real, cwd, matches!(sink, Sink::Log)),
+            Sink::Bytes => self.exec_raw(real, cwd, None),
+            Sink::File(path) => {
+                let path = path.to_path_buf();
+                self.exec_raw(real, cwd, Some(&path))
+            }
+        }
+    }
+
+    fn exec_lines(
+        &mut self,
+        real: &[String],
+        cwd: Option<&Path>,
+        stream_log: bool,
+    ) -> Result<ExecOutput, TaskError> {
+        let mut child = self.spawn_command(real, cwd)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TaskError::spawn("无法读取 svn 标准输出"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| TaskError::spawn("无法读取 svn 标准错误"))?;
+        let (tx, rx) = mpsc::channel::<StreamLine>();
+        let out_thread = spawn_line_reader(stdout, false, tx.clone());
+        let err_thread = spawn_line_reader(stderr, true, tx.clone());
+        drop(tx);
+
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut err_lines: Vec<String> = Vec::new();
+        let code: i32;
+
+        let handle_line = |this: &mut Self,
+                           item: StreamLine,
+                           out_lines: &mut Vec<String>,
+                           err_lines: &mut Vec<String>| match item {
+            StreamLine::Out(line) => {
+                if stream_log {
+                    this.log(LogKind::Info, line.clone());
+                }
+                out_lines.push(line);
+            }
+            StreamLine::Err(line) => {
+                this.log(LogKind::Warn, line.clone());
+                err_lines.push(line);
+            }
+        };
+
+        loop {
+            if self.is_cancelled() {
+                let _ = child.kill();
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(item) => handle_line(self, item, &mut out_lines, &mut err_lines),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        // 子进程已结束，收取读取线程里剩余的输出。
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(200)) {
+                                Ok(item) => handle_line(self, item, &mut out_lines, &mut err_lines),
+                                Err(RecvTimeoutError::Disconnected) => break,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if out_thread.is_finished() && err_thread.is_finished() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        code = status.code().unwrap_or(1);
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = child
+                        .wait()
+                        .map_err(|err| TaskError::spawn(format!("等待 svn 退出失败: {err}")))?;
+                    code = status.code().unwrap_or(1);
+                    break;
+                }
+            }
+        }
+        let _ = out_thread.join();
+        let _ = err_thread.join();
+        if self.is_cancelled() {
+            return Err(TaskError::cancelled());
+        }
+        Ok(ExecOutput {
+            code,
+            lines: out_lines,
+            raw: Vec::new(),
+            err_lines,
+        })
+    }
+
+    fn exec_raw(
+        &mut self,
+        real: &[String],
+        cwd: Option<&Path>,
+        file_out: Option<&Path>,
+    ) -> Result<ExecOutput, TaskError> {
+        let mut child = self.spawn_command(real, cwd)?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TaskError::spawn("无法读取 svn 标准输出"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| TaskError::spawn("无法读取 svn 标准错误"))?;
+
+        let (raw_tx, raw_rx) = mpsc::channel::<io::Result<Vec<u8>>>();
+        let out_thread = match file_out {
+            Some(path) => {
+                let path = path.to_path_buf();
+                thread::spawn(move || {
+                    let result = (|| -> io::Result<Vec<u8>> {
+                        let mut file = File::create(&path)?;
+                        io::copy(&mut stdout, &mut file)?;
+                        file.flush()?;
+                        Ok(Vec::new())
+                    })();
+                    let _ = raw_tx.send(result);
+                })
+            }
+            None => thread::spawn(move || {
+                let mut buf = Vec::new();
+                let result = stdout.read_to_end(&mut buf).map(|_| buf);
+                let _ = raw_tx.send(result);
+            }),
+        };
+
+        let (etx, erx) = mpsc::channel::<StreamLine>();
+        let err_thread = spawn_line_reader(stderr, true, etx);
+
+        let mut err_lines: Vec<String> = Vec::new();
+        let code: i32;
+        loop {
+            if self.is_cancelled() {
+                let _ = child.kill();
+            }
+            while let Ok(StreamLine::Err(line)) = erx.try_recv() {
+                self.log(LogKind::Warn, line.clone());
+                err_lines.push(line);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    code = status.code().unwrap_or(1);
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Err(err) => {
+                    let _ = child.kill();
+                    return Err(TaskError::spawn(format!("等待 svn 退出失败: {err}")));
+                }
+            }
+        }
+        // 先等输出线程落盘/收完，再收 stderr（通道会缓存剩余行）。
+        let raw_result = raw_rx
+            .recv()
+            .map_err(|_| TaskError::spawn("读取 svn 输出线程异常结束"))?;
+        let _ = out_thread.join();
+        let _ = err_thread.join();
+        while let Ok(StreamLine::Err(line)) = erx.try_recv() {
+            self.log(LogKind::Warn, line.clone());
+            err_lines.push(line);
+        }
+        if self.is_cancelled() {
+            return Err(TaskError::cancelled());
+        }
+        let raw = raw_result
+            .map_err(|err| TaskError::failed(Some(code), format!("写出 svn 输出失败: {err}")))?;
+        Ok(ExecOutput {
+            code,
+            lines: Vec::new(),
+            raw,
+            err_lines,
+        })
+    }
+
+    fn join_lines(lines: &[String]) -> String {
+        lines.join("\n")
+    }
+
+    fn execute(&mut self, op: &SvnOp) -> Result<TaskResult, TaskError> {
+        match op {
+            SvnOp::Info { target: _ } => {
+                let args = op.base_args();
+                let out = self.run_command(&args, None, Sink::Buffer)?;
+                let info = parse_info(&Self::join_lines(&out.lines))
+                    .filter(|info| !info.url.is_empty())
+                    .ok_or_else(|| TaskError::parse("无法解析 svn info 输出"))?;
+                Ok(TaskResult::Info(info))
+            }
+            SvnOp::Status { wc } => {
+                let args = op.base_args();
+                let out = self.run_command(&args, Some(wc), Sink::Buffer)?;
+                let items = parse_status_xml(&Self::join_lines(&out.lines))
+                    .map_err(|err| TaskError::parse(err.0))?;
+                Ok(TaskResult::Status(items))
+            }
+            SvnOp::Update { wc } => {
+                self.log(LogKind::Phase, format!("更新工作副本: {}", wc.display()));
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                Ok(TaskResult::Updated)
+            }
+            SvnOp::Add { wc, paths } => {
+                self.log(LogKind::Phase, format!("加入版本控制: {} 项", paths.len()));
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Revert {
+                wc,
+                shallow,
+                deep_roots,
+            } => {
+                self.log(
+                    LogKind::Phase,
+                    format!(
+                        "恢复所选（丢弃本地修改）: {} 项",
+                        shallow.len() + deep_roots.len()
+                    ),
+                );
+                if !shallow.is_empty() {
+                    let mut args = vec!["revert".to_owned(), "--depth=empty".to_owned()];
+                    args.extend(shallow.iter().cloned());
+                    self.run_command(&args, Some(wc), Sink::Log)?;
+                }
+                if !deep_roots.is_empty() {
+                    let mut args = vec!["revert".to_owned(), "--depth=infinity".to_owned()];
+                    args.extend(deep_roots.iter().cloned());
+                    self.run_command(&args, Some(wc), Sink::Log)?;
+                }
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Delete { wc, paths } => {
+                self.log(LogKind::Phase, format!("删除所选: {} 项", paths.len()));
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Commit { wc, message, paths } => {
+                let targets = if paths.is_empty() {
+                    "整个工作副本".to_owned()
+                } else {
+                    paths.join(", ")
+                };
+                self.log(LogKind::Phase, format!("提交: {targets}"));
+                let args = op.base_args();
+                let out = self.run_command(&args, Some(wc), Sink::Log)?;
+                let revision = find_commit_revision(&out.lines);
+                if let Some(rev) = &revision {
+                    self.log(
+                        LogKind::Ok,
+                        format!("======== 提交完成，新版本 r{rev} ========"),
+                    );
+                } else {
+                    self.log(LogKind::Ok, "没有需要提交的改动。");
+                }
+                let _ = message;
+                Ok(TaskResult::Committed { revision })
+            }
+            SvnOp::Diff { wc, path: _ } => {
+                let target = match &op {
+                    SvnOp::Diff { path: Some(p), .. } if !p.trim().is_empty() => p.clone(),
+                    _ => wc.display().to_string(),
+                };
+                self.log(LogKind::Phase, format!("生成差异: {target}（本地未提交）"));
+                let args = op.base_args();
+                let out = self.run_command(&args, Some(wc), Sink::Bytes)?;
+                let lines = decode_diff_output(&out.raw);
+                let stats = diff_stats(&lines);
+                Ok(TaskResult::Diff { lines, stats })
+            }
+            SvnOp::Cat { wc, path, out } => {
+                self.log(LogKind::Phase, format!("导出对比基线: {path}"));
+                let args = op.base_args();
+                let result = self.run_command(&args, Some(wc), Sink::File(out));
+                if result.is_err() {
+                    let _ = fs::remove_file(out);
+                }
+                result?;
+                Ok(TaskResult::Cat { path: out.clone() })
+            }
+            SvnOp::Log { source, limit } => {
+                let (target, cwd) = match source {
+                    LogSource::WorkCopy(wc) => (wc.display().to_string(), Some(wc.as_path())),
+                    LogSource::Url(url) => (url.clone(), None),
+                };
+                let effective_limit = if *limit == 0 {
+                    50
+                } else {
+                    (*limit).clamp(1, 2000)
+                };
+                self.log(
+                    LogKind::Phase,
+                    format!("读取提交历史: {target}（最近 {effective_limit} 条）"),
+                );
+                let log_args = op.base_args();
+                let out = self.run_command(&log_args, cwd, Sink::Buffer)?;
+                let entries = parse_log_xml(&Self::join_lines(&out.lines));
+
+                let info_target = match source {
+                    LogSource::WorkCopy(wc) => fs::canonicalize(wc)
+                        .unwrap_or_else(|_| wc.clone())
+                        .to_string_lossy()
+                        .into_owned(),
+                    LogSource::Url(url) => url.clone(),
+                };
+                let info_args = vec!["info".to_owned(), "--xml".to_owned(), info_target];
+                let (wc_url, root) = match self.run_command(&info_args, None, Sink::Buffer) {
+                    Ok(info_out) => {
+                        let (url, root) = parse_info_repo(&Self::join_lines(&info_out.lines));
+                        (decode_svn_url(&url), decode_svn_url(&root))
+                    }
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(err) => {
+                        self.log(
+                            LogKind::Warn,
+                            format!("读取来源信息失败（提交历史换算降级）: {}", err.message),
+                        );
+                        (String::new(), String::new())
+                    }
+                };
+                Ok(TaskResult::Log {
+                    entries,
+                    wc_url,
+                    root,
+                })
+            }
+            SvnOp::List { .. } => {
+                let args = op.base_args();
+                let out = self.run_command(&args, None, Sink::Buffer)?;
+                let items = parse_list_xml(&Self::join_lines(&out.lines))
+                    .map_err(|err| TaskError::parse(err.0))?;
+                Ok(TaskResult::List(items))
+            }
+            SvnOp::Export { url, dst, .. } => {
+                self.log(LogKind::Phase, "============ SVN 导出 ============");
+                self.log(LogKind::Info, format!("地址: {url}"));
+                self.log(LogKind::Info, format!("目标: {}", dst.display()));
+                let args = op.base_args();
+                self.run_command(&args, None, Sink::Log)?;
+                self.log(LogKind::Ok, "======== 导出完成 ========");
+                Ok(TaskResult::Exported(dst.clone()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn decorate_adds_interactive_cert_and_credential_flags() {
+        let base = s(&["status", "--xml"]);
+        let real = decorate(&base, None, &[]);
+        assert_eq!(real, s(&["svn", "--non-interactive", "status", "--xml"]));
+
+        let creds = Credentials {
+            username: "alice".into(),
+            password: "secret".into(),
+            remember: false,
+        };
+        let real = decorate(&base, Some(&creds), &["--trust-server-cert".into()]);
+        assert_eq!(
+            real,
+            s(&[
+                "svn",
+                "--trust-server-cert",
+                "--non-interactive",
+                "--username",
+                "alice",
+                "--password",
+                "secret",
+                "--no-auth-cache",
+                "status",
+                "--xml"
+            ])
+        );
+
+        let creds_remember = Credentials {
+            username: "alice".into(),
+            password: "".into(),
+            remember: true,
+        };
+        let real = decorate(&base, Some(&creds_remember), &[]);
+        assert!(!real.contains(&"--password".to_owned()));
+        assert!(!real.contains(&"--no-auth-cache".to_owned()));
+        assert!(real.contains(&"--config-option".to_owned()));
+        assert!(real.contains(&"servers:global:store-plaintext-passwords=yes".to_owned()));
+    }
+
+    #[test]
+    fn render_command_masks_password_and_quotes_arguments() {
+        let cmd = s(&[
+            "svn",
+            "--username",
+            "alice",
+            "--password",
+            "s3cr3t pass",
+            "commit",
+            "-m",
+            "修复 问题",
+            "--config-option",
+            "servers:global:store-plaintext-passwords=yes",
+        ]);
+        let text = render_command(&cmd);
+        assert!(!text.contains("s3cr3t"));
+        assert!(text.contains("--password ******"));
+        assert!(text.contains("'修复 问题'"));
+        assert!(text.contains("servers:global:store-plaintext-passwords=yes"));
+        assert!(text.contains("alice"));
+        assert_eq!(render_command(&s(&["a'b"])), "'a'\\''b'");
+    }
+
+    #[test]
+    fn hint_matching_is_case_insensitive() {
+        assert!(contains_any(
+            "svn: E170001: Authentication error",
+            &AUTH_HINTS
+        ));
+        assert!(contains_any(
+            "SVN: E215004: No more credentials",
+            &AUTH_HINTS
+        ));
+        assert!(contains_any(
+            "svn: E230001: Server SSL certificate verification failed",
+            &CERT_HINTS
+        ));
+        assert!(contains_any("certificate verification failed", &CERT_HINTS));
+        assert!(!contains_any("svn: E155010 node not found", &AUTH_HINTS));
+        assert!(!contains_any("", &CERT_HINTS));
+    }
+
+    #[test]
+    fn utc_date_conversion_is_correct() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        let stamp = utc_stamp_compact();
+        assert_eq!(stamp.len(), 15);
+        assert_eq!(&stamp[8..9], "_");
+    }
+}

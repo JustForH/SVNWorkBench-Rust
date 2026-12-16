@@ -1,10 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/svnwb-core", "crates/svnwb-app", "crates/svnwb"]
+members = [
+    "crates/svnwb-core",
+    "crates/svnwb-config",
+    "crates/svnwb-svn",
+    "crates/svnwb-app",
+    "crates/svnwb",
+]
 default-members = ["crates/svnwb"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -13,7 +19,11 @@ license = "MIT"
 cpui = "=0.3.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+encoding_rs = "0.8"
+roxmltree = "0.20"
+url = "2"
 svnwb-core = { path = "crates/svnwb-core" }
+svnwb-config = { path = "crates/svnwb-config" }
 svnwb-app = { path = "crates/svnwb-app" }
 
 [workspace.lints.rust]

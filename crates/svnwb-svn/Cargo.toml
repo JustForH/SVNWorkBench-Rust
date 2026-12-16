@@ -1,0 +1,16 @@
+[package]
+name = "svnwb-svn"
+description = "SVNWorkBench 的 svn 命令行封装、任务调度、凭据/证书重试与日志"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+svnwb-core.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

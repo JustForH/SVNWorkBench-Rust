@@ -1,0 +1,15 @@
+[package]
+name = "svnwb-config"
+description = "SVNWorkBench 配置存储：_settings.json、旧配置迁移、原子写入"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+svnwb-core.workspace = true
+
+[lints]
+workspace = true
