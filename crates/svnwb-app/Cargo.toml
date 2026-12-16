@@ -1,0 +1,17 @@
+[package]
+name = "svnwb-app"
+description = "SVNWorkBench 的 CPUI 界面：主工作台、主题系统与自绘控件"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cpui.workspace = true
+svnwb-core.workspace = true
+
+[dev-dependencies]
+cpui-test = "=0.3.0"
+
+[lints]
+workspace = true

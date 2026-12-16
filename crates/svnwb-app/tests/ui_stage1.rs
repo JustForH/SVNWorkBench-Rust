@@ -1,0 +1,333 @@
+//! 阶段 1 无窗口 UI 测试：用 `cpui-test` 驱动真实的 `WorkbenchApp`。
+
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use cpui::Color;
+use cpui_test::{Harness, Role, Setup};
+use svnwb_app::WorkbenchApp;
+use svnwb_app::theme_registry::ThemeRegistry;
+
+const MERGE: &str = "C 冲突 · 128 · src/merge.rs";
+const LOGO: &str = "! 缺失 · 128 · assets/logo.png";
+const APP_RS: &str = "M 修改 · 128 · crates/svnwb-app/src/app.rs";
+const GUIDE: &str = "M 修改 · 128 · docs/迁移说明.md";
+const LIBA: &str = "R 替换 · 127 · vendor/libfoo.a";
+const NOTES: &str = "? 未版本控制 · - · notes.txt";
+
+const SAKURA: &str = r##"{
+    "name": "樱雾",
+    "bg": "#FBF4F6",
+    "panel": "#FFFFFF",
+    "primary": "#D6557A",
+    "primary_active": "#B94466",
+    "accent": "#7C6FD6",
+    "text": "#2B1B22",
+    "text_dim": "#8A7079",
+    "border": "#EAD5DC"
+}"##;
+
+fn builtin_app(theme: &str) -> WorkbenchApp {
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    WorkbenchApp::with_registry(Instant::now(), None, registry, theme.to_owned())
+}
+
+fn harness(app: WorkbenchApp) -> Harness<WorkbenchApp> {
+    let setup = Setup::new().size(1120, 780).theme(app.initial_theme());
+    Harness::with(setup, app)
+}
+
+fn names(harness: &Harness<WorkbenchApp>) -> Vec<String> {
+    harness
+        .all(Role::ListItem)
+        .into_iter()
+        .filter_map(|e| e.name().map(str::to_owned))
+        .collect()
+}
+
+fn click_row_body(harness: &mut Harness<WorkbenchApp>, name: &str) {
+    let center = harness.get(Role::ListItem, name).center();
+    harness.click_at(center);
+}
+
+fn click_row_checkbox(harness: &mut Harness<WorkbenchApp>, name: &str) {
+    let rect = harness.get(Role::ListItem, name).rect();
+    harness.click_at((rect.x + 24.0, rect.y + rect.h / 2.0));
+}
+
+#[test]
+fn list_items_are_exposed_with_status_and_sorted_order() {
+    let harness = harness(builtin_app("晴空"));
+    let listed = names(&harness);
+    assert_eq!(listed.len(), 9);
+    assert_eq!(listed[0], MERGE);
+    assert_eq!(listed[1], LOGO);
+    assert_eq!(listed[2], APP_RS);
+    assert_eq!(listed[8], NOTES);
+    assert!(!harness.app.change_list().is_empty());
+}
+
+#[test]
+fn selection_and_checking_stay_independent_through_real_pointer_events() {
+    let mut harness = harness(builtin_app("晴空"));
+
+    click_row_body(&mut harness, APP_RS);
+    {
+        let state = harness.app.change_list();
+        assert_eq!(
+            state.selection().iter().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(state.checked_count(), 0);
+        assert_eq!(state.current(), Some(2));
+    }
+
+    harness.hold_shift(true);
+    click_row_body(&mut harness, GUIDE);
+    harness.hold_shift(false);
+    {
+        let state = harness.app.change_list();
+        assert_eq!(
+            state.selection().iter().copied().collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(state.checked_count(), 0);
+        assert_eq!(state.anchor(), Some(2));
+    }
+
+    // 点选区内任一勾选框：整个选区同步勾选，选区不变。
+    click_row_checkbox(&mut harness, APP_RS);
+    {
+        let state = harness.app.change_list();
+        assert_eq!(
+            state.checked_paths(),
+            vec!["crates/svnwb-app/src/app.rs", "docs/迁移说明.md"]
+        );
+        assert_eq!(
+            state.selection().iter().copied().collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    // 点选区外的勾选框：只切换它自己，不把该行并入高亮选区。
+    click_row_checkbox(&mut harness, MERGE);
+    {
+        let state = harness.app.change_list();
+        assert!(state.is_checked(0));
+        assert_eq!(state.checked_count(), 3);
+        assert_eq!(
+            state.selection().iter().copied().collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    // 空格：选区里全部已勾选 -> 全部取消；选区外已勾选的 MERGE 保留。
+    harness.key(cpui::Key::Space);
+    {
+        let state = harness.app.change_list();
+        assert_eq!(state.checked_paths(), vec!["src/merge.rs"]);
+        assert_eq!(
+            state.selection().iter().copied().collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+}
+
+#[test]
+fn plain_click_selects_single_row_and_space_toggles_current_checked() {
+    let mut harness = harness(builtin_app("晴空"));
+    click_row_body(&mut harness, LIBA);
+    {
+        let state = harness.app.change_list();
+        assert_eq!(state.current(), Some(4));
+        assert_eq!(
+            state.selection().iter().copied().collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(state.checked_count(), 0);
+    }
+    harness.key(cpui::Key::Space);
+    assert_eq!(
+        harness.app.change_list().checked_paths(),
+        vec!["vendor/libfoo.a"]
+    );
+    assert_eq!(
+        harness
+            .app
+            .change_list()
+            .selection()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![4]
+    );
+    // 再按一次取消，选区不受影响。
+    harness.key(cpui::Key::Space);
+    assert_eq!(harness.app.change_list().checked_count(), 0);
+}
+
+#[test]
+fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() {
+    let mut harness = harness(builtin_app("晴空"));
+
+    // 建立一份可以观察的状态：输入文本、勾选、选区。
+    click_row_body(&mut harness, APP_RS);
+    click_row_checkbox(&mut harness, GUIDE);
+    let input = harness.get(Role::TextInput, "提交说明").center();
+    harness.click_at(input);
+    harness.type_text("修复主题切换");
+    assert_eq!(harness.app.commit_message(), "修复主题切换");
+
+    // 打开主题菜单并选择“深空”。菜单项是单选命令，选完应关闭菜单。
+    harness.click(Role::Button, "主题 · 晴空");
+    assert!(harness.find(Role::MenuItem, "深空").is_some());
+    harness.click(Role::MenuItem, "深空");
+    harness.frame();
+    // 主题颜色会淡入到新皮肤，等过渡走完。
+    harness.settle();
+
+    assert_eq!(harness.app.theme_name(), "深空");
+    assert!(harness.ctx.theme().is_dark());
+    assert_eq!(harness.ctx.theme().background, Color::hex(0x1c1c1e));
+    assert!(
+        harness.find(Role::MenuItem, "深空").is_none(),
+        "选中主题后菜单应关闭"
+    );
+
+    // 状态保持不变：输入文本、勾选、选区。
+    assert_eq!(harness.app.commit_message(), "修复主题切换");
+    assert_eq!(
+        harness
+            .get(Role::TextInput, "提交说明")
+            .node
+            .value()
+            .unwrap_or_default(),
+        "修复主题切换"
+    );
+    let state = harness.app.change_list();
+    assert_eq!(state.checked_paths(), vec!["docs/迁移说明.md"]);
+    assert_eq!(
+        state.selection().iter().copied().collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert!(harness.app.status_text().contains("深空"));
+
+    // 再切回浅色皮肤“暖阳”，验证可以连续多次切换。
+    harness.click(Role::Button, "主题 · 深空");
+    harness.click(Role::MenuItem, "暖阳");
+    harness.frame();
+    assert_eq!(harness.app.theme_name(), "暖阳");
+    assert!(!harness.ctx.theme().is_dark());
+    assert_eq!(harness.app.commit_message(), "修复主题切换");
+    assert_eq!(
+        harness.app.change_list().checked_paths(),
+        vec!["docs/迁移说明.md"]
+    );
+}
+
+#[test]
+fn custom_json_theme_loads_and_switches_without_losing_state() {
+    let dir =
+        std::env::temp_dir().join(format!("svnwb-app-ui-custom-theme-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("sakura.json"), SAKURA).unwrap();
+
+    let registry = ThemeRegistry::load_from_dir(&dir);
+    assert_eq!(registry.custom().len(), 1);
+    let app = WorkbenchApp::with_registry(Instant::now(), None, registry, "晴空".to_owned());
+    let mut harness = harness(app);
+
+    click_row_checkbox(&mut harness, LOGO);
+    harness.click(Role::Button, "主题 · 晴空");
+    harness.click(Role::MenuItem, "樱雾（自定义）");
+    harness.frame();
+    harness.settle();
+
+    assert_eq!(harness.app.theme_name(), "樱雾");
+    assert_eq!(harness.ctx.theme().accent, Color::hex(0xd6557a));
+    assert!(!harness.ctx.theme().is_dark());
+    assert_eq!(
+        harness.app.change_list().checked_paths(),
+        vec!["assets/logo.png"]
+    );
+    assert!(harness.find(Role::MenuItem, "暖阳").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn log_panel_starts_collapsed_and_toggles_without_blocking() {
+    let mut harness = harness(builtin_app("晴空"));
+    assert!(harness.find(Role::Button, "▸ 运行日志 · 4 行").is_some());
+    assert!(
+        harness
+            .find(Role::Label, "SVNWorkBench 阶段 1 · 界面预览")
+            .is_none(),
+        "折叠时日志正文不应出现在界面树里"
+    );
+
+    harness.click(Role::Button, "▸ 运行日志 · 4 行");
+    assert!(harness.find(Role::Button, "▾ 运行日志 · 4 行").is_some());
+    assert!(
+        harness
+            .find(Role::Label, "SVNWorkBench 阶段 1 · 界面预览")
+            .is_some()
+    );
+
+    harness.click(Role::Button, "清空显示");
+    assert!(harness.find(Role::Button, "▾ 运行日志 · 0 行").is_some());
+    assert!(harness.find(Role::Label, "（暂无日志）").is_some());
+}
+
+#[test]
+fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
+    let mut harness = harness(builtin_app("晴空"));
+
+    // 没有勾选：提交被拦截，不打开对话框。
+    harness.click(Role::Button, "提交");
+    assert!(harness.find(Role::Dialog, "确认提交").is_none());
+
+    // 勾选一项但不写说明：仍被拦截。
+    click_row_checkbox(&mut harness, LOGO);
+    harness.click(Role::Button, "提交");
+    assert!(harness.find(Role::Dialog, "确认提交").is_none());
+
+    // 填写说明后打开确认框。
+    let input = harness.get(Role::TextInput, "提交说明").center();
+    harness.click_at(input);
+    harness.type_text("fix: logo missing");
+    harness.click(Role::Button, "提交");
+    harness.frame();
+    assert!(harness.find(Role::Dialog, "确认提交").is_some());
+    assert!(harness.find(Role::Button, "确认提交（演示）").is_some());
+
+    // 取消后对话框关闭，勾选与说明保留。
+    harness.click(Role::Button, "取消");
+    harness.frame();
+    assert!(harness.find(Role::Dialog, "确认提交").is_none());
+    assert_eq!(
+        harness.app.change_list().checked_paths(),
+        vec!["assets/logo.png"]
+    );
+    assert_eq!(harness.app.commit_message(), "fix: logo missing");
+    assert_eq!(harness.app.status_text(), "已取消提交");
+
+    // 再次打开并确认。
+    harness.click(Role::Button, "提交");
+    harness.frame();
+    harness.click(Role::Button, "确认提交（演示）");
+    harness.frame();
+    assert!(harness.find(Role::Dialog, "确认提交").is_none());
+    assert!(
+        harness
+            .app
+            .toast_text()
+            .is_some_and(|t| t.contains("已确认提交 1 个条目"))
+    );
+    assert_eq!(
+        harness.app.change_list().checked_paths(),
+        vec!["assets/logo.png"]
+    );
+}

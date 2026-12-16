@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libfontconfig1-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  linux-smoke:
+    name: linux smoke (X11 + headless Wayland)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+      - name: Install runtime and smoke-test packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev libwayland-bin \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libfontconfig1-dev \
+            xvfb weston fonts-noto-cjk
+      - name: Build release
+        run: cargo build --release --locked -p svnwb
+      - name: X11 smoke
+        run: |
+          set -o pipefail
+          xvfb-run -a -s "-screen 0 1280x960x24" sh -c '
+            SVNWB_TRACE_STARTUP=1 timeout 20 ./target/release/svnworkbench 2> "$RUNNER_TEMP/x11.log" &
+            pid=$!
+            sleep 2
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          '
+          cat "$RUNNER_TEMP/x11.log"
+          grep -q "SVNWB_FIRST_FRAME_MS=" "$RUNNER_TEMP/x11.log"
+      - name: Wayland smoke (headless Weston)
+        run: |
+          set -o pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless-backend.so --socket=wayland-ci --width=1280 --height=800 --no-config &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break
+            sleep 0.25
+          done
+          test -S "$XDG_RUNTIME_DIR/wayland-ci"
+          DISPLAY= WAYLAND_DISPLAY=wayland-ci SVNWB_TRACE_STARTUP=1 \
+            timeout 4 ./target/release/svnworkbench 2> "$RUNNER_TEMP/wayland.log" &
+          wait $! || true
+          cat "$RUNNER_TEMP/wayland.log"
+          grep -q "SVNWB_FIRST_FRAME_MS=" "$RUNNER_TEMP/wayland.log"

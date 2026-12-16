@@ -1,0 +1,14 @@
+[package]
+name = "svnwb-core"
+description = "SVNWorkBench 的纯逻辑：主题色板、状态模型、改动列表交互状态机"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

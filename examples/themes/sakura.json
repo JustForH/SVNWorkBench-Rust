@@ -1,0 +1,11 @@
+{
+  "name": "樱雾",
+  "bg": "#FBF4F6",
+  "panel": "#FFFFFF",
+  "primary": "#D6557A",
+  "primary_active": "#B94466",
+  "accent": "#7C6FD6",
+  "text": "#2B1B22",
+  "text_dim": "#8A7079",
+  "border": "#EAD5DC"
+}
