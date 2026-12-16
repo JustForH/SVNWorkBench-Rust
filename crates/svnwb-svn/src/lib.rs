@@ -1,7 +1,9 @@
 //! SVNWorkBench 的 svn 命令行层：类型化操作、单任务调度、认证/证书重试与日志。
 
+pub mod collection;
 pub mod command;
 pub mod hub;
+pub mod local;
 pub mod runner;
 pub mod types;
 

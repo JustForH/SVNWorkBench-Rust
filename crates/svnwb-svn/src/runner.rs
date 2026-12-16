@@ -10,14 +10,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use svnwb_core::download::{
+    Depth, LocalKind, TreeDecision, exclude_paths, restore_roots, tree_decision,
+};
 use svnwb_core::encoding::{decode_diff_output, diff_stats};
 use svnwb_core::urlutil::decode_svn_url;
 use svnwb_core::xml::{
-    find_commit_revision, parse_info, parse_info_repo, parse_list_xml, parse_log_xml,
-    parse_status_xml,
+    find_commit_revision, parse_info, parse_info_repo, parse_info_url, parse_list_xml,
+    parse_log_xml, parse_status_xml,
 };
 
 use crate::command::{LogSource, SvnOp};
+use crate::local;
 use crate::types::{Event, LogKind, Reply, TaskError, TaskResult};
 
 /// 认证失败的典型 svn 输出片段。
@@ -668,6 +672,142 @@ impl Runner {
         lines.join("\n")
     }
 
+    fn update_depth(&mut self, dst: &Path, rel: &str, depth: Depth) -> Result<(), TaskError> {
+        let args = vec![
+            "update".to_owned(),
+            format!("--set-depth={}", depth.arg()),
+            rel.to_owned(),
+        ];
+        self.run_command(&args, Some(dst), Sink::Log)?;
+        Ok(())
+    }
+
+    fn restore_excludes(&mut self, dst: &Path, restore: &[String]) -> Result<(), TaskError> {
+        // 被排除的条目本地不存在，恢复时无需判断存在性，直接拉回（目录或文件均可）。
+        for rel in restore_roots(restore) {
+            self.log(LogKind::Warn, format!("[恢复] {rel}"));
+            self.update_depth(dst, &rel, Depth::Infinity)?;
+        }
+        Ok(())
+    }
+
+    fn enforce_excludes(&mut self, dst: &Path, excludes: &[String]) -> Result<(), TaskError> {
+        for rel in exclude_paths(excludes) {
+            if local::existing_rel_path(dst, &rel).is_some() {
+                self.log(LogKind::Warn, format!("[EXCLUDE] {rel}"));
+                self.update_depth(dst, &rel, Depth::Exclude)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_download(
+        &mut self,
+        dst: &Path,
+        rel: &str,
+        excludes: &[String],
+    ) -> Result<(), TaskError> {
+        if self.is_cancelled() {
+            return Err(TaskError::cancelled());
+        }
+        match tree_decision(rel, excludes) {
+            TreeDecision::Exclude => {
+                self.log(LogKind::Warn, format!("[EXCLUDE] {rel}"));
+                self.update_depth(dst, rel, Depth::Exclude)?;
+            }
+            TreeDecision::Expand => {
+                self.update_depth(dst, rel, Depth::Immediates)?;
+                for name in local::local_dirs(dst, rel) {
+                    self.walk_download(dst, &format!("{rel}/{name}"), excludes)?;
+                }
+            }
+            TreeDecision::Recursive => {
+                self.update_depth(dst, rel, Depth::Infinity)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn download(
+        &mut self,
+        url: &str,
+        dst: &Path,
+        excludes: &[String],
+        restore: &[String],
+    ) -> Result<TaskResult, TaskError> {
+        let kind = local::read_local_kind(url, dst, &self.svn_bin);
+        match kind {
+            LocalKind::File => Err(TaskError::failed(
+                None,
+                format!("本地目录路径已被文件占用: {}", dst.display()),
+            )),
+            LocalKind::Other => {
+                let existing = Command::new(&self.svn_bin)
+                    .args(["info", "--xml", "--non-interactive"])
+                    .arg(dst)
+                    .stdin(Stdio::null())
+                    .output()
+                    .ok()
+                    .map(|out| parse_info_url(&String::from_utf8_lossy(&out.stdout)))
+                    .unwrap_or_default();
+                Err(TaskError::failed(
+                    None,
+                    format!(
+                        "目标目录已是其他来源的工作副本，不能重复下载\n  现有来源: {existing}\n  本次来源: {url}\n请更换本地目录，或确认后删除该目录再试。"
+                    ),
+                ))
+            }
+            LocalKind::Unknown => Err(TaskError::failed(
+                None,
+                format!(
+                    "本地目录非空且不是 SVN 工作副本，无法直接检出: {}",
+                    dst.display()
+                ),
+            )),
+            LocalKind::Same => {
+                self.log(
+                    LogKind::Info,
+                    "目标已是同一来源的工作副本，改为增量更新（svn update）",
+                );
+                self.run_command(&["update".to_owned()], Some(dst), Sink::Log)?;
+                self.restore_excludes(dst, restore)?;
+                self.enforce_excludes(dst, excludes)?;
+                self.log(LogKind::Ok, "======== 增量更新完成 ========");
+                Ok(TaskResult::Downloaded {
+                    updated: true,
+                    dst: dst.to_path_buf(),
+                })
+            }
+            LocalKind::None | LocalKind::Fresh => {
+                if let Some(parent) = dst.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = fs::create_dir_all(parent);
+                }
+                self.log(LogKind::Phase, "============ SVN 下载 ============");
+                self.log(LogKind::Info, format!("目标: {}", dst.display()));
+                let args = vec![
+                    "checkout".to_owned(),
+                    "--depth=immediates".to_owned(),
+                    url.to_owned(),
+                    dst.to_string_lossy().into_owned(),
+                ];
+                let parent = dst.parent().map(Path::to_path_buf);
+                self.run_command(&args, parent.as_deref(), Sink::Log)?;
+                for name in local::local_dirs(dst, "") {
+                    self.walk_download(dst, &name, excludes)?;
+                }
+                // 逐层算法只处理目录；排除清单里的单个文件在这里补一刀。
+                self.enforce_excludes(dst, excludes)?;
+                self.log(LogKind::Ok, "======== 下载完成 ========");
+                Ok(TaskResult::Downloaded {
+                    updated: false,
+                    dst: dst.to_path_buf(),
+                })
+            }
+        }
+    }
+
     fn execute(&mut self, op: &SvnOp) -> Result<TaskResult, TaskError> {
         match op {
             SvnOp::Info { target: _ } => {
@@ -823,6 +963,12 @@ impl Runner {
                     .map_err(|err| TaskError::parse(err.0))?;
                 Ok(TaskResult::List(items))
             }
+            SvnOp::Download {
+                url,
+                dst,
+                excludes,
+                restore,
+            } => self.download(url, dst, excludes, restore),
             SvnOp::Export { url, dst, .. } => {
                 self.log(LogKind::Phase, "============ SVN 导出 ============");
                 self.log(LogKind::Info, format!("地址: {url}"));

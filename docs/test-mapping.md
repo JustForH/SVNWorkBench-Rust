@@ -67,3 +67,19 @@
 | E2E-LOG-FOLD-LIVE | 运行日志默认折叠、真实命令日志进入面板 | 真实工作流测试末尾展开日志 | auto | 自动扩展断言保持原版 |
 | DIALOG-CERT-UI | 证书弹窗（UI 绑定） | 无窗口测试暂未单列 | partial | Runner 重试流程已由 hub_fake_svn 覆盖；弹窗交互阶段 6 补齐 |
 | E2E-CANCEL-UI | 取消任务按钮 | — | partial | Hub 取消已测；按钮联动阶段 6 手动/自动补齐 |
+
+## 阶段 4 新增映射
+
+| 临时 ID | 源行为（Python 测试/模块） | Rust 测试 | 状态 | 备注 |
+|---|---|---|---|---|
+| RB-LIST-XML | `svn list --xml` 解析、目录在前/排序、大小与日期 | `svnwb-core::xml` list 测试；`ui_real_workflow` 浏览器根列表断言 | auto | |
+| RB-COLLECTION | 集合根 HTTP 索引解析、401 缓存凭据复用、非索引失败 | `svnwb-svn/tests/collection.rs`（3 项）；`core::xml::repo_index` | auto | 集合根 401 弹窗重试 partial |
+| RB-LAZY-TREE | 目录树懒加载/右列表双击目录导航 | `ui_real_workflow::repo_browser_lazy_tree_cat_and_checkout_with_exclusion` | auto | |
+| RB-CAT-VIEW | 查看内容（svn cat 原始字节、编码、截断/二进制提示） | `ui_real_workflow` 查看 guide.md 弹窗（共 2 行/编码/关闭）；`core::encoding` 编码测试 | auto | 右键复制菜单阶段 6 |
+| RB-RECENT-URLS | 最近地址去重/上限 10/成功转到才记录 | `core::urlutil` 单测；`config` 最近地址测试 | partial | 浏览器“转到”成功记录路径阶段 6 逐条 UI 断言 |
+| RB-EXPORT | 导出到…、目标存在 --force | `hub_real_svn::diff_cat_and_export_with_encoding_and_force` | auto | 文件选择分支手动/阶段 6 |
+| DL-SET-DEPTH | 逐层 set-depth 首次检出（目录与单文件排除） | `hub_real_svn::download_does_layered_set_depth_excludes_restores_and_rejects_conflicts`；`core::download` 单测 | auto | |
+| DL-UPDATE-RESTORE | 同源工作副本增量更新、先恢复后排除 | 同上 Download 测试；阶段 4 UI 检出测试（excludes 落盘） | auto | |
+| DL-OTHER-WORKCOPY | 异源工作副本/文件占用/非工作副本校验 | 同上下载测试（异源、文件占位、非空目录）；`core::download` 分类单测 | auto | |
+| DL-CHECKOUT-UI | 检出选择框勾选/懒加载/开始下载/回写配置 | `ui_real_workflow` 仓库浏览+检出测试 | auto | |
+| DL-EXISTING-WC-HAVE | 同源工作副本读取 `status -v` 初始化勾选与恢复清单 | `local::read_status_have` + Hub 同源恢复测试 | partial | 对话框同源交互 UI 断言阶段 6 补齐 |

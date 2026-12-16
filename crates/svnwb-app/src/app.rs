@@ -3,6 +3,7 @@
 //!
 //! 仅为测试/嵌入保留 `preview_data` 模式（示例改动、不调用 svn）。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -12,14 +13,19 @@ use cpui::{
 };
 use svnwb_config::ConfigStore;
 use svnwb_core::change_list::{ChangeListState, Modifiers};
+use svnwb_core::download::LocalKind;
+use svnwb_core::encoding::{CAT_ENCODING_CHOICES, cat_display};
 use svnwb_core::paths::{APP_NAME, log_dir};
 use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
-use svnwb_core::urlutil::decode_svn_url;
+use svnwb_core::urlutil::{decode_svn_url, is_excluded, topmost_paths};
+use svnwb_svn::local::{read_local_kind, read_status_have};
 use svnwb_svn::{
     Event as SvnEvent, Hub, HubOptions, LogKind as SvnLogKind, Reply, SvnOp, TaskError,
     TaskErrorKind, TaskResult,
 };
+
+use crate::browser::{BrowserItem, BrowserReply, BrowserService, Listing};
 
 use crate::sample::sample_changes;
 use crate::theme::{color, cpui_theme};
@@ -105,13 +111,26 @@ enum ThemeAction {
 /// 正在等待结果的任务类型（用于把 Done 事件路由回界面状态）。
 #[derive(Debug, Clone)]
 enum PendingKind {
-    Probe { origin: ProbeOrigin, path: String },
-    Status { quiet: bool },
+    Probe {
+        origin: ProbeOrigin,
+        path: String,
+    },
+    Status {
+        quiet: bool,
+    },
     Update,
-    Add { count: usize },
+    Add {
+        count: usize,
+    },
     Revert,
     Delete,
     Commit,
+    Download {
+        dst: PathBuf,
+        url: String,
+        excludes: Vec<String>,
+    },
+    Export,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +143,21 @@ enum ProbeOrigin {
 /// 需要用户确认后才会执行的 SVN 操作。
 #[derive(Debug, Clone)]
 enum ConfirmAction {
-    Commit { paths: Vec<String>, message: String },
-    Revert { plan: RevertPlan },
-    Delete { paths: Vec<String> },
+    Commit {
+        paths: Vec<String>,
+        message: String,
+    },
+    Revert {
+        plan: RevertPlan,
+    },
+    Delete {
+        paths: Vec<String>,
+    },
+    Export {
+        url: String,
+        dst: PathBuf,
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +173,77 @@ struct ConfirmDialog {
 enum AskDialog {
     Auth { message: String },
     Cert { message: String },
+}
+
+#[derive(Debug, Clone)]
+enum DirLoad {
+    Loading,
+    Loaded(Vec<BrowserItem>),
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+enum BrowserMenuAction {
+    Checkout(String),
+    Export(String),
+    ViewCat(String),
+    Refresh(String),
+    Copy(String),
+    ViewLog(String),
+}
+
+#[derive(Debug, Clone)]
+enum CheckoutUiAction {
+    Select(String),
+    Toggle(String),
+    Expand(String),
+}
+
+#[derive(Debug, Clone)]
+struct CatState {
+    url: String,
+    raw: Vec<u8>,
+    encoding: Option<&'static str>,
+    loading: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CheckoutNode {
+    rel: String,
+    name: String,
+    is_dir: bool,
+    url: String,
+    children_loaded: bool,
+    expanded: bool,
+    loading: bool,
+    checked: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CheckoutState {
+    url: String,
+    dst: String,
+    nodes: BTreeMap<String, CheckoutNode>,
+    selected: Option<String>,
+    loading_root: bool,
+    local_kind: LocalKind,
+    have: BTreeSet<String>,
+    last_dst: String,
+    notice: String,
+    initial_excludes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CheckoutRow {
+    rel: String,
+    name: String,
+    depth: usize,
+    is_dir: bool,
+    expanded: bool,
+    loading: bool,
+    checked: bool,
+    error: Option<String>,
 }
 
 /// 主应用状态。所有界面状态都由应用持有，主题切换只换颜色、不重建状态。
@@ -185,6 +287,28 @@ pub struct WorkbenchApp {
     context_target: Option<Response>,
     diff_mode: DiffMode,
     commit_dialog_open: bool,
+
+    browser: BrowserService,
+    browser_open: bool,
+    browser_url_input: String,
+    browser_root_url: String,
+    browser_url: String,
+    browser_items: Vec<BrowserItem>,
+    browser_dirs: BTreeMap<String, DirLoad>,
+    browser_collection_roots: BTreeSet<String>,
+    browser_expanded: BTreeSet<String>,
+    browser_selected: Option<String>,
+    browser_loading: bool,
+    browser_error: Option<String>,
+    browser_pending: usize,
+    browser_pending_recent: Option<String>,
+    browser_recent: Vec<String>,
+    browser_ctx_url: Option<String>,
+    browser_row_resp: BTreeMap<String, Response>,
+    export_url: Option<String>,
+    export_name: String,
+    checkout: Option<CheckoutState>,
+    cat: Option<CatState>,
 
     log_expanded: bool,
     log_lines: Vec<LogLine>,
@@ -278,6 +402,10 @@ impl WorkbenchApp {
         });
         let startup_pending = !wc_path.is_empty();
         let startup_from_config = cli_wc.is_none() && !wc_path.is_empty();
+        let browser_recent = config
+            .as_ref()
+            .map(|store| store.settings().recent_repo_urls.clone())
+            .unwrap_or_default();
 
         Self {
             started_at,
@@ -315,6 +443,27 @@ impl WorkbenchApp {
             context_target: None,
             diff_mode,
             commit_dialog_open: false,
+            browser: BrowserService::new(),
+            browser_open: false,
+            browser_url_input: String::new(),
+            browser_root_url: String::new(),
+            browser_url: String::new(),
+            browser_items: Vec::new(),
+            browser_dirs: BTreeMap::new(),
+            browser_collection_roots: BTreeSet::new(),
+            browser_expanded: BTreeSet::new(),
+            browser_selected: None,
+            browser_loading: false,
+            browser_error: None,
+            browser_pending: 0,
+            browser_pending_recent: None,
+            browser_recent,
+            browser_ctx_url: None,
+            browser_row_resp: BTreeMap::new(),
+            export_url: None,
+            export_name: String::new(),
+            checkout: None,
+            cat: None,
             log_expanded: false,
             log_lines: initial_log_lines(),
             status_text: "就绪".into(),
@@ -458,6 +607,24 @@ impl WorkbenchApp {
     /// 后台任务是否正在运行。
     pub fn hub_busy(&self) -> bool {
         self.hub.is_busy() || self.pending.is_some()
+    }
+
+    /// 浏览服务是否有未完成的读取请求。
+    pub fn browser_busy(&self) -> bool {
+        self.browser_pending > 0 || self.browser.is_busy()
+    }
+
+    /// 仓库浏览页是否打开。
+    pub fn browser_open(&self) -> bool {
+        self.browser_open
+    }
+
+    /// 当前仓库浏览右侧列表条目（名称, 是否目录）。
+    pub fn browser_item_names(&self) -> Vec<(String, bool)> {
+        self.browser_items
+            .iter()
+            .map(|item| (item.name.clone(), item.is_dir()))
+            .collect()
     }
 
     fn current_wc(&self) -> Option<PathBuf> {
@@ -825,6 +992,9 @@ impl WorkbenchApp {
             ConfirmAction::Delete { paths } => {
                 let _ = self.start_op(SvnOp::Delete { wc, paths }, PendingKind::Delete);
             }
+            ConfirmAction::Export { url, dst, force } => {
+                self.start_export(url, dst, force);
+            }
         }
     }
 
@@ -962,6 +1132,40 @@ impl WorkbenchApp {
                 self.commit_message.clear();
                 self.start_status(true);
             }
+            (
+                Some(PendingKind::Download { dst, url, excludes }),
+                TaskResult::Downloaded { updated, .. },
+            ) => {
+                // 检出/更新成功：回写地址与本地目录，收起仓库浏览回到工作台并刷新。
+                self.checkout = None;
+                self.browser_open = false;
+                self.svn_url = url.clone();
+                self.url_auto = Some(url.clone());
+                self.wc_path = dst.display().to_string();
+                self.wc_ok_path = Some(
+                    resolve_wc_path(&self.wc_path)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                let ws = self.wc_path.clone();
+                if let Some(config) = &mut self.config
+                    && let Err(err) = config.update_fields(&url, &ws, &excludes)
+                {
+                    self.append_log(LogKind::Warn, format!("保存配置失败: {err}"));
+                }
+                self.notify(
+                    NoticeKind::Ok,
+                    if updated {
+                        "更新完成，已按所选条目对齐工作副本"
+                    } else {
+                        "下载完成"
+                    },
+                );
+                self.start_status(true);
+            }
+            (Some(PendingKind::Export), TaskResult::Exported(path)) => {
+                self.notify(NoticeKind::Ok, format!("导出完成：{}", path.display()));
+            }
             (_, other) => {
                 self.append_log(LogKind::Warn, format!("收到未预期的任务结果: {other:?}"));
             }
@@ -1018,6 +1222,544 @@ impl WorkbenchApp {
         match &self.last_log_path {
             Some(path) => self.notify(NoticeKind::Info, format!("最近日志：{}", path.display())),
             None => self.notify(NoticeKind::Info, "尚无运行日志"),
+        }
+    }
+
+    // ---------------- 仓库浏览 / 检出 / 查看内容 ----------------
+
+    fn record_recent(&mut self, url: &str) {
+        let next = svnwb_core::urlutil::push_recent_url(
+            &self.browser_recent,
+            url,
+            svnwb_core::urlutil::RECENT_URL_LIMIT,
+        );
+        self.browser_recent = next.clone();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_recent_urls(&next)
+        {
+            self.append_log(LogKind::Warn, format!("保存最近地址失败: {err}"));
+        }
+    }
+
+    fn open_browser(&mut self) {
+        if self.preview_data {
+            self.notify(NoticeKind::Info, "阶段 1 预览：仓库浏览器将在阶段 4 接入");
+            return;
+        }
+        self.browser_open = true;
+        let url = self.svn_url.trim().trim_end_matches('/').to_owned();
+        if url.is_empty() {
+            if self.browser_url.is_empty() {
+                self.browser_error = Some("请在地址栏填写 SVN 地址后点“转到”".into());
+            }
+            return;
+        }
+        if self.browser_root_url != url || self.browser_url != url {
+            self.browser_go(url, false);
+        }
+    }
+
+    fn browser_go(&mut self, url: String, record_recent: bool) {
+        let url = url.trim().trim_end_matches('/').to_owned();
+        if url.is_empty() {
+            self.browser_error = Some("请填写 SVN 地址".into());
+            return;
+        }
+        self.browser_root_url = url.clone();
+        self.browser_url = url.clone();
+        self.browser_url_input = url.clone();
+        self.browser_dirs.clear();
+        self.browser_expanded.clear();
+        self.browser_collection_roots.clear();
+        self.browser_ctx_url = None;
+        self.browser_selected = None;
+        self.browser_items.clear();
+        self.browser_error = None;
+        self.browser_loading = true;
+        self.browser_pending_recent = if record_recent {
+            Some(url.clone())
+        } else {
+            None
+        };
+        self.browser_dirs.insert(url.clone(), DirLoad::Loading);
+        self.browser_request_list(&url);
+    }
+
+    fn browser_request_list(&mut self, url: &str) {
+        self.browser_pending += 1;
+        self.browser.list(url, self.trust_cert);
+    }
+
+    fn browser_ensure_loaded(&mut self, url: &str) {
+        if matches!(
+            self.browser_dirs.get(url),
+            Some(DirLoad::Loaded(_) | DirLoad::Loading)
+        ) {
+            return;
+        }
+        self.browser_dirs.insert(url.to_owned(), DirLoad::Loading);
+        self.browser_request_list(url);
+    }
+
+    fn browser_navigate_dir(&mut self, url: &str) {
+        self.browser_url = url.to_owned();
+        self.browser_url_input = url.to_owned();
+        self.browser_selected = Some(url.to_owned());
+        self.browser_ctx_url = None;
+        self.browser_error = None;
+        if let Some(DirLoad::Loaded(items)) = self.browser_dirs.get(url) {
+            self.browser_items = items.clone();
+            self.browser_loading = false;
+        } else {
+            self.browser_items.clear();
+            self.browser_loading = true;
+            if !matches!(self.browser_dirs.get(url), Some(DirLoad::Loading)) {
+                self.browser_dirs.insert(url.to_owned(), DirLoad::Loading);
+                self.browser_request_list(url);
+            }
+        }
+    }
+
+    fn browser_refresh_url(&mut self, url: &str) {
+        self.browser_dirs.insert(url.to_owned(), DirLoad::Loading);
+        self.browser_request_list(url);
+        if url == self.browser_url {
+            self.browser_loading = true;
+            self.browser_error = None;
+        }
+    }
+
+    fn browser_tree_rows(&self) -> Vec<(String, String, usize, bool, bool, bool)> {
+        // (url, label, depth, expanded, loading, is_collection)
+        let mut rows = Vec::new();
+        let root = self.browser_root_url.clone();
+        if root.is_empty() {
+            return rows;
+        }
+        let root_label = if self.browser_collection_roots.contains(&root) {
+            "仓库列表".to_owned()
+        } else {
+            let tail = root
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(&root);
+            let decoded = decode_svn_url(tail);
+            if decoded.is_empty() {
+                root.clone()
+            } else {
+                decoded
+            }
+        };
+        fn walk(
+            state: &WorkbenchApp,
+            url: &str,
+            label: &str,
+            depth: usize,
+            rows: &mut Vec<(String, String, usize, bool, bool, bool)>,
+        ) {
+            let expanded = state.browser_expanded.contains(url);
+            let loading = matches!(state.browser_dirs.get(url), Some(DirLoad::Loading));
+            let collection = state.browser_collection_roots.contains(url);
+            rows.push((
+                url.to_owned(),
+                label.to_owned(),
+                depth,
+                expanded,
+                loading,
+                collection,
+            ));
+            if !expanded {
+                return;
+            }
+            if let Some(DirLoad::Loaded(items)) = state.browser_dirs.get(url) {
+                let mut dirs: Vec<&BrowserItem> = items.iter().filter(|i| i.is_dir()).collect();
+                dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                for item in dirs {
+                    walk(state, &item.url, &item.name, depth + 1, rows);
+                }
+            }
+        }
+        walk(self, &root, &root_label, 0, &mut rows);
+        rows
+    }
+
+    fn drain_browser_events(&mut self) {
+        if self.preview_data {
+            return;
+        }
+        while let Some(reply) = self.browser.try_recv() {
+            self.browser_pending = self.browser_pending.saturating_sub(1);
+            match reply {
+                BrowserReply::Listed { url, result } => {
+                    let for_checkout = self.checkout.as_ref().is_some_and(|state| {
+                        state.url == url || state.nodes.values().any(|n| n.url == url)
+                    });
+                    if for_checkout {
+                        self.on_checkout_listing(&url, result);
+                    } else {
+                        self.on_browser_listing(&url, result);
+                    }
+                }
+                BrowserReply::Cat { url, result } => match result {
+                    Ok(raw) => {
+                        if let Some(cat) = &mut self.cat
+                            && cat.url == url
+                        {
+                            cat.raw = raw;
+                            cat.loading = false;
+                        }
+                    }
+                    Err(err) => {
+                        if self.cat.as_ref().is_some_and(|cat| cat.url == url) {
+                            self.cat = None;
+                        }
+                        let first = err.lines().next().unwrap_or("读取内容失败").to_owned();
+                        self.toast = Some((first, NoticeKind::Error));
+                        self.append_log(LogKind::Err, err);
+                    }
+                },
+            }
+        }
+    }
+
+    fn on_browser_listing(&mut self, url: &str, result: Result<Listing, String>) {
+        let go_pending = self.browser_pending_recent.as_deref() == Some(url);
+        match result {
+            Ok(listing) => {
+                if listing.collection {
+                    self.browser_collection_roots.insert(url.to_owned());
+                }
+                self.browser_dirs
+                    .insert(url.to_owned(), DirLoad::Loaded(listing.items.clone()));
+                if url == self.browser_url {
+                    self.browser_items = listing.items;
+                    self.browser_loading = false;
+                    self.browser_error = None;
+                }
+                if go_pending {
+                    self.browser_pending_recent = None;
+                    self.record_recent(url);
+                }
+            }
+            Err(err) => {
+                self.browser_dirs.insert(url.to_owned(), DirLoad::Failed);
+                if url == self.browser_url {
+                    self.browser_items.clear();
+                    self.browser_loading = false;
+                    self.browser_error = Some(err);
+                }
+                if go_pending {
+                    self.browser_pending_recent = None;
+                }
+            }
+        }
+    }
+
+    fn on_browser_action(&mut self, ui: &mut Ui<'_>, action: BrowserMenuAction) {
+        match action {
+            BrowserMenuAction::Checkout(url) => self.open_checkout(url),
+            BrowserMenuAction::Export(url) => self.start_export_pick(ui, url),
+            BrowserMenuAction::ViewCat(url) => self.open_cat(url),
+            BrowserMenuAction::Refresh(url) => self.browser_refresh_url(&url),
+            BrowserMenuAction::Copy(url) => {
+                let decoded = decode_svn_url(&url);
+                ui.copy_text(&decoded);
+                self.status_text = format!("已复制地址：{decoded}");
+            }
+            BrowserMenuAction::ViewLog(url) => {
+                self.notify(
+                    NoticeKind::Info,
+                    format!("查看“{}”的提交记录将在阶段 5 接入", short_url(&url)),
+                );
+            }
+        }
+    }
+
+    fn start_export_pick(&mut self, ui: &mut Ui<'_>, url: String) {
+        if self.browser_collection_roots.contains(&url) {
+            self.notify(NoticeKind::Warn, "仓库集合根不是具体仓库，不能导出");
+            return;
+        }
+        let tail = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("export");
+        let name = decode_svn_url(tail);
+        self.export_name = if name.is_empty() {
+            "export".into()
+        } else {
+            name
+        };
+        self.export_url = Some(url);
+        ui.show_file_dialog(
+            "export_parent",
+            FileDialog::open_folder().title("导出到文件夹"),
+        );
+    }
+
+    fn start_export(&mut self, url: String, dst: PathBuf, force: bool) {
+        let _ = self.start_op(SvnOp::Export { url, dst, force }, PendingKind::Export);
+    }
+
+    fn open_cat(&mut self, url: String) {
+        if self.browser_collection_roots.contains(&url) {
+            return;
+        }
+        self.cat = Some(CatState {
+            url: url.clone(),
+            raw: Vec::new(),
+            encoding: None,
+            loading: true,
+        });
+        self.browser_pending += 1;
+        self.browser.cat(&url, self.trust_cert);
+    }
+
+    fn open_checkout(&mut self, url: String) {
+        if self.browser_collection_roots.contains(&url) || self.preview_data {
+            self.notify(NoticeKind::Warn, "仓库集合根不是具体仓库，不能直接检出");
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let initial_excludes = self
+            .config
+            .as_ref()
+            .map(|c| c.settings().excludes.clone())
+            .unwrap_or_default();
+        self.checkout = Some(CheckoutState {
+            url: url.clone(),
+            dst: String::new(),
+            nodes: BTreeMap::new(),
+            selected: None,
+            loading_root: true,
+            local_kind: LocalKind::None,
+            have: BTreeSet::new(),
+            last_dst: String::new(),
+            notice: "正在读取目录…".into(),
+            initial_excludes,
+        });
+        self.browser_pending += 1;
+        self.browser.list(&url, self.trust_cert);
+    }
+
+    fn on_checkout_listing(&mut self, url: &str, result: Result<Listing, String>) {
+        let Some(state) = &mut self.checkout else {
+            return;
+        };
+        let is_root = state.url == url;
+        let parent_rel = if is_root {
+            String::new()
+        } else {
+            state
+                .nodes
+                .values()
+                .find(|node| node.url == url)
+                .map(|node| node.rel.clone())
+                .unwrap_or_default()
+        };
+        if is_root {
+            state.loading_root = false;
+        } else if let Some(node) = state.nodes.get_mut(&parent_rel) {
+            node.loading = false;
+        }
+        match result {
+            Ok(listing) => {
+                let same = state.local_kind == LocalKind::Same;
+                for item in listing.items {
+                    let rel = if is_root {
+                        item.name.clone()
+                    } else {
+                        format!("{parent_rel}/{}", item.name)
+                    };
+                    if state.nodes.contains_key(&rel) {
+                        continue;
+                    }
+                    let checked = if same {
+                        state.have.contains(&rel)
+                    } else {
+                        !is_excluded(&rel, &state.initial_excludes)
+                    };
+                    let is_dir = item.is_dir();
+                    state.nodes.insert(
+                        rel.clone(),
+                        CheckoutNode {
+                            rel,
+                            name: item.name,
+                            is_dir,
+                            url: item.url,
+                            children_loaded: true,
+                            expanded: false,
+                            loading: false,
+                            checked,
+                            error: None,
+                        },
+                    );
+                }
+                if is_root {
+                    state.notice = if state.nodes.is_empty() {
+                        "（空目录）".into()
+                    } else {
+                        String::new()
+                    };
+                }
+            }
+            Err(err) => {
+                if let Some(node) = state.nodes.get_mut(&parent_rel) {
+                    node.error = Some(first_line(&err));
+                    node.children_loaded = false;
+                }
+                if is_root {
+                    state.notice = first_line(&err);
+                }
+            }
+        }
+    }
+
+    fn refresh_checkout_local(&mut self, state: &mut CheckoutState) {
+        let dst = state.dst.trim().to_owned();
+        if dst == state.last_dst {
+            return;
+        }
+        state.last_dst = dst.clone();
+        state.have.clear();
+        if dst.is_empty() {
+            state.local_kind = LocalKind::None;
+            state.notice = "请填写本地目录".into();
+            return;
+        }
+        let path = resolve_wc_path(&dst);
+        let kind = read_local_kind(&state.url, &path, "svn");
+        state.local_kind = kind;
+        state.notice = match kind {
+            LocalKind::None => "目标目录不存在，将开始首次检出".into(),
+            LocalKind::Fresh => "目标目录为空，将开始首次检出".into(),
+            LocalKind::Same => match read_status_have(&path, "svn") {
+                Some(have) => {
+                    state.have = have;
+                    // 已加载节点按本地是否存在重算勾选。
+                    let have_snapshot = state.have.clone();
+                    for node in state.nodes.values_mut() {
+                        node.checked = have_snapshot.contains(&node.rel);
+                    }
+                    "目标已是同源工作副本：将更新到所选".into()
+                }
+                None => "目标已是同源工作副本，但读取本地排除状态失败".into(),
+            },
+            LocalKind::Other => "目标目录已是其他来源的工作副本，不能覆盖".into(),
+            LocalKind::Unknown => "目标目录非空且不是 SVN 工作副本，无法检出".into(),
+            LocalKind::File => "本地目录路径已被文件占用".into(),
+        };
+    }
+
+    fn checkout_rows(state: &CheckoutState) -> Vec<CheckoutRow> {
+        fn parent_of(rel: &str) -> &str {
+            rel.rsplit_once('/').map_or("", |(parent, _)| parent)
+        }
+        fn walk(state: &CheckoutState, parent: &str, depth: usize, rows: &mut Vec<CheckoutRow>) {
+            let mut children: Vec<&CheckoutNode> = state
+                .nodes
+                .values()
+                .filter(|node| parent_of(&node.rel) == parent)
+                .collect();
+            children.sort_by(|a, b| {
+                (u8::from(!a.is_dir), a.name.as_str()).cmp(&(u8::from(!b.is_dir), b.name.as_str()))
+            });
+            for node in children {
+                rows.push(CheckoutRow {
+                    rel: node.rel.clone(),
+                    name: node.name.clone(),
+                    depth,
+                    is_dir: node.is_dir,
+                    expanded: node.expanded,
+                    loading: node.loading,
+                    checked: node.checked,
+                    error: node.error.clone(),
+                });
+                if node.is_dir && node.expanded && node.children_loaded {
+                    let depth = depth + 1;
+                    walk(state, &node.rel, depth, rows);
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        walk(state, "", 0, &mut rows);
+        rows
+    }
+
+    fn apply_checkout_toggle(
+        state: &mut CheckoutState,
+        rel: &str,
+        expanded_url: &str,
+    ) -> Option<String> {
+        let _ = expanded_url;
+        let node = state.nodes.get(rel)?.clone();
+        let new_state = !node.checked;
+        let prefix = format!("{rel}/");
+        for (key, item) in state.nodes.iter_mut() {
+            if key == rel || key.starts_with(&prefix) {
+                item.checked = new_state;
+            }
+        }
+        if new_state {
+            // 勾选子节点时向上补齐祖先。
+            let mut current = rel;
+            while let Some((parent, _)) = current.rsplit_once('/') {
+                if let Some(item) = state.nodes.get_mut(parent) {
+                    item.checked = true;
+                }
+                current = parent;
+            }
+        }
+        if new_state && node.is_dir && !node.children_loaded && !node.loading {
+            if let Some(item) = state.nodes.get_mut(rel) {
+                item.loading = true;
+                item.error = None;
+            }
+            return Some(node.url);
+        }
+        None
+    }
+
+    fn checkout_confirm(&mut self, state: CheckoutState) {
+        let dst_text = state.dst.trim().to_owned();
+        if dst_text.is_empty() || !state.local_kind.can_proceed() {
+            return;
+        }
+        let dst = resolve_wc_path(&dst_text);
+        let unchecked: Vec<String> = state
+            .nodes
+            .values()
+            .filter(|node| !node.checked)
+            .map(|node| node.rel.clone())
+            .collect();
+        let excludes = topmost_paths(unchecked);
+        let restore = if state.local_kind == LocalKind::Same {
+            let restore_paths: Vec<String> = state
+                .nodes
+                .values()
+                .filter(|node| node.checked && !state.have.contains(&node.rel))
+                .map(|node| node.rel.clone())
+                .collect();
+            topmost_paths(restore_paths)
+        } else {
+            Vec::new()
+        };
+        let url = state.url.clone();
+        let started = self.start_op(
+            SvnOp::Download {
+                url: url.clone(),
+                dst: dst.clone(),
+                excludes: excludes.clone(),
+                restore,
+            },
+            PendingKind::Download { dst, url, excludes },
+        );
+        if started {
+            self.checkout = None;
         }
     }
 
@@ -1093,6 +1835,44 @@ impl WorkbenchApp {
             }
             _ => {}
         }
+        match ui.file_dialog_outcome("export_parent") {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                if let (Some(parent), Some(url)) = (paths.first(), self.export_url.take()) {
+                    let dst = parent.join(self.export_name.trim());
+                    if dst.exists() {
+                        self.confirm = Some(ConfirmDialog {
+                            action: ConfirmAction::Export {
+                                url,
+                                dst: dst.clone(),
+                                force: true,
+                            },
+                            title: "目标已存在".into(),
+                            body: format!(
+                                "目标已存在：{}\n\n确认后使用 --force 导出，仅覆盖同名文件，目标里的其他文件保留。",
+                                dst.display()
+                            ),
+                            ok_text: "覆盖导出".into(),
+                            danger: true,
+                        });
+                    } else {
+                        self.start_export(url, dst, false);
+                    }
+                }
+                ui.request_repaint();
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.export_url = None;
+                self.notify(
+                    NoticeKind::Warn,
+                    "系统没有可用的文件夹选择对话框，无法选择导出位置",
+                );
+                ui.request_repaint();
+            }
+            Some(FileDialogOutcome::Cancelled) => {
+                self.export_url = None;
+            }
+            _ => {}
+        }
     }
 
     fn draw_top_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) -> Option<ThemeAction> {
@@ -1109,7 +1889,7 @@ impl WorkbenchApp {
                     .font_bold()
                     .text_size(18.0)
                     .text_color(color(palette.text));
-                ui.text(format!("v{} · 阶段 3 工作副本", env!("CARGO_PKG_VERSION")))
+                ui.text(format!("v{} · 阶段 4 仓库浏览", env!("CARGO_PKG_VERSION")))
                     .text_sm()
                     .text_color(color(palette.muted));
                 ui.spacer();
@@ -1212,7 +1992,7 @@ impl WorkbenchApp {
                         .placeholder("https://svn.example.com/repos/project/trunk");
                     url_blurred = url_input.response().lost_focus();
                     if ui.button("仓库浏览").outline().clicked() {
-                        self.notify(NoticeKind::Info, "仓库浏览器将在阶段 4 接入");
+                        self.open_browser();
                     }
                     if ui.button("显示日志").outline().clicked() {
                         self.notify(NoticeKind::Info, "提交历史窗口将在阶段 5 接入");
@@ -1609,6 +2389,759 @@ impl WorkbenchApp {
         }
     }
 
+    fn browser_selected_item(&self) -> Option<BrowserItem> {
+        let selected = self.browser_selected.as_deref()?;
+        if let Some(item) = self.browser_items.iter().find(|i| i.url == selected) {
+            return Some(item.clone());
+        }
+        for load in self.browser_dirs.values() {
+            if let DirLoad::Loaded(items) = load
+                && let Some(item) = items.iter().find(|i| i.url == selected)
+            {
+                return Some(item.clone());
+            }
+        }
+        None
+    }
+
+    fn draw_repo_browser(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let mismatch_url = self.browser_url.clone();
+        ui.column().w_fill().h_fill().gap(8.0).children(|ui| {
+            // 地址栏 + 操作按钮
+            let mut go = false;
+            let mut go_from_recent: Option<String> = None;
+            let mut clear_recent = false;
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.text("仓库浏览")
+                    .font_bold()
+                    .text_size(16.0)
+                    .text_color(color(palette.text));
+                let input = ui
+                    .text_input(&mut self.browser_url_input)
+                    .w_fill()
+                    .aria_label("仓库地址")
+                    .placeholder("https://svn.example.com/repos/project/trunk");
+                if input.response().submitted() {
+                    go = true;
+                }
+                if ui.button("转到").primary().clicked() {
+                    go = true;
+                }
+                let recent_btn = ui.button("最近").outline().response();
+                let recent = self.browser_recent.clone();
+                let _ = ui
+                    .dropdown_menu(&recent_btn)
+                    .align(Align::End)
+                    .children(|ui| {
+                        if recent.is_empty() {
+                            ui.menu_item("（没有最近记录）").disabled(true);
+                        } else {
+                            for url in &recent {
+                                if ui.menu_item(url.as_str()).clicked() {
+                                    go_from_recent = Some(url.clone());
+                                }
+                            }
+                            ui.menu_separator();
+                            if ui.menu_item("清除最近记录").clicked() {
+                                clear_recent = true;
+                            }
+                        }
+                    });
+                if ui.button("刷新").outline().clicked() {
+                    let url = self.browser_url.clone();
+                    if !url.is_empty() {
+                        self.browser_refresh_url(&url);
+                    }
+                }
+                if ui.button("返回工作台").outline().clicked() {
+                    self.browser_open = false;
+                }
+            });
+            if go {
+                let url = self.browser_url_input.clone();
+                self.browser_go(url, true);
+            } else if let Some(url) = go_from_recent {
+                self.browser_url_input = url.clone();
+                self.browser_go(url, true);
+            }
+            if clear_recent {
+                self.browser_recent.clear();
+                if let Some(config) = &mut self.config {
+                    let _ = config.clear_recent_urls();
+                }
+                self.status_text = "已清除最近浏览记录".into();
+            }
+
+            // 当前选中项操作条
+            let selected = self.browser_selected_item();
+            let collection_root = self
+                .browser_collection_roots
+                .contains(self.browser_url.trim_end_matches('/'));
+            let selected_is_collection = selected
+                .as_ref()
+                .is_some_and(|item| self.browser_collection_roots.contains(&item.url));
+            let mut toolbar_action: Option<BrowserMenuAction> = None;
+            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                let item = selected.clone();
+                let is_dir = item.as_ref().is_some_and(BrowserItem::is_dir);
+                let is_file = item.as_ref().is_some_and(|i| !i.is_dir());
+                if ui
+                    .button("检出到…")
+                    .outline()
+                    .small()
+                    .disabled(!is_dir || selected_is_collection)
+                    .clicked()
+                    && let Some(item) = &item
+                {
+                    toolbar_action = Some(BrowserMenuAction::Checkout(item.url.clone()));
+                }
+                if ui
+                    .button("导出到…")
+                    .outline()
+                    .small()
+                    .disabled(item.is_none() || selected_is_collection)
+                    .clicked()
+                    && let Some(item) = &item
+                {
+                    toolbar_action = Some(BrowserMenuAction::Export(item.url.clone()));
+                }
+                if ui
+                    .button("查看内容")
+                    .outline()
+                    .small()
+                    .disabled(!is_file || selected_is_collection)
+                    .clicked()
+                    && let Some(item) = &item
+                {
+                    toolbar_action = Some(BrowserMenuAction::ViewCat(item.url.clone()));
+                }
+                if ui
+                    .button("刷新节点")
+                    .outline()
+                    .small()
+                    .disabled(item.is_none())
+                    .clicked()
+                    && let Some(item) = &item
+                {
+                    toolbar_action = Some(BrowserMenuAction::Refresh(item.url.clone()));
+                }
+                if ui
+                    .button("复制地址")
+                    .outline()
+                    .small()
+                    .disabled(item.is_none())
+                    .clicked()
+                    && let Some(item) = &item
+                {
+                    toolbar_action = Some(BrowserMenuAction::Copy(item.url.clone()));
+                }
+                ui.spacer();
+                ui.text(if collection_root {
+                    "仓库集合根：右侧列出服务器索引里的仓库，进入仓库后可浏览/检出"
+                } else {
+                    "左键选中 · 双击目录进入 / 文件查看内容 · 右键更多操作"
+                })
+                .text_sm()
+                .text_color(color(palette.muted));
+            });
+
+            // 左树右列表
+            let tree_rows = self.browser_tree_rows();
+            let mut tree_actions: Vec<(bool, String)> = Vec::new();
+            let items = self.browser_items.clone();
+            let mut list_actions: Vec<(u8, usize)> = Vec::new(); // 0 select, 1 open, 2 context
+            let mut row_resp: BTreeMap<String, Response> = BTreeMap::new();
+            let selected_url = self.browser_selected.clone();
+            let loading = self.browser_loading;
+            let error = self.browser_error.clone();
+            ui.row().w_fill().h_fill().gap(8.0).children(|ui| {
+                // 左侧懒加载目录树
+                ui.column()
+                    .w(270.0)
+                    .h_fill()
+                    .bg(color(palette.surface))
+                    .border(1.0, color(palette.border))
+                    .rounded(3.0)
+                    .p(6.0)
+                    .gap(2.0)
+                    .children(|ui| {
+                        if self.browser_root_url.is_empty() {
+                            ui.text("填写地址并点“转到”开始浏览")
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            return;
+                        }
+                        if tree_rows.is_empty() {
+                            ui.text("（暂无目录）")
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            return;
+                        }
+                        let _ = ui
+                            .list(tree_rows.len())
+                            .row_height(28.0)
+                            .fill()
+                            .show(|ui, row| {
+                                let (url, label, depth, expanded, is_loading, collection) =
+                                    &tree_rows[row];
+                                let is_current = mismatch_url == *url;
+                                let bg = if is_current {
+                                    palette.up_cur_bg
+                                } else {
+                                    palette.surface
+                                };
+                                ui.row()
+                                    .w_fill()
+                                    .h(28.0)
+                                    .gap(2.0)
+                                    .items_center()
+                                    .bg(color(bg))
+                                    .children(|ui| {
+                                        ui.container(Style::row().w(*depth as f32 * 12.0))
+                                            .children(|_| {});
+                                        let arrow = if *is_loading {
+                                            "…"
+                                        } else if *expanded {
+                                            "▾"
+                                        } else {
+                                            "▸"
+                                        };
+                                        if ui.button(arrow).ghost().small().clicked() {
+                                            tree_actions.push((true, url.clone()));
+                                        }
+                                        let text_color = if *collection {
+                                            palette.tree.added
+                                        } else {
+                                            palette.text
+                                        };
+                                        let btn =
+                                            ui.button(label.as_str()).ghost().small().response();
+                                        if btn.clicked() {
+                                            tree_actions.push((false, url.clone()));
+                                        }
+                                        let _ = text_color;
+                                    });
+                            });
+                    });
+                // 右侧条目列表
+                ui.column().w_fill().h_fill().gap(4.0).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .h(22.0)
+                        .px(8.0)
+                        .gap(0.0)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text("名称")
+                                .w_fill()
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            ui.text("后缀")
+                                .w(56.0)
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            ui.text("版本")
+                                .w(48.0)
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            ui.text("作者")
+                                .w(96.0)
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            ui.text("大小")
+                                .w(72.0)
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                            ui.text("日期")
+                                .w(104.0)
+                                .text_sm()
+                                .text_color(color(palette.muted));
+                        });
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .bg(color(palette.surface))
+                        .border(1.0, color(palette.border))
+                        .rounded(2.0)
+                        .children(|ui| {
+                            if let Some(err) = &error {
+                                ui.container(Style::column().fill().p(12.0).gap(4.0))
+                                    .children(|ui| {
+                                        ui.text("读取失败").text_color(color(palette.tree.deleted));
+                                        for line in err.lines() {
+                                            ui.text(line)
+                                                .text_sm()
+                                                .text_color(color(palette.muted));
+                                        }
+                                    });
+                            } else if loading && items.is_empty() {
+                                ui.container(Style::column().fill().p(12.0)).children(|ui| {
+                                    ui.text("（加载中…）").text_color(color(palette.muted));
+                                });
+                            } else if items.is_empty() {
+                                ui.container(Style::column().fill().p(12.0)).children(|ui| {
+                                    ui.text("（空目录）").text_color(color(palette.muted));
+                                });
+                            } else {
+                                let _ =
+                                    ui.list(items.len())
+                                        .row_height(30.0)
+                                        .fill()
+                                        .show(|ui, row| {
+                                            let item = &items[row];
+                                            let is_selected =
+                                                selected_url.as_deref() == Some(item.url.as_str());
+                                            let bg = if is_selected {
+                                                palette.up_cur_bg
+                                            } else {
+                                                palette.surface
+                                            };
+                                            let display_name = if item.is_dir() {
+                                                format!("▸ {}", item.name)
+                                            } else {
+                                                format!("  {}", item.name)
+                                            };
+                                            let ((), resp) = ui
+                                                .row()
+                                                .w_fill()
+                                                .h(30.0)
+                                                .px(8.0)
+                                                .gap(0.0)
+                                                .items_center()
+                                                .bg(color(bg))
+                                                .children_with_response(|ui| {
+                                                    ui.text(display_name)
+                                                        .w_fill()
+                                                        .mono()
+                                                        .text_size(12.5)
+                                                        .text_color(color(palette.text))
+                                                        .truncate();
+                                                    ui.text(svnwb_core::xml::file_suffix(
+                                                        &item.name,
+                                                    ))
+                                                    .w(56.0)
+                                                    .text_sm()
+                                                    .text_color(color(palette.muted));
+                                                    ui.text(item.revision.as_str())
+                                                        .w(48.0)
+                                                        .mono()
+                                                        .text_size(12.0)
+                                                        .text_color(color(palette.muted));
+                                                    ui.text(item.author.as_str())
+                                                        .w(96.0)
+                                                        .text_sm()
+                                                        .text_color(color(palette.muted))
+                                                        .truncate();
+                                                    ui.text(svnwb_core::xml::fmt_size(
+                                                        (!item.size.is_empty())
+                                                            .then_some(item.size.as_str()),
+                                                    ))
+                                                    .w(72.0)
+                                                    .text_sm()
+                                                    .text_color(color(palette.muted));
+                                                    ui.text(item.date.as_str())
+                                                        .w(104.0)
+                                                        .text_sm()
+                                                        .text_color(color(palette.muted));
+                                                });
+                                            row_resp.insert(item.url.clone(), resp);
+                                            if resp.secondary_clicked() {
+                                                list_actions.push((2, row));
+                                            } else if resp.clicked() {
+                                                if resp.clicks() >= 2 {
+                                                    list_actions.push((1, row));
+                                                } else {
+                                                    list_actions.push((0, row));
+                                                }
+                                            }
+                                        });
+                            }
+                        });
+                });
+            });
+            self.browser_row_resp = row_resp;
+            // 应用树操作
+            for (is_toggle, url) in tree_actions {
+                if is_toggle {
+                    if self.browser_expanded.contains(&url) {
+                        self.browser_expanded.remove(&url);
+                    } else {
+                        self.browser_expanded.insert(url.clone());
+                        self.browser_ensure_loaded(&url);
+                    }
+                } else {
+                    self.browser_navigate_dir(&url);
+                }
+            }
+            // 应用列表操作
+            let mut ctx_new: Option<String> = None;
+            let mut open_item: Option<BrowserItem> = None;
+            let mut select_url: Option<String> = None;
+            for (kind, row) in list_actions {
+                if let Some(item) = items.get(row) {
+                    match kind {
+                        0 => select_url = Some(item.url.clone()),
+                        1 => open_item = Some(item.clone()),
+                        _ => ctx_new = Some(item.url.clone()),
+                    }
+                }
+            }
+            if let Some(url) = select_url {
+                self.browser_selected = Some(url);
+                self.browser_ctx_url = None;
+            }
+            if let Some(url) = ctx_new {
+                self.browser_selected = Some(url.clone());
+                self.browser_ctx_url = Some(url);
+            }
+            if let Some(item) = open_item {
+                if item.is_dir() {
+                    self.browser_navigate_dir(&item.url);
+                } else {
+                    self.open_cat(item.url.clone());
+                }
+            }
+            // 右键菜单（每帧用该行最新响应继续声明）
+            if let Some(ctx_url) = self.browser_ctx_url.clone() {
+                if let Some(resp) = self.browser_row_resp.get(&ctx_url).copied() {
+                    let is_collection = self.browser_collection_roots.contains(&ctx_url);
+                    let is_dir = self
+                        .browser_items
+                        .iter()
+                        .find(|i| i.url == ctx_url)
+                        .map(BrowserItem::is_dir)
+                        .unwrap_or(true);
+                    let mut menu_action: Option<BrowserMenuAction> = None;
+                    let menu = ui.context_menu(&resp).children(|ui| {
+                        if is_dir && !is_collection && ui.menu_item("检出到…").clicked() {
+                            menu_action = Some(BrowserMenuAction::Checkout(ctx_url.clone()));
+                        }
+                        if !is_collection && ui.menu_item("导出到…").clicked() {
+                            menu_action = Some(BrowserMenuAction::Export(ctx_url.clone()));
+                        }
+                        if !is_dir && !is_collection && ui.menu_item("查看内容").clicked() {
+                            menu_action = Some(BrowserMenuAction::ViewCat(ctx_url.clone()));
+                        }
+                        if is_dir && ui.menu_item("刷新此节点").clicked() {
+                            menu_action = Some(BrowserMenuAction::Refresh(ctx_url.clone()));
+                        }
+                        if ui
+                            .menu_item("查看提交记录")
+                            .disabled(is_collection)
+                            .clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::ViewLog(ctx_url.clone()));
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("复制地址").clicked() {
+                            menu_action = Some(BrowserMenuAction::Copy(ctx_url.clone()));
+                        }
+                    });
+                    if let Some(action) = menu_action {
+                        self.browser_ctx_url = None;
+                        self.on_browser_action(ui, action);
+                    } else if menu.is_none() {
+                        self.browser_ctx_url = None;
+                    }
+                } else {
+                    self.browser_ctx_url = None;
+                }
+            }
+            if let Some(action) = toolbar_action {
+                self.on_browser_action(ui, action);
+            }
+        });
+    }
+
+    fn draw_checkout_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.checkout.take() else {
+            return;
+        };
+        self.refresh_checkout_local(&mut state);
+        let key = "checkout";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let rows = Self::checkout_rows(&state);
+        let mut cancel = false;
+        let mut confirm = false;
+        let mut pending_urls: Vec<String> = Vec::new();
+        let mut changed = false;
+        let palette = palette.clone();
+        let title = format!("检出 / 更新 · {}", short_url(&state.url));
+        let _ = ui.dialog(key).title(title).children(|ui| {
+            ui.text(state.url.as_str())
+                .text_sm()
+                .text_color(color(palette.muted))
+                .truncate();
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.text("本地目录").text_color(color(palette.text));
+                let _ = ui
+                    .text_input(&mut state.dst)
+                    .w_fill()
+                    .aria_label("本地目录")
+                    .placeholder("/path/to/local/checkout");
+            });
+            let notice_color = match state.local_kind {
+                LocalKind::Other | LocalKind::Unknown | LocalKind::File => palette.tree.deleted,
+                LocalKind::Same => palette.log.info,
+                _ => palette.muted,
+            };
+            ui.text(state.notice.as_str())
+                .text_sm()
+                .text_color(color(notice_color));
+            ui.column()
+                .w_fill()
+                .h(230.0)
+                .bg(color(palette.surface))
+                .border(1.0, color(palette.border))
+                .rounded(3.0)
+                .children(|ui| {
+                    if state.loading_root && rows.is_empty() {
+                        ui.container(Style::column().fill().p(10.0)).children(|ui| {
+                            ui.text("（加载中…）").text_color(color(palette.muted));
+                        });
+                        return;
+                    }
+                    if rows.is_empty() {
+                        ui.container(Style::column().fill().p(10.0)).children(|ui| {
+                            ui.text("（空目录）").text_color(color(palette.muted));
+                        });
+                        return;
+                    }
+                    let rows_snapshot = rows.clone();
+                    let mut actions: Vec<CheckoutUiAction> = Vec::new();
+                    let _ = ui
+                        .list(rows_snapshot.len())
+                        .row_height(28.0)
+                        .fill()
+                        .show(|ui, idx| {
+                            let row = &rows_snapshot[idx];
+                            let selected = state.selected.as_deref() == Some(row.rel.as_str());
+                            let bg = if selected {
+                                palette.up_cur_bg
+                            } else {
+                                palette.surface
+                            };
+                            let mut do_select = false;
+                            let mut do_toggle = false;
+                            let mut do_expand = false;
+                            ui.row()
+                                .w_fill()
+                                .h(28.0)
+                                .gap(2.0)
+                                .items_center()
+                                .bg(color(bg))
+                                .children(|ui| {
+                                    ui.container(Style::row().w(row.depth as f32 * 14.0 + 4.0))
+                                        .children(|_| {});
+                                    if row.is_dir {
+                                        let arrow = if row.loading {
+                                            "…"
+                                        } else if row.expanded {
+                                            "▾"
+                                        } else {
+                                            "▸"
+                                        };
+                                        if ui.button(arrow).ghost().small().clicked() {
+                                            do_expand = true;
+                                        }
+                                    } else {
+                                        ui.container(Style::row().w(22.0)).children(|_| {});
+                                    }
+                                    if ui
+                                        .button(if row.checked { "☑" } else { "☐" })
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        do_toggle = true;
+                                    }
+                                    let label = if row.loading {
+                                        "（加载中…）".to_owned()
+                                    } else if row.error.is_some() {
+                                        format!("{}（读取失败）", row.name)
+                                    } else if row.is_dir {
+                                        format!("{}/", row.name)
+                                    } else {
+                                        row.name.clone()
+                                    };
+                                    let color_name = if row.is_dir {
+                                        palette.accent
+                                    } else {
+                                        palette.text
+                                    };
+                                    let response = ui.button(label).ghost().small().response();
+                                    if response.clicked() {
+                                        if response.clicks() >= 2 && row.is_dir {
+                                            do_expand = true;
+                                        } else {
+                                            do_select = true;
+                                        }
+                                    }
+                                    let _ = color_name;
+                                });
+                            if do_toggle {
+                                actions.push(CheckoutUiAction::Toggle(row.rel.clone()));
+                            } else if do_expand {
+                                actions.push(CheckoutUiAction::Expand(row.rel.clone()));
+                            } else if do_select {
+                                actions.push(CheckoutUiAction::Select(row.rel.clone()));
+                            }
+                        });
+                    for action in actions {
+                        changed = true;
+                        match action {
+                            CheckoutUiAction::Select(rel) => state.selected = Some(rel),
+                            CheckoutUiAction::Toggle(rel) => {
+                                if let Some(url) = Self::apply_checkout_toggle(&mut state, &rel, "")
+                                {
+                                    pending_urls.push(url);
+                                }
+                            }
+                            CheckoutUiAction::Expand(rel) => {
+                                if let Some(node) = state.nodes.get_mut(&rel) {
+                                    node.expanded = !node.expanded;
+                                    if node.expanded
+                                        && node.is_dir
+                                        && !node.children_loaded
+                                        && !node.loading
+                                    {
+                                        node.loading = true;
+                                        node.error = None;
+                                        let url = node.url.clone();
+                                        pending_urls.push(url);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.text("勾选=下载，取消勾选=排除；单击只选中，点 ☑/☐ 或展开箭头")
+                    .text_sm()
+                    .text_color(color(palette.muted))
+                    .truncate();
+                ui.spacer();
+            });
+            let can_confirm = state.local_kind.can_proceed() && !state.dst.trim().is_empty();
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                let label = if state.local_kind.is_update() {
+                    "更新到所选"
+                } else {
+                    "开始下载"
+                };
+                if ui.button(label).primary().disabled(!can_confirm).clicked() {
+                    confirm = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if confirm || cancel || dismissed {
+            ui.close_dialog(key);
+            if confirm {
+                self.checkout = None;
+                self.checkout_confirm(state);
+            } else {
+                self.checkout = None;
+                self.status_text = "已取消检出/更新".into();
+            }
+            ui.request_repaint();
+            return;
+        }
+        for url in pending_urls {
+            self.browser_pending += 1;
+            self.browser.list(&url, self.trust_cert);
+        }
+        if changed {
+            ui.request_repaint();
+        }
+        self.checkout = Some(state);
+    }
+
+    fn draw_cat_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut cat) = self.cat.take() else {
+            return;
+        };
+        let key = "cat_view";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let palette = self.current_palette();
+        let (text, _enc, note, _binary) = cat_display(&cat.raw, cat.encoding);
+        let mut shown = if cat.loading {
+            "正在读取…".to_owned()
+        } else {
+            text
+        };
+        let mut close = false;
+        let mut encoding_choice: Option<Option<&'static str>> = None;
+        let tail = short_url(&cat.url);
+        let title = format!("查看内容 · {tail}");
+        let _ = ui.dialog(key).title(title).children(|ui| {
+            ui.text(cat.url.as_str())
+                .mono()
+                .text_size(12.0)
+                .text_color(color(palette.muted))
+                .truncate();
+            let _ = ui
+                .textarea(&mut shown)
+                .read_only()
+                .mono()
+                .no_wrap()
+                .multiline(14)
+                .w_fill();
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.text(note.as_str())
+                    .text_sm()
+                    .text_color(color(palette.muted))
+                    .truncate();
+                let enc_btn = ui.button("编码").outline().small().response();
+                let current = cat.encoding;
+                let _ = ui.dropdown_menu(&enc_btn).align(Align::End).children(|ui| {
+                    let auto = ui.menu_item("自动识别");
+                    let auto = if current.is_none() {
+                        auto.icon(IconName::Check)
+                    } else {
+                        auto
+                    };
+                    if auto.clicked() {
+                        encoding_choice = Some(None);
+                    }
+                    for (enc_key, label) in CAT_ENCODING_CHOICES {
+                        let item = ui.menu_item(label);
+                        let item = if current == Some(enc_key) {
+                            item.icon(IconName::Check)
+                        } else {
+                            item
+                        };
+                        if item.clicked() {
+                            encoding_choice = Some(Some(enc_key));
+                        }
+                    }
+                });
+                if ui.button("关闭").primary().small().clicked() {
+                    close = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if close || dismissed {
+            ui.close_dialog(key);
+            self.cat = None;
+            ui.request_repaint();
+            return;
+        }
+        if let Some(choice) = encoding_choice {
+            cat.encoding = choice;
+            ui.request_repaint();
+        }
+        self.cat = Some(cat);
+    }
+
     /// 真实模式的确认对话框（提交/还原/删除）。
     fn draw_real_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
         let Some(confirm) = self.confirm.clone() else {
@@ -1813,6 +3346,8 @@ impl WorkbenchApp {
         if self.commit_dialog_open
             || self.confirm.is_some()
             || self.ask.is_some()
+            || self.checkout.is_some()
+            || self.cat.is_some()
             || self.changes.is_empty()
         {
             return;
@@ -1924,8 +3459,9 @@ impl App for WorkbenchApp {
             }
         }
 
-        // 先收取后台任务事件（日志 / 认证证书请求 / 完成），再绘制本帧。
+        // 先收取后台任务与浏览事件（日志 / 认证证书请求 / 完成 / 目录 / 文件内容），再绘制本帧。
         self.drain_hub_events();
+        self.drain_browser_events();
         self.handle_file_dialogs(ui);
         if let Some(action) = self.pending_theme.take() {
             self.commit_theme_action(ui, action);
@@ -1941,6 +3477,7 @@ impl App for WorkbenchApp {
                     self.queue_theme_action(ui, action);
                 }
                 ui.separator();
+                let browser_open = self.browser_open;
                 ui.column()
                     .w_fill()
                     .h_fill()
@@ -1949,10 +3486,16 @@ impl App for WorkbenchApp {
                     .pb(6.0)
                     .gap(8.0)
                     .children(|ui| {
-                        self.draw_workspace(ui, &palette);
+                        if browser_open {
+                            self.draw_repo_browser(ui, &palette);
+                        } else {
+                            self.draw_workspace(ui, &palette);
+                        }
                     });
                 self.draw_real_confirm_dialog(ui);
                 self.draw_ask_dialog(ui);
+                self.draw_checkout_dialog(ui, &palette);
+                self.draw_cat_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
                 self.draw_status_bar(ui, &palette);
@@ -1964,7 +3507,11 @@ impl App for WorkbenchApp {
             self.startup_refresh();
         }
         if !self.preview_data
-            && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some())
+            && (self.hub.is_busy()
+                || self.pending.is_some()
+                || self.ask.is_some()
+                || self.browser_pending > 0
+                || self.browser.is_busy())
         {
             // 后台任务运行期间每 50ms 唤醒一次界面收取事件（空闲时不重绘）。
             ui.request_repaint_after(Duration::from_millis(50));
@@ -2056,6 +3603,25 @@ fn initial_log_lines() -> Vec<LogLine> {
 }
 
 /// 取文本末尾若干非空行（认证/证书弹窗展示 svn 错误摘要）。
+fn first_line(message: &str) -> String {
+    message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn short_url(url: &str) -> String {
+    let tail = url.trim_end_matches('/').rsplit('/').next().unwrap_or(url);
+    let decoded = decode_svn_url(tail);
+    if decoded.is_empty() {
+        url.to_owned()
+    } else {
+        decoded
+    }
+}
+
 fn tail_message(message: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = message
         .lines()

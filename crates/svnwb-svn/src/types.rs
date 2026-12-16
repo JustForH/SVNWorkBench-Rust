@@ -62,6 +62,10 @@ pub enum TaskResult {
     Status(Vec<ChangeEntry>),
     Updated,
     Completed,
+    Downloaded {
+        updated: bool,
+        dst: PathBuf,
+    },
     Committed {
         revision: Option<String>,
     },

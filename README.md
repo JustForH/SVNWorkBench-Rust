@@ -2,11 +2,20 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），视觉目标对齐 Winc 的扁平、克制、清晰的质感；功能复刻 TortoiseSVN 核心工作流。
 
-> **当前进度：阶段 3（真实工作副本页）已完成。** 主界面已接入真实 `svn info / status / add / commit / revert / delete / update`、确认框、认证/证书弹窗、后台任务事件与运行日志。仓库浏览、检出与更新选择、差异窗口、提交历史将在阶段 4/5 实现。
+> **当前进度：阶段 4（仓库浏览器、检出/更新与查看内容）已完成。** 主界面已接入真实工作副本页、仓库浏览（懒加载目录树、集合根 HTTP 索引、最近地址）、逐层 set-depth 检出/更新选择、导出与查看内容。差异窗口与提交历史将在阶段 5 实现。
 >
-> 文档：[阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
+> 文档：[阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
 ## 已实现
+
+### 阶段 4：仓库浏览器、检出/更新与查看内容
+
+- 仓库浏览页（主窗口内切换）：地址栏 + 转到 + 最近地址下拉（成功转到才记录，最多 10 条，可清除）、刷新、返回工作台；左侧懒加载目录树，右侧六列条目列表（名称/后缀/版本/作者/大小/日期）。
+- 仓库集合根：`svn list` 识别为集合根时回退 HTTP(S) 网页索引（curl，2 MiB/30 秒上限，复用同源缓存凭据，支持信任证书）；集合根禁止检出/导出/查看记录。
+- 操作条与右键菜单：检出到…、导出到…（目标存在时确认 `--force`）、查看内容、刷新节点、复制解码后地址、查看提交记录（阶段 5 占位）。
+- 检出/更新选择框：文件级勾选、懒加载展开、排除/恢复清单、同源工作副本读取 `svn status -v --xml` 初始化勾选、异源/文件占用/非空非工作副本校验；逐层 `set-depth`（exclude/immediates/infinity）检出与增量更新。
+- 查看内容：`svn cat` 原始字节 → 编码自动识别 + 手动编码切换、二进制提示、2 万行截断、只读等宽文本。
+- 截图：`docs/images/stage4-browser.png`。
 
 ### 阶段 3：真实工作副本页
 
@@ -39,6 +48,8 @@
 ![阶段 2：配置持久化与右键菜单](docs/images/stage2-context.png)
 
 ![阶段 3：真实工作副本页（本地 file:// 仓库）](docs/images/stage3-real.png)
+
+![阶段 4：仓库浏览器](docs/images/stage4-browser.png)
 
 ## 运行
 
@@ -93,7 +104,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前 **137 项测试**：core 84、config 9、svn 单元 12、假 svn 集成 6、真实 `svn`/`svnadmin` 集成 5、app 单元 10、无窗口 UI 8（阶段 1 预览模式）、真实工作流 UI 3。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前 **150 项测试**：core 88、config 9、svn 单元 16、集合根 HTTP 集成 3、假 svn 集成 6、真实 `svn`/`svnadmin` 集成 6、app 单元 10、无窗口 UI 8（阶段 1 预览模式）、真实工作流 UI 4。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 
@@ -103,7 +114,7 @@ cargo test --workspace --locked
 │   ├── svnwb-core/     纯逻辑：主题/JSON 主题、状态模型、改动列表状态机、XML/编码/URL/凭据/还原计划
 │   ├── svnwb-config/   _settings.json、旧配置迁移、原子写入
 │   ├── svnwb-svn/      SvnOp 参数与校验、Runner 执行/重试/日志、单任务 Hub、事件/结果类型
-│   ├── svnwb-app/      CPUI 应用：真实工作副本页、主题映射/注册表、自绘改动列表、确认与认证弹窗
+│   ├── svnwb-app/      CPUI 应用：工作副本页、仓库浏览/检出/查看内容、主题、自绘列表与弹窗
 │   └── svnwb/          可执行入口（二进制名 svnworkbench）
 ├── docs/               各阶段报告、测试迁移映射、截图
 ├── examples/themes/    JSON 自定义主题示例
@@ -116,7 +127,7 @@ cargo test --workspace --locked
 - [x] 阶段 1：骨架与 UI 基础（[报告](docs/stage-1-report.md)）
 - [x] 阶段 2：核心 SVN 层与配置存储（[报告](docs/stage-2-report.md)）
 - [x] 阶段 3：真实工作副本页（[报告](docs/stage-3-report.md)）
-- [ ] 阶段 4：仓库浏览器与检出/更新（懒加载树、集合根 HTTP 索引、逐层 set-depth、导出、查看内容）
+- [x] 阶段 4：仓库浏览器、检出/更新与查看内容（[报告](docs/stage-4-report.md)）
 - [ ] 阶段 5：差异与提交历史（内置差异视图、编码、meld、版本对比）
 - [ ] 阶段 6：凭据管理、343 项回归测试逐条映射补齐、AppImage 与 .deb 打包、ARM64/Wayland CI 验证
 

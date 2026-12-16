@@ -1,6 +1,7 @@
 //! SVNWorkBench 的 CPUI 界面层。
 
 pub mod app;
+pub mod browser;
 pub mod sample;
 pub mod theme;
 pub mod theme_registry;

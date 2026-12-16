@@ -397,3 +397,183 @@ printf '%s\n' '<?xml version="1.0"?><info><entry kind="dir" path="." revision="1
         "password leaked into logs:\n{logs}"
     );
 }
+
+fn pump_browser(
+    harness: &mut Harness<WorkbenchApp>,
+    what: &str,
+    pred: impl Fn(&WorkbenchApp) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if !harness.app.browser_busy() && pred(&harness.app) {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "timeout waiting for browser {what}: busy={} items={:?}",
+                harness.app.browser_busy(),
+                harness.app.browser_item_names()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    for _ in 0..3 {
+        harness.advance(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping browser UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    assert!(
+        Command::new("svnadmin")
+            .args(["create", repo.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url = format!("file://{}", repo.display());
+    let seed = tmp.path().join("seed");
+    let out = Command::new("svn")
+        .args(["checkout", &url, seed.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    fs::write(seed.join("readme.txt"), "hello\n").unwrap();
+    fs::create_dir_all(seed.join("docs/sub")).unwrap();
+    fs::write(seed.join("docs/guide.md"), "# guide\nline2\n").unwrap();
+    fs::write(seed.join("docs/sub/note.txt"), "note\n").unwrap();
+    run_svn(&seed, &["add", "readme.txt", "docs"]);
+    run_svn(&seed, &["commit", "-m", "seed tree"]);
+
+    let app = build_app(tmp.path(), Some(&seed), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+
+    // 打开仓库浏览：读取根目录，右侧列表显示 docs（目录）与 readme.txt
+    harness.click(Role::Button, "仓库浏览");
+    pump_browser(&mut harness, "root listing", |app| {
+        app.browser_open() && app.browser_item_names().len() == 2
+    });
+    assert_eq!(
+        harness.app.browser_item_names(),
+        vec![("docs".to_owned(), true), ("readme.txt".to_owned(), false)]
+    );
+
+    // 双击目录 docs → 懒加载其子项
+    harness.double_click(Role::Label, "▸ docs");
+    pump_browser(&mut harness, "docs listing", |app| {
+        app.browser_item_names() == vec![("sub".to_owned(), true), ("guide.md".to_owned(), false)]
+    });
+    assert!(harness.find(Role::Label, "▸ sub").is_some());
+    assert!(harness.find(Role::Label, "  guide.md").is_some());
+
+    // 双击文件 guide.md → 查看内容弹窗（svn cat + 只读等宽文本）
+    harness.double_click(Role::Label, "  guide.md");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if !harness.app.browser_busy()
+            && harness.find(Role::Dialog, "查看内容 · guide.md").is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cat dialog did not appear");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(harness.find(Role::Label, "共 2 行").is_some());
+    assert!(harness.find(Role::Button, "编码").is_some());
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(harness.find(Role::Dialog, "查看内容 · guide.md").is_none());
+
+    // 点树根按钮回到仓库根
+    harness.click(Role::Button, "repo");
+    pump_browser(&mut harness, "root again", |app| {
+        app.browser_item_names().len() == 2
+    });
+
+    // 选中 docs → 检出到… → 取消勾选 sub → 填本地目录 → 开始下载
+    let docs_label = harness.get(Role::Label, "▸ docs").center();
+    harness.click_at(docs_label);
+    harness.click(Role::Button, "检出到…");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if harness.find(Role::Dialog, "检出 / 更新 · docs").is_some()
+            && !harness.app.browser_busy()
+            && harness
+                .all(Role::Button)
+                .iter()
+                .filter(|b| b.name() == Some("☑"))
+                .count()
+                == 2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "checkout dialog did not load rows"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // 取消勾选第一行（目录 sub 排在前）
+    let checked = harness
+        .all(Role::Button)
+        .into_iter()
+        .filter(|b| b.name() == Some("☑"))
+        .collect::<Vec<_>>();
+    assert_eq!(checked.len(), 2);
+    harness.click_at(checked[0].center());
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(
+        harness
+            .all(Role::Button)
+            .iter()
+            .filter(|b| b.name() == Some("☑"))
+            .count(),
+        1
+    );
+
+    let dst = tmp.path().join("docs-wc");
+    let dst_input = harness.get(Role::TextInput, "本地目录").center();
+    harness.click_at(dst_input);
+    harness.type_text(&dst.display().to_string());
+    for _ in 0..4 {
+        harness.advance(Duration::from_millis(60));
+    }
+    let go = harness.get(Role::Button, "开始下载");
+    assert!(!go.node.is_disabled(), "填写合法目录后应可点击开始下载");
+    harness.click(Role::Button, "开始下载");
+
+    // 下载完成后收起仓库浏览、回到工作台并自动刷新状态
+    pump_until(&mut harness, "checkout download", |app| {
+        !app.browser_open()
+            && app.wc_path() == dst.display().to_string()
+            && app.svn_url() == format!("{url}/docs")
+            && app.status_text().contains("工作副本干净")
+    });
+    assert!(dst.join(".svn").exists());
+    assert_eq!(
+        fs::read_to_string(dst.join("guide.md")).unwrap(),
+        "# guide\nline2\n"
+    );
+    assert!(
+        !dst.join("sub").exists(),
+        "取消勾选的目录应被 set-depth 排除"
+    );
+
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert_eq!(saved.settings().dst, dst.display().to_string());
+    assert_eq!(saved.settings().svn_url, format!("{url}/docs"));
+    assert_eq!(saved.settings().excludes, vec!["sub"]);
+}

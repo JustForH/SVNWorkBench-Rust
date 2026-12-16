@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod change_list;
+pub mod download;
 pub mod encoding;
 pub mod paths;
 pub mod revert;

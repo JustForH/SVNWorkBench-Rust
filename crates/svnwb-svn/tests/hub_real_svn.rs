@@ -552,3 +552,176 @@ fn hub_validates_invalid_inputs_without_starting_task() {
     assert!(log.contains("# 目标: wc  模式: status  时间:"));
     assert!(log.contains("svn --non-interactive status --xml --no-ignore"));
 }
+
+#[test]
+fn download_does_layered_set_depth_excludes_restores_and_rejects_conflicts() {
+    let Some(mut fx) = setup_fixture("download") else {
+        return;
+    };
+    // 在 fixture 的工作副本里准备多层目录与文件并提交到仓库。
+    for (path, content) in [
+        ("a.txt", "a\n"),
+        ("keep.txt", "keep\n"),
+        ("lib/Win/win.txt", "win\n"),
+        ("lib/Mips/m.txt", "mips\n"),
+        ("docs/guide.md", "guide\n"),
+        ("docs/other.md", "other\n"),
+    ] {
+        let full = fx.wc.join(path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full, content).unwrap();
+    }
+    run_svn(&fx.wc, &["add", "a.txt", "keep.txt", "lib", "docs"]);
+    run_svn(&fx.wc, &["commit", "-m", "tree"]);
+
+    let dst = fx._tmp.path().join("dl");
+    // 1) 首次下载：目录排除 lib/Win + 文件排除 docs/guide.md（逐层 set-depth）
+    let (result, log_path) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Download {
+            url: fx.url.clone(),
+            dst: dst.clone(),
+            excludes: vec!["lib/Win".into(), "docs/guide.md".into()],
+            restore: vec![],
+        },
+    );
+    assert_eq!(
+        result,
+        TaskResult::Downloaded {
+            updated: false,
+            dst: dst.clone()
+        }
+    );
+    assert!(dst.join(".svn").exists());
+    assert!(dst.join("a.txt").exists() && dst.join("keep.txt").exists());
+    assert!(dst.join("lib/Mips/m.txt").exists());
+    assert!(!dst.join("lib/Win").exists(), "排除目录不应下载");
+    assert!(dst.join("docs/other.md").exists());
+    assert!(
+        !dst.join("docs/guide.md").exists(),
+        "排除的单个文件不应下载"
+    );
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("checkout --depth=immediates"));
+    assert!(log.contains("update --set-depth=immediates lib"));
+    assert!(log.contains("update --set-depth=exclude lib/Win"));
+    assert!(log.contains("update --set-depth=exclude docs/guide.md"));
+
+    // 2) 同源工作副本：先恢复 lib/Win 与 docs/guide.md，再排除 lib/Mips
+    let (result, log_path) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Download {
+            url: fx.url.clone(),
+            dst: dst.clone(),
+            excludes: vec!["lib/Mips".into()],
+            restore: vec!["lib/Win".into(), "docs/guide.md".into()],
+        },
+    );
+    assert_eq!(
+        result,
+        TaskResult::Downloaded {
+            updated: true,
+            dst: dst.clone()
+        }
+    );
+    assert!(dst.join("lib/Win/win.txt").exists());
+    assert!(dst.join("docs/guide.md").exists());
+    assert!(!dst.join("lib/Mips").exists());
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("改为增量更新"));
+    assert!(log.contains("update --set-depth=infinity lib/Win"));
+    assert!(log.contains("update --set-depth=exclude lib/Mips"));
+
+    // 3) 单个文件 a.txt：先排除、再恢复
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Download {
+            url: fx.url.clone(),
+            dst: dst.clone(),
+            excludes: vec!["a.txt".into()],
+            restore: vec![],
+        },
+    );
+    assert!(matches!(
+        result,
+        TaskResult::Downloaded { updated: true, .. }
+    ));
+    assert!(!dst.join("a.txt").exists());
+    assert!(dst.join("keep.txt").exists());
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Download {
+            url: fx.url.clone(),
+            dst: dst.clone(),
+            excludes: vec![],
+            restore: vec!["a.txt".into()],
+        },
+    );
+    assert!(matches!(
+        result,
+        TaskResult::Downloaded { updated: true, .. }
+    ));
+    assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "a\n");
+
+    // 4) 异源工作副本：拒绝并展示两个来源
+    let repo2 = fx._tmp.path().join("repo2");
+    assert!(
+        Command::new("svnadmin")
+            .args(["create", repo2.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url2 = format!("file://{}", repo2.display());
+    let (result, _, _) = run_task(
+        &mut fx.hub,
+        SvnOp::Download {
+            url: url2.clone(),
+            dst: dst.clone(),
+            excludes: vec![],
+            restore: vec![],
+        },
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("其他来源的工作副本"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains(&fx.url), "{}", err.message);
+    assert!(err.message.contains(&url2), "{}", err.message);
+
+    // 5) 目标是普通文件：Hub 校验直接拒绝
+    let blocked = fx._tmp.path().join("not-a-dir");
+    fs::write(&blocked, "x").unwrap();
+    let err = fx
+        .hub
+        .start(SvnOp::Download {
+            url: fx.url.clone(),
+            dst: blocked.clone(),
+            excludes: vec![],
+            restore: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("本地目录路径已被文件占用"),
+        "{err}"
+    );
+
+    // 6) 非空且不是工作副本的目录：任务失败并提示
+    let unknown = fx._tmp.path().join("junk");
+    fs::create_dir_all(&unknown).unwrap();
+    fs::write(unknown.join("random.txt"), "x").unwrap();
+    let (result, _, _) = run_task(
+        &mut fx.hub,
+        SvnOp::Download {
+            url: fx.url.clone(),
+            dst: unknown,
+            excludes: vec![],
+            restore: vec![],
+        },
+    );
+    assert!(result.unwrap_err().message.contains("不是 SVN 工作副本"));
+}

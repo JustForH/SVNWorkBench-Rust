@@ -52,6 +52,14 @@ pub enum SvnOp {
         dst: PathBuf,
         force: bool,
     },
+    /// 检出或更新（逐层 set-depth）：目标不存在/空目录首次检出，同源工作副本增量更新并
+    /// 先恢复 `restore` 再排除 `excludes`，异源工作副本拒绝。
+    Download {
+        url: String,
+        dst: PathBuf,
+        excludes: Vec<String>,
+        restore: Vec<String>,
+    },
 }
 
 /// `svn log` 默认条数。
@@ -75,6 +83,7 @@ impl SvnOp {
             Self::Log { .. } => "log",
             Self::List { .. } => "list",
             Self::Export { .. } => "export",
+            Self::Download { .. } => "download",
         }
     }
 
@@ -93,6 +102,7 @@ impl SvnOp {
             Self::Log { .. } => "读取提交历史",
             Self::List { .. } => "读取目录",
             Self::Export { .. } => "导出",
+            Self::Download { .. } => "下载",
         }
     }
 
@@ -140,7 +150,9 @@ impl SvnOp {
                 LogSource::WorkCopy(wc) => non_empty(from_path(wc)),
                 LogSource::Url(url) => non_empty(from_url(url)),
             },
-            Self::List { url } | Self::Export { url, .. } => non_empty(from_url(url)),
+            Self::List { url } | Self::Export { url, .. } | Self::Download { url, .. } => {
+                non_empty(from_url(url))
+            }
         }
     }
 
@@ -214,6 +226,17 @@ impl SvnOp {
                     return Err("请选择导出到的本地文件夹".to_owned());
                 }
             }
+            Self::Download { url, dst, .. } => {
+                if url.trim().is_empty() {
+                    return Err("请填写 SVN 地址".to_owned());
+                }
+                if dst.as_os_str().is_empty() {
+                    return Err("请填写本地目录".to_owned());
+                }
+                if dst.is_file() {
+                    return Err(format!("本地目录路径已被文件占用: {}", dst.display()));
+                }
+            }
         }
         Ok(())
     }
@@ -229,7 +252,7 @@ impl SvnOp {
                 args.extend(paths.iter().cloned());
                 args
             }
-            Self::Revert { .. } => Vec::new(),
+            Self::Revert { .. } | Self::Download { .. } => Vec::new(),
             Self::Delete { paths, .. } => {
                 let mut args = s(&["delete", "--force"]);
                 args.extend(paths.iter().cloned());
@@ -284,7 +307,9 @@ impl SvnOp {
     /// 命令工作目录。
     pub fn cwd(&self) -> Option<&Path> {
         match self {
-            Self::Info { .. } | Self::List { .. } | Self::Export { .. } => None,
+            Self::Info { .. } | Self::List { .. } | Self::Export { .. } | Self::Download { .. } => {
+                None
+            }
             Self::Status { wc }
             | Self::Update { wc }
             | Self::Add { wc, .. }
