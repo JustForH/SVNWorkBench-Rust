@@ -10,7 +10,7 @@ members = [
 default-members = ["crates/svnwb"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -24,6 +24,7 @@ roxmltree = "0.20"
 url = "2"
 svnwb-core = { path = "crates/svnwb-core" }
 svnwb-config = { path = "crates/svnwb-config" }
+svnwb-svn = { path = "crates/svnwb-svn" }
 svnwb-app = { path = "crates/svnwb-app" }
 
 [workspace.lints.rust]

@@ -264,7 +264,7 @@ fn log_panel_starts_collapsed_and_toggles_without_blocking() {
     assert!(harness.find(Role::Button, "▸ 运行日志 · 4 行").is_some());
     assert!(
         harness
-            .find(Role::Label, "SVNWorkBench 阶段 2 · 核心层就绪")
+            .find(Role::Label, "SVNWorkBench 阶段 3 · 工作副本页")
             .is_none(),
         "折叠时日志正文不应出现在界面树里"
     );
@@ -273,7 +273,7 @@ fn log_panel_starts_collapsed_and_toggles_without_blocking() {
     assert!(harness.find(Role::Button, "▾ 运行日志 · 4 行").is_some());
     assert!(
         harness
-            .find(Role::Label, "SVNWorkBench 阶段 2 · 核心层就绪")
+            .find(Role::Label, "SVNWorkBench 阶段 3 · 工作副本页")
             .is_some()
     );
 
@@ -296,7 +296,8 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     // 第一次启动：配置为空 → 默认晴空、未信任证书、ask。
     let store = ConfigStore::load_from(&config_dir, &legacy).unwrap();
     let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
-    let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store));
+    let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store))
+        .with_preview_data();
     let mut harness = harness(app);
     assert_eq!(harness.app.theme_name(), "晴空");
     assert_eq!(harness.app.toast_text(), None);
@@ -334,7 +335,8 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     // 模拟重启：用磁盘配置重建应用。
     let registry2 = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
     let app2 =
-        WorkbenchApp::with_config(Instant::now(), None, registry2, String::new(), Some(saved));
+        WorkbenchApp::with_config(Instant::now(), None, registry2, String::new(), Some(saved))
+            .with_preview_data();
     let harness2 = self::harness(app2);
     assert_eq!(harness2.app.theme_name(), "暖阳");
     assert_eq!(harness2.app.diff_tool(), "builtin");

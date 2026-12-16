@@ -4,7 +4,7 @@
 
 | 源脚本 | 源项数 | 主要落点 | 阶段 2 状态 |
 |---|---:|---|---|
-| `tests/test_e2e.py` | 60 | `svnwb-svn/tests/hub_real_svn.rs`、`svnwb-core` 单测、`svnwb-app` 无窗口 UI 测试 | 核心 SVN 语义已覆盖约 15 项；UI 联动阶段 3 |
+| `tests/test_e2e.py` | 60 | `svnwb-svn/tests/hub_real_svn.rs`、`svnwb-core` 单测、`svnwb-app` 真实工作流 UI 测试 | 核心 SVN 语义与主要 UI 联动已覆盖约 25 项 |
 | `tests/test_repo_browser.py` | 133 | `svnwb-core`（list/index/status_have/编码）、`svnwb-svn`、`svnwb-app`、手动清单 | 纯函数部分已开始；UI/HTTP 阶段 4–6 |
 | `tests/test_log_view.py` | 31 | `svnwb-core`（log 解析）、`svnwb-svn`（Log）、`svnwb-app`、手动 | log 解析/读取已覆盖；logdiff/meld 阶段 5 |
 | `tests/test_dialogs.py` | 50 | `svnwb-svn`（认证/证书/取消/Busy）、`svnwb-app` 无窗口测试、手动/WM | 认证/证书重试已覆盖；界面弹窗阶段 3/6 |
@@ -50,3 +50,20 @@
 | CFG-01 | 配置默认值/原子写/旧配置迁移/宽松解析/最近地址 | `svnwb-config` 9 项单测 | auto | |
 | THEME-01 | 10 套皮肤、默认晴空、非法回退、对比度、切换保持状态、JSON 主题 | `svnwb-core::theme`/`theme_file`；`svnwb-app::tests::ui_stage1` 主题相关 4 项 | partial | 细节 UI 项阶段 6 逐条核对 |
 | THEME-02 | 主题/信任证书/对比方式持久化与重启恢复 | `svnwb-app::tests::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart`；`svnwb-config` 往返测试 | auto | 阶段 2 新增 |
+
+## 阶段 3 新增映射
+
+| 临时 ID | 源行为（Python 测试/模块） | Rust 测试 | 状态 | 备注 |
+|---|---|---|---|---|
+| E2E-STARTUP-PROBE | 启动反查地址、成功才保存配置并刷新状态 | `ui_real_workflow::real_workflow_startup_refresh_add_commit_revert_delete_update` 前半 | auto | 真实 file:// 仓库 |
+| E2E-BAD-CFG-CLEAN | 启动清理失效 dst 与残留 URL | `ui_real_workflow::startup_clears_invalid_saved_workcopy_and_stale_url` | auto | |
+| E2E-STATUS-UI | 真实 status 列表排序、默认不勾选 | 同上真实工作流测试 | auto | M / I / ? 排序 |
+| E2E-ADD-COMMIT-UI | 添加、提交确认框、清空说明、结果常驻 | 同上真实工作流测试 | auto | |
+| E2E-REVERT-UI | 还原确认框、单节点/整棵恢复 | 同上真实工作流测试（整棵语义另见 hub_real_svn） | auto | |
+| E2E-DELETE-UI | 删除确认框、--force 删除忽略文件 | 同上真实工作流测试 | auto | |
+| E2E-UPDATE-UI | 更新按钮 → svn update → 刷新 | 同上真实工作流测试 | auto | |
+| E2E-EMPTY-COMMIT | 空勾选提交被拦截、不弹阻塞框 | 同上真实工作流测试 | auto | |
+| DIALOG-AUTH-UI | 认证弹窗重试、密码框、密码不落日志 | `ui_real_workflow::auth_dialog_prompts_and_password_is_not_logged` | auto | 假 svn 注入 401 |
+| E2E-LOG-FOLD-LIVE | 运行日志默认折叠、真实命令日志进入面板 | 真实工作流测试末尾展开日志 | auto | 自动扩展断言保持原版 |
+| DIALOG-CERT-UI | 证书弹窗（UI 绑定） | 无窗口测试暂未单列 | partial | Runner 重试流程已由 hub_fake_svn 覆盖；弹窗交互阶段 6 补齐 |
+| E2E-CANCEL-UI | 取消任务按钮 | — | partial | Hub 取消已测；按钮联动阶段 6 手动/自动补齐 |

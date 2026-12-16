@@ -10,9 +10,11 @@ license.workspace = true
 cpui.workspace = true
 svnwb-core.workspace = true
 svnwb-config.workspace = true
+svnwb-svn.workspace = true
 
 [dev-dependencies]
 cpui-test = "=0.3.0"
+tempfile = "3"
 
 [lints]
 workspace = true

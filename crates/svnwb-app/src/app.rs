@@ -1,9 +1,10 @@
-//! 阶段 1 主窗口：工作台外壳、主题系统与基础控件展示。
+//! 主窗口：工作副本页（真实 `svn info` / `svn status` / 提交 / 还原 / 删除 / 添加 / 更新）、
+//! 后台任务事件接入、认证/证书弹窗、主题系统与自绘改动列表。
 //!
-//! 这一阶段使用示例改动数据验证界面骨架、主题切换、列表选择/勾选分离与对话框；
-//! 真实 SVN 命令、仓库浏览、差异与提交历史分别在后续阶段接入。
+//! 仅为测试/嵌入保留 `preview_data` 模式（示例改动、不调用 svn）。
 
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use cpui::{
     Align, App, Color, FileDialog, FileDialogOutcome, IconName, Key, Locale, Options, Response,
@@ -11,8 +12,14 @@ use cpui::{
 };
 use svnwb_config::ConfigStore;
 use svnwb_core::change_list::{ChangeListState, Modifiers};
-use svnwb_core::paths::APP_NAME;
+use svnwb_core::paths::{APP_NAME, log_dir};
+use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
+use svnwb_core::urlutil::decode_svn_url;
+use svnwb_svn::{
+    Event as SvnEvent, Hub, HubOptions, LogKind as SvnLogKind, Reply, SvnOp, TaskError,
+    TaskErrorKind, TaskResult,
+};
 
 use crate::sample::sample_changes;
 use crate::theme::{color, cpui_theme};
@@ -95,6 +102,48 @@ enum ThemeAction {
     ReloadCustom,
 }
 
+/// 正在等待结果的任务类型（用于把 Done 事件路由回界面状态）。
+#[derive(Debug, Clone)]
+enum PendingKind {
+    Probe { origin: ProbeOrigin, path: String },
+    Status { quiet: bool },
+    Update,
+    Add { count: usize },
+    Revert,
+    Delete,
+    Commit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOrigin {
+    Startup,
+    Manual,
+    WcPicked,
+}
+
+/// 需要用户确认后才会执行的 SVN 操作。
+#[derive(Debug, Clone)]
+enum ConfirmAction {
+    Commit { paths: Vec<String>, message: String },
+    Revert { plan: RevertPlan },
+    Delete { paths: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+struct ConfirmDialog {
+    action: ConfirmAction,
+    title: String,
+    body: String,
+    ok_text: String,
+    danger: bool,
+}
+
+#[derive(Debug, Clone)]
+enum AskDialog {
+    Auth { message: String },
+    Cert { message: String },
+}
+
 /// 主应用状态。所有界面状态都由应用持有，主题切换只换颜色、不重建状态。
 pub struct WorkbenchApp {
     started_at: Instant,
@@ -102,6 +151,22 @@ pub struct WorkbenchApp {
     bench_quit: bool,
     first_frame_seen: bool,
     first_update_seen: bool,
+    preview_data: bool,
+
+    hub: Hub,
+    pending: Option<PendingKind>,
+    url_auto: Option<String>,
+    wc_ok_path: Option<String>,
+    startup_pending: bool,
+    startup_from_config: bool,
+    confirm: Option<ConfirmDialog>,
+    ask: Option<AskDialog>,
+    auth_username: String,
+    auth_password: String,
+    auth_remember: bool,
+    cert_remember: bool,
+    last_log_path: Option<PathBuf>,
+    close_ask_dialog: bool,
 
     config: Option<ConfigStore>,
     registry: ThemeRegistry,
@@ -151,14 +216,18 @@ impl WorkbenchApp {
         app
     }
 
-    /// 用指定主题注册表与可选配置存储创建应用（测试与嵌入式使用）。
+    /// 用指定主题注册表与可选配置存储创建应用（真实模式；测试可继续
+    /// `.with_preview_data()` 使用示例改动，`.with_hub()` 注入任务层）。
     pub fn with_config(
         started_at: Instant,
         initial_wc: Option<String>,
         registry: ThemeRegistry,
         requested_theme: String,
-        config: Option<ConfigStore>,
+        mut config: Option<ConfigStore>,
     ) -> Self {
+        let cli_wc = initial_wc
+            .map(|wc| wc.trim().to_owned())
+            .filter(|wc| !wc.is_empty());
         let saved_theme = config
             .as_ref()
             .map(|store| store.settings().theme.clone())
@@ -171,17 +240,29 @@ impl WorkbenchApp {
             THEME_DEFAULT.to_owned()
         };
 
-        let (wc_path, svn_url) = match initial_wc {
-            Some(wc) if !wc.trim().is_empty() => (wc, String::new()),
-            _ => config
-                .as_ref()
-                .map(|store| {
-                    (
-                        store.settings().dst.clone(),
-                        store.settings().svn_url.clone(),
-                    )
-                })
-                .unwrap_or_default(),
+        let mut wc_path = String::new();
+        let mut svn_url = String::new();
+        if let Some(wc) = &cli_wc {
+            wc_path = wc.clone();
+        } else if let Some(store) = &config {
+            wc_path = store.settings().dst.clone();
+            svn_url = store.settings().svn_url.clone();
+        }
+        // 配置里的工作副本必须真实存在；失效路径连同残留地址一起清掉并回写。
+        if cli_wc.is_none() && !wc_path.is_empty() && !resolve_wc_path(&wc_path).is_dir() {
+            wc_path.clear();
+            svn_url.clear();
+            if let Some(store) = &mut config {
+                let excludes = store.settings().excludes.clone();
+                if let Err(err) = store.update_fields("", "", &excludes) {
+                    eprintln!("SVNWorkBench: 清理失效工作副本配置失败: {err}");
+                }
+            }
+        }
+        let url_auto = if svn_url.is_empty() {
+            None
+        } else {
+            Some(svn_url.clone())
         };
         let trust_cert = config
             .as_ref()
@@ -190,9 +271,13 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| DiffMode::from_key(&store.settings().diff_tool))
             .unwrap_or(DiffMode::Ask);
-
-        let mut changes = ChangeListState::new();
-        changes.reset(sample_changes());
+        let hub = Hub::new(HubOptions {
+            trust_server_cert: trust_cert,
+            log_dir: log_dir(),
+            svn_bin: "svn".to_owned(),
+        });
+        let startup_pending = !wc_path.is_empty();
+        let startup_from_config = cli_wc.is_none() && !wc_path.is_empty();
 
         Self {
             started_at,
@@ -200,6 +285,21 @@ impl WorkbenchApp {
             bench_quit: std::env::var_os("SVNWB_BENCH_QUIT").is_some(),
             first_frame_seen: false,
             first_update_seen: false,
+            preview_data: false,
+            hub,
+            pending: None,
+            url_auto,
+            wc_ok_path: None,
+            startup_pending,
+            startup_from_config,
+            confirm: None,
+            ask: None,
+            auth_username: String::new(),
+            auth_password: String::new(),
+            auth_remember: false,
+            cert_remember: false,
+            last_log_path: None,
+            close_ask_dialog: false,
             config,
             registry,
             theme_name,
@@ -209,39 +309,35 @@ impl WorkbenchApp {
             commit_message: String::new(),
             auto_refresh: true,
             trust_cert,
-            changes,
+            changes: ChangeListState::new(),
             last_list_response: None,
             context_row: None,
             context_target: None,
             diff_mode,
             commit_dialog_open: false,
             log_expanded: false,
-            log_lines: vec![
-                LogLine {
-                    text: "SVNWorkBench 阶段 2 · 核心层就绪".into(),
-                    kind: LogKind::Phase,
-                },
-                LogLine {
-                    text:
-                        "$ svn info --xml --non-interactive   # 真实命令层已就绪，阶段 3 接入主界面"
-                            .into(),
-                    kind: LogKind::Cmd,
-                },
-                LogLine {
-                    text: "改动列表仍为示例数据；阶段 3 接入真实 status/提交/还原".into(),
-                    kind: LogKind::Info,
-                },
-                LogLine {
-                    text: "主题、对比方式与信任证书选项已持久化到 _settings.json".into(),
-                    kind: LogKind::Info,
-                },
-            ],
-            status_text: "就绪 · 阶段 2 核心层已就绪".into(),
+            log_lines: initial_log_lines(),
+            status_text: "就绪".into(),
             toast: None,
         }
     }
 
-    /// 用指定主题注册表与初始主题创建应用，不读写磁盘配置（测试与嵌入式使用）。
+    /// 注入自定义 Hub（测试用假/真实 svn、专用日志目录）。
+    pub fn with_hub(mut self, hub: Hub) -> Self {
+        self.hub = hub;
+        self
+    }
+
+    /// 使用示例改动数据（不调用 svn），保留阶段 1 的列表/弹窗交互测试路径。
+    pub fn with_preview_data(mut self) -> Self {
+        self.preview_data = true;
+        self.startup_pending = false;
+        self.startup_from_config = false;
+        self.changes.reset(sample_changes());
+        self
+    }
+
+    /// 用指定主题注册表与初始主题创建预览模式应用，不读写磁盘配置（测试/嵌入用）。
     pub fn with_registry(
         started_at: Instant,
         initial_wc: Option<String>,
@@ -249,6 +345,7 @@ impl WorkbenchApp {
         requested_theme: String,
     ) -> Self {
         Self::with_config(started_at, initial_wc, registry, requested_theme, None)
+            .with_preview_data()
     }
 
     /// 当前主题名。
@@ -348,6 +445,582 @@ impl WorkbenchApp {
         self.append_log(log_kind, text);
     }
 
+    /// 当前 SVN 地址（只读）。
+    pub fn svn_url(&self) -> &str {
+        &self.svn_url
+    }
+
+    /// 当前工作副本路径输入（只读）。
+    pub fn wc_path(&self) -> &str {
+        &self.wc_path
+    }
+
+    /// 后台任务是否正在运行。
+    pub fn hub_busy(&self) -> bool {
+        self.hub.is_busy() || self.pending.is_some()
+    }
+
+    fn current_wc(&self) -> Option<PathBuf> {
+        let trimmed = self.wc_path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(resolve_wc_path(trimmed))
+        }
+    }
+
+    fn wc_abs_string(&self) -> String {
+        self.current_wc()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// 正在运行/等待决策时拦截新的用户操作（只弹状态栏提示，不弹阻塞框）。
+    fn busy_block(&mut self) -> bool {
+        if self.preview_data {
+            return false;
+        }
+        if self.hub.is_busy() || self.pending.is_some() || self.ask.is_some() {
+            self.notify(NoticeKind::Warn, "已有任务在运行，请先等待完成或取消");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn save_wc_fields(&mut self) {
+        let url = self.svn_url.trim().to_owned();
+        let wc = self.wc_path.trim().to_owned();
+        if let Some(config) = &mut self.config {
+            let excludes = config.settings().excludes.clone();
+            if let Err(err) = config.update_fields(&url, &wc, &excludes) {
+                self.append_log(LogKind::Warn, format!("保存配置失败: {err}"));
+                self.toast = Some((format!("保存配置失败：{err}"), NoticeKind::Warn));
+            }
+        }
+    }
+
+    fn save_form_if_verified(&mut self) {
+        if self.preview_data {
+            return;
+        }
+        if self.wc_path.trim().is_empty() {
+            self.svn_url.clear();
+            self.url_auto = None;
+            self.wc_ok_path = None;
+            self.save_wc_fields();
+        } else if self.wc_ok_path.as_deref() == Some(self.wc_abs_string().as_str()) {
+            self.save_wc_fields();
+        }
+    }
+
+    fn start_op(&mut self, op: SvnOp, pending: PendingKind) -> bool {
+        let label = op.mode_label();
+        match self.hub.start(op) {
+            Ok(_run_id) => {
+                self.pending = Some(pending);
+                self.status_text = format!("运行中：{label}");
+                true
+            }
+            Err(err) => {
+                self.notify(NoticeKind::Warn, err.to_string());
+                false
+            }
+        }
+    }
+
+    /// 反查工作副本地址（`svn info --xml`）。成功后由 `on_task_done` 自动刷新改动列表。
+    fn start_probe(&mut self, origin: ProbeOrigin) {
+        if self.preview_data {
+            return;
+        }
+        let Some(abs) = self.current_wc() else {
+            if matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked) {
+                self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            }
+            return;
+        };
+        if !abs.is_dir() {
+            if origin == ProbeOrigin::Startup && self.startup_from_config {
+                self.wc_path.clear();
+                self.svn_url.clear();
+                self.url_auto = None;
+                self.wc_ok_path = None;
+                self.save_wc_fields();
+            } else {
+                self.notify(
+                    NoticeKind::Warn,
+                    format!("工作副本目录不存在: {}", abs.display()),
+                );
+            }
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let path = abs.to_string_lossy().into_owned();
+        let _ = self.start_op(
+            SvnOp::Info {
+                target: path.clone(),
+            },
+            PendingKind::Probe { origin, path },
+        );
+    }
+
+    fn start_status(&mut self, quiet: bool) {
+        if self.preview_data {
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            if !quiet {
+                self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            }
+            return;
+        };
+        if self.hub.is_busy() || self.ask.is_some() {
+            self.append_log(LogKind::Warn, "自动刷新被跳过：已有任务在运行");
+            return;
+        }
+        if let Err(err) = self.hub.start(SvnOp::Status { wc }) {
+            self.append_log(LogKind::Warn, format!("启动状态刷新失败: {err}"));
+            return;
+        }
+        self.pending = Some(PendingKind::Status { quiet });
+    }
+
+    fn startup_refresh(&mut self) {
+        if self.preview_data || self.wc_path.trim().is_empty() {
+            return;
+        }
+        let Some(abs) = self.current_wc() else {
+            return;
+        };
+        if !abs.is_dir() {
+            if self.startup_from_config {
+                self.wc_path.clear();
+                self.svn_url.clear();
+                self.url_auto = None;
+                self.wc_ok_path = None;
+                self.save_wc_fields();
+            } else {
+                self.notify(
+                    NoticeKind::Warn,
+                    format!("工作副本目录不存在: {}", abs.display()),
+                );
+            }
+            return;
+        }
+        let origin = if self.startup_from_config {
+            ProbeOrigin::Startup
+        } else {
+            ProbeOrigin::WcPicked
+        };
+        self.start_probe(origin);
+    }
+
+    fn on_refresh_clicked(&mut self) {
+        if self.preview_data {
+            if self.wc_path.trim().is_empty() {
+                self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            } else {
+                self.notify(
+                    NoticeKind::Info,
+                    "阶段 1 预览：阶段 2 接入 svn info 反查与 svn status 刷新",
+                );
+            }
+            return;
+        }
+        self.start_probe(ProbeOrigin::Manual);
+    }
+
+    fn on_add_clicked(&mut self) {
+        if self.preview_data {
+            self.preview_checked_action("加入版本控制");
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let paths: Vec<String> = self
+            .changes
+            .checked_paths()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if paths.is_empty() {
+            self.notify(NoticeKind::Warn, "请先勾选要加入版本控制的条目");
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        };
+        let count = paths.len();
+        let _ = self.start_op(SvnOp::Add { wc, paths }, PendingKind::Add { count });
+    }
+
+    fn on_delete_clicked(&mut self) {
+        if self.preview_data {
+            self.preview_checked_action("删除");
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let paths: Vec<String> = self
+            .changes
+            .checked_paths()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if paths.is_empty() {
+            self.notify(NoticeKind::Warn, "请先勾选要删除的条目");
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        let body = format!(
+            "将删除以下 {} 个条目：\n{}\n\n未版本控制/忽略的条目会直接从磁盘删除；已纳入版本控制的条目会被标记删除，提交后从仓库移除。",
+            paths.len(),
+            paths.join("\n")
+        );
+        self.confirm = Some(ConfirmDialog {
+            action: ConfirmAction::Delete { paths },
+            title: "删除所选".into(),
+            body,
+            ok_text: "确认删除".into(),
+            danger: true,
+        });
+    }
+
+    fn on_revert_clicked(&mut self) {
+        if self.preview_data {
+            self.preview_checked_action("还原");
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let entries: Vec<_> = self
+            .changes
+            .checked()
+            .iter()
+            .filter_map(|&row| self.changes.items().get(row).cloned())
+            .collect();
+        if entries.is_empty() {
+            self.notify(NoticeKind::Warn, "请先勾选要恢复的条目");
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        let plan = plan_revert(entries.iter());
+        let count = entries.len();
+        let mut body = format!(
+            "将丢弃以下 {} 项的本地修改，且不可撤销：\n{}",
+            count,
+            entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        if !plan.deep_roots.is_empty() {
+            body.push_str("\n\n新增/删除/缺失的条目若为目录，会连同其下的条目一起恢复。");
+        }
+        self.confirm = Some(ConfirmDialog {
+            action: ConfirmAction::Revert { plan },
+            title: "恢复所选".into(),
+            body,
+            ok_text: "确认恢复".into(),
+            danger: false,
+        });
+    }
+
+    fn on_update_clicked(&mut self) {
+        if self.preview_data {
+            self.notify(
+                NoticeKind::Info,
+                "阶段 1 预览：更新工作副本将在阶段 3 接入 svn update",
+            );
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        };
+        if !wc.is_dir() {
+            self.notify(
+                NoticeKind::Warn,
+                format!("工作副本目录不存在: {}", wc.display()),
+            );
+            return;
+        }
+        let _ = self.start_op(SvnOp::Update { wc }, PendingKind::Update);
+    }
+
+    fn on_commit_clicked(&mut self) {
+        if self.busy_block() {
+            return;
+        }
+        let paths: Vec<String> = self
+            .changes
+            .checked_paths()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if paths.is_empty() {
+            self.notify(NoticeKind::Warn, "请先勾选要提交的条目（默认一条都不勾选）");
+            return;
+        }
+        let message = self.commit_message.trim().to_owned();
+        if message.is_empty() {
+            self.notify(NoticeKind::Error, "请填写提交说明");
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        let body = format!(
+            "将提交以下 {} 个条目：\n{}\n\n提交说明：\n{}",
+            paths.len(),
+            paths.join("\n"),
+            message
+        );
+        self.confirm = Some(ConfirmDialog {
+            action: ConfirmAction::Commit { paths, message },
+            title: "确认提交".into(),
+            body,
+            ok_text: "确认提交".into(),
+            danger: false,
+        });
+    }
+
+    fn execute_confirm(&mut self, action: ConfirmAction) {
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        };
+        match action {
+            ConfirmAction::Commit { paths, message } => {
+                let _ = self.start_op(SvnOp::Commit { wc, message, paths }, PendingKind::Commit);
+            }
+            ConfirmAction::Revert { plan } => {
+                let _ = self.start_op(
+                    SvnOp::Revert {
+                        wc,
+                        shallow: plan.shallow,
+                        deep_roots: plan.deep_roots,
+                    },
+                    PendingKind::Revert,
+                );
+            }
+            ConfirmAction::Delete { paths } => {
+                let _ = self.start_op(SvnOp::Delete { wc, paths }, PendingKind::Delete);
+            }
+        }
+    }
+
+    fn push_svn_log(&mut self, kind: SvnLogKind, text: &str) {
+        let kind = match kind {
+            SvnLogKind::Cmd => LogKind::Cmd,
+            SvnLogKind::Ok => LogKind::Ok,
+            SvnLogKind::Err => LogKind::Err,
+            SvnLogKind::Warn => LogKind::Warn,
+            SvnLogKind::Info => LogKind::Info,
+            SvnLogKind::Phase => LogKind::Phase,
+        };
+        self.append_log(kind, text);
+    }
+
+    fn drain_hub_events(&mut self) {
+        if self.preview_data {
+            return;
+        }
+        while let Some(event) = self.hub.try_recv() {
+            match event {
+                SvnEvent::Log { text, kind, .. } => self.push_svn_log(kind, &text),
+                SvnEvent::AskAuth { message, .. } => {
+                    self.ask = Some(AskDialog::Auth { message });
+                    self.auth_username.clear();
+                    self.auth_password.clear();
+                    self.auth_remember = false;
+                }
+                SvnEvent::AskCert { message, .. } => {
+                    self.ask = Some(AskDialog::Cert { message });
+                    self.cert_remember = false;
+                }
+                SvnEvent::Done {
+                    result, log_path, ..
+                } => {
+                    if self.ask.take().is_some() {
+                        self.close_ask_dialog = true;
+                    }
+                    self.on_task_done(result, log_path);
+                }
+            }
+        }
+    }
+
+    fn on_task_done(&mut self, result: Result<TaskResult, TaskError>, log_path: PathBuf) {
+        self.last_log_path = Some(log_path);
+        let pending = self.pending.take();
+        match result {
+            Ok(value) => self.on_task_success(pending, value),
+            Err(err) => self.on_task_error(pending, err),
+        }
+    }
+
+    fn on_task_error(&mut self, pending: Option<PendingKind>, err: TaskError) {
+        if err.kind == TaskErrorKind::Cancelled {
+            self.toast = Some(("任务已取消".into(), NoticeKind::Warn));
+            self.status_text = "就绪 · 任务已取消".into();
+            return;
+        }
+        if let Some(PendingKind::Probe { origin, path }) = pending
+            && self.wc_abs_string() == path
+        {
+            if self.wc_ok_path.as_deref() == Some(path.as_str()) {
+                self.wc_ok_path = None;
+            }
+            if origin == ProbeOrigin::Startup && self.startup_from_config {
+                // 配置里带出的路径已失效：不显示、不刷新、不落盘。
+                self.wc_path.clear();
+                self.svn_url.clear();
+                self.url_auto = None;
+                self.wc_ok_path = None;
+                self.save_wc_fields();
+                self.status_text = "就绪 · 已清理失效的工作副本配置".into();
+                return;
+            }
+            if matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked) {
+                let detail = err.message.lines().last().unwrap_or("").trim();
+                let message = if detail.is_empty() {
+                    "该目录不是 SVN 工作副本".to_owned()
+                } else {
+                    format!("该目录不是 SVN 工作副本（{detail}）")
+                };
+                self.toast = Some((message, NoticeKind::Warn));
+                self.status_text = "就绪".into();
+                return;
+            }
+        }
+        self.toast = Some((
+            err.message.lines().next().unwrap_or("任务失败").to_owned(),
+            NoticeKind::Error,
+        ));
+        self.status_text = "就绪 · 任务失败（详情见运行日志）".into();
+    }
+
+    fn on_task_success(&mut self, pending: Option<PendingKind>, value: TaskResult) {
+        match (pending, value) {
+            (Some(PendingKind::Probe { origin, path }), TaskResult::Info(info)) => {
+                self.on_probe_success(origin, path, info);
+            }
+            (Some(PendingKind::Status { quiet }), TaskResult::Status(items)) => {
+                let count = items.len();
+                self.changes.reset(items);
+                self.context_row = None;
+                self.context_target = None;
+                self.status_text = match (quiet, count) {
+                    (true, 0) => "就绪 · 工作副本干净".into(),
+                    (true, n) => format!("就绪 · {n} 项本地改动"),
+                    (false, 0) => "已刷新 · 工作副本干净".into(),
+                    (false, n) => format!("已刷新 · {n} 项本地改动"),
+                };
+            }
+            (Some(PendingKind::Update), TaskResult::Updated) => {
+                self.notify(NoticeKind::Ok, "更新完成");
+                self.start_status(true);
+            }
+            (Some(PendingKind::Add { count }), TaskResult::Completed) => {
+                self.notify(NoticeKind::Ok, format!("已加入版本控制（{count} 项）"));
+                self.start_status(true);
+            }
+            (Some(PendingKind::Revert), TaskResult::Completed) => {
+                self.notify(NoticeKind::Ok, "已恢复所选条目");
+                self.start_status(true);
+            }
+            (Some(PendingKind::Delete), TaskResult::Completed) => {
+                self.notify(NoticeKind::Ok, "已删除所选条目");
+                self.start_status(true);
+            }
+            (Some(PendingKind::Commit), TaskResult::Committed { revision }) => {
+                match revision {
+                    Some(rev) => {
+                        self.notify(NoticeKind::Ok, format!("提交完成，新版本 r{rev}"));
+                    }
+                    None => self.notify(NoticeKind::Ok, "没有需要提交的改动"),
+                }
+                self.commit_message.clear();
+                self.start_status(true);
+            }
+            (_, other) => {
+                self.append_log(LogKind::Warn, format!("收到未预期的任务结果: {other:?}"));
+            }
+        }
+    }
+
+    fn on_probe_success(&mut self, origin: ProbeOrigin, path: String, info: svnwb_core::xml::Info) {
+        // 结果过期（用户已改路径或清空）：丢弃。
+        if self.wc_abs_string() != path {
+            return;
+        }
+        let fetched = decode_svn_url(&info.url);
+        let changed = self.wc_ok_path.as_deref() != Some(path.as_str());
+        let manual = matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked);
+        let current_url = self.svn_url.trim().to_owned();
+        if current_url.is_empty() || self.url_auto.as_deref() == Some(current_url.as_str()) {
+            self.svn_url = fetched.clone();
+            self.url_auto = Some(fetched);
+            if manual {
+                self.notify(NoticeKind::Ok, "已按工作副本读取 SVN 地址");
+            }
+        } else if manual {
+            self.notify(
+                NoticeKind::Warn,
+                format!("工作副本地址为 {}（已保留你填写的地址）", fetched),
+            );
+        }
+        self.wc_ok_path = Some(path);
+        self.save_wc_fields();
+        if manual || origin == ProbeOrigin::Startup || changed {
+            self.start_status(origin == ProbeOrigin::Startup);
+        }
+    }
+
+    fn on_cancel_clicked(&mut self) {
+        if self.preview_data {
+            self.notify(NoticeKind::Info, "阶段 1 没有正在运行的任务");
+            return;
+        }
+        if self.hub.is_busy() {
+            self.hub.cancel();
+            self.status_text = "正在取消任务…".into();
+        }
+    }
+
+    fn on_log_files_clicked(&mut self) {
+        if self.preview_data {
+            self.notify(
+                NoticeKind::Info,
+                "阶段 1 预览：日志文件将在阶段 2 落盘到 /tmp/SVNWorkBench-<user>/logs/",
+            );
+            return;
+        }
+        match &self.last_log_path {
+            Some(path) => self.notify(NoticeKind::Info, format!("最近日志：{}", path.display())),
+            None => self.notify(NoticeKind::Info, "尚无运行日志"),
+        }
+    }
+
     /// 选定主题后先挂起，在下一帧开头应用：避免在菜单项事件尚未收尾时 `set_theme`
     /// 触发重入，导致下拉菜单关不掉。
     fn queue_theme_action(&mut self, ui: &mut Ui<'_>, action: ThemeAction) {
@@ -399,9 +1072,15 @@ impl WorkbenchApp {
             Some(FileDialogOutcome::Chosen(paths)) => {
                 if let Some(path) = paths.first() {
                     self.wc_path = path.display().to_string();
-                    self.status_text =
-                        "已选择工作副本目录（阶段 1 仅演示；阶段 2 接入 svn info 反查）".into();
-                    self.append_log(LogKind::Info, format!("选择目录: {}", path.display()));
+                    if self.preview_data {
+                        self.status_text =
+                            "已选择工作副本目录（预览模式；真实模式会自动反查地址）".into();
+                        self.append_log(LogKind::Info, format!("选择目录: {}", path.display()));
+                    } else {
+                        self.wc_ok_path = None;
+                        self.append_log(LogKind::Info, format!("选择目录: {}", path.display()));
+                        self.start_probe(ProbeOrigin::WcPicked);
+                    }
                     ui.request_repaint();
                 }
             }
@@ -430,7 +1109,7 @@ impl WorkbenchApp {
                     .font_bold()
                     .text_size(18.0)
                     .text_color(color(palette.text));
-                ui.text(format!("v{} · 阶段 2 核心层", env!("CARGO_PKG_VERSION")))
+                ui.text(format!("v{} · 阶段 3 工作副本", env!("CARGO_PKG_VERSION")))
                     .text_sm()
                     .text_color(color(palette.muted));
                 ui.spacer();
@@ -502,26 +1181,23 @@ impl WorkbenchApp {
             .p(12.0)
             .gap(8.0)
             .children(|ui| {
+                let mut wc_blurred = false;
+                let mut url_blurred = false;
                 ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                     ui.text("工作副本")
                         .w(LABEL_WIDTH)
                         .text_color(color(palette.text));
-                    ui.text_input(&mut self.wc_path)
+                    let wc_input = ui
+                        .text_input(&mut self.wc_path)
                         .w_fill()
                         .aria_label("工作副本")
                         .placeholder("/path/to/working-copy");
+                    wc_blurred = wc_input.response().lost_focus();
                     if ui.button("浏览").outline().clicked() {
                         ui.show_file_dialog("wc_folder", FileDialog::open_folder());
                     }
                     if ui.button("刷新").outline().clicked() {
-                        if self.wc_path.trim().is_empty() {
-                            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
-                        } else {
-                            self.notify(
-                                NoticeKind::Info,
-                                "阶段 1 预览：阶段 2 接入 svn info 反查与 svn status 刷新",
-                            );
-                        }
+                        self.on_refresh_clicked();
                     }
                 });
 
@@ -529,10 +1205,12 @@ impl WorkbenchApp {
                     ui.text("SVN 地址")
                         .w(LABEL_WIDTH)
                         .text_color(color(palette.text));
-                    ui.text_input(&mut self.svn_url)
+                    let url_input = ui
+                        .text_input(&mut self.svn_url)
                         .w_fill()
                         .aria_label("SVN 地址")
                         .placeholder("https://svn.example.com/repos/project/trunk");
+                    url_blurred = url_input.response().lost_focus();
                     if ui.button("仓库浏览").outline().clicked() {
                         self.notify(NoticeKind::Info, "仓库浏览器将在阶段 4 接入");
                     }
@@ -540,6 +1218,16 @@ impl WorkbenchApp {
                         self.notify(NoticeKind::Info, "提交历史窗口将在阶段 5 接入");
                     }
                 });
+
+                if !self.preview_data {
+                    if wc_blurred && self.wc_path.trim().is_empty() {
+                        // 清空工作副本：地址一并清空，避免留下无归属的地址。
+                        self.save_form_if_verified();
+                    }
+                    if url_blurred {
+                        self.save_form_if_verified();
+                    }
+                }
 
                 ui.row().w_fill().gap(6.0).items_center().children(|ui| {
                     if ui.button("全选").outline().clicked() {
@@ -553,20 +1241,17 @@ impl WorkbenchApp {
                     }
                     ui.container(Style::row().w(8.0)).children(|_| {});
                     if ui.button("添加").clicked() {
-                        self.preview_checked_action("加入版本控制");
+                        self.on_add_clicked();
                     }
                     if ui.button("还原").clicked() {
-                        self.preview_checked_action("还原");
+                        self.on_revert_clicked();
                     }
                     if ui.button("删除").clicked() {
-                        self.preview_checked_action("删除");
+                        self.on_delete_clicked();
                     }
                     ui.spacer();
                     if ui.button("更新").clicked() {
-                        self.notify(
-                            NoticeKind::Info,
-                            "阶段 1 预览：更新工作副本将在阶段 3 接入 svn update",
-                        );
+                        self.on_update_clicked();
                     }
                 });
             });
@@ -623,12 +1308,16 @@ impl WorkbenchApp {
             ui.text_input(&mut self.commit_message)
                 .w_fill()
                 .aria_label("提交说明")
-                .placeholder("填写本次提交说明（阶段 3 接入 svn commit）");
+                .placeholder("填写本次提交说明");
             ui.text(format!("已勾选 {checked} / {total}"))
                 .text_sm()
                 .text_color(color(palette.muted));
             if ui.button("提交").primary().w(88.0).clicked() {
-                self.request_commit(ui);
+                if self.preview_data {
+                    self.request_commit(ui);
+                } else {
+                    self.on_commit_clicked();
+                }
             }
         });
     }
@@ -670,10 +1359,7 @@ impl WorkbenchApp {
                         self.status_text = "已清空日志显示（任务日志文件不受影响）".into();
                     }
                     if ui.button("日志文件").outline().small().clicked() {
-                        self.notify(
-                            NoticeKind::Info,
-                            "阶段 1 预览：日志文件将在阶段 2 落盘到 /tmp/SVNWorkBench-<user>/logs/",
-                        );
+                        self.on_log_files_clicked();
                     }
                 });
 
@@ -852,7 +1538,7 @@ impl WorkbenchApp {
     }
 
     fn draw_commit_dialog(&mut self, ui: &mut Ui<'_>) {
-        if !self.commit_dialog_open {
+        if !self.preview_data || !self.commit_dialog_open {
             return;
         }
         let paths: Vec<String> = self
@@ -923,8 +1609,212 @@ impl WorkbenchApp {
         }
     }
 
+    /// 真实模式的确认对话框（提交/还原/删除）。
+    fn draw_real_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(confirm) = self.confirm.clone() else {
+            return;
+        };
+        let key = "confirm_action";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let palette = self.current_palette();
+        let mut ok = false;
+        let mut cancel = false;
+        let _ = ui.dialog(key).title(confirm.title.as_str()).children(|ui| {
+            ui.scroll()
+                .w_fill()
+                .max_h(220.0)
+                .bg(color(palette.surface))
+                .border(1.0, color(palette.border))
+                .rounded(3.0)
+                .p(8.0)
+                .gap(2.0)
+                .children(|ui| {
+                    for line in confirm.body.lines() {
+                        ui.text(line)
+                            .text_size(13.0)
+                            .text_color(color(palette.text));
+                    }
+                });
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                let button = ui.button(confirm.ok_text.as_str());
+                let button = if confirm.danger {
+                    button.danger()
+                } else {
+                    button.primary()
+                };
+                if button.clicked() {
+                    ok = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if ok || cancel || dismissed {
+            ui.close_dialog(key);
+            let dialog = self.confirm.take();
+            if ok {
+                if let Some(dialog) = dialog {
+                    self.execute_confirm(dialog.action);
+                }
+            } else {
+                self.status_text = "已取消操作".into();
+            }
+            ui.request_repaint();
+        }
+    }
+
+    /// 认证 / 证书弹窗（窗口内模态，后台任务等待答复）。
+    fn draw_ask_dialog(&mut self, ui: &mut Ui<'_>) {
+        if self.close_ask_dialog {
+            ui.close_dialog("ask_auth");
+            ui.close_dialog("ask_cert");
+            self.close_ask_dialog = false;
+        }
+        let Some(ask) = self.ask.clone() else {
+            return;
+        };
+        let palette = self.current_palette();
+        let (key, title) = match &ask {
+            AskDialog::Auth { .. } => ("ask_auth", "需要 SVN 身份验证"),
+            AskDialog::Cert { .. } => ("ask_cert", "需要信任服务器证书"),
+        };
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut ok = false;
+        let mut cancel = false;
+        match &ask {
+            AskDialog::Auth { message } => {
+                let details = tail_message(message, 6);
+                let _ = ui.dialog(key).title(title).children(|ui| {
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(110.0)
+                        .bg(color(palette.surface))
+                        .border(1.0, color(palette.border))
+                        .rounded(3.0)
+                        .p(8.0)
+                        .gap(2.0)
+                        .children(|ui| {
+                            for line in details.lines() {
+                                ui.text(line)
+                                    .mono()
+                                    .text_size(12.0)
+                                    .text_color(color(palette.muted))
+                                    .truncate();
+                            }
+                        });
+                    ui.text("用户名").text_sm().text_color(color(palette.muted));
+                    let _ = ui
+                        .text_input(&mut self.auth_username)
+                        .w_fill()
+                        .aria_label("用户名")
+                        .autofocus();
+                    ui.text("密码").text_sm().text_color(color(palette.muted));
+                    let _ = ui
+                        .text_input(&mut self.auth_password)
+                        .w_fill()
+                        .aria_label("密码")
+                        .password()
+                        .revealable();
+                    ui.checkbox(
+                        &mut self.auth_remember,
+                        "让 svn 记住密码（明文缓存在 ~/.subversion）",
+                    );
+                    ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                        if ui.button("取消").outline().clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("确定").primary().clicked() {
+                            ok = true;
+                        }
+                    });
+                });
+            }
+            AskDialog::Cert { message } => {
+                let details = tail_message(message, 6);
+                let _ = ui.dialog(key).title(title).children(|ui| {
+                    ui.text("服务器的 SSL 证书无法通过校验：")
+                        .text_color(color(palette.text));
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(110.0)
+                        .bg(color(palette.surface))
+                        .border(1.0, color(palette.border))
+                        .rounded(3.0)
+                        .p(8.0)
+                        .gap(2.0)
+                        .children(|ui| {
+                            for line in details.lines() {
+                                ui.text(line)
+                                    .mono()
+                                    .text_size(12.0)
+                                    .text_color(color(palette.muted))
+                                    .truncate();
+                            }
+                        });
+                    ui.checkbox(&mut self.cert_remember, "记住此选择（后续自动信任）");
+                    ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                        if ui.button("取消").outline().clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("信任并重试").primary().clicked() {
+                            ok = true;
+                        }
+                    });
+                });
+            }
+        }
+        let dismissed = ui.dialog_dismissed(key);
+        if ok || cancel || dismissed {
+            ui.close_dialog(key);
+            let ask = self.ask.take();
+            if ok {
+                match ask {
+                    Some(AskDialog::Auth { .. }) => {
+                        let username = self.auth_username.trim().to_owned();
+                        let password = std::mem::take(&mut self.auth_password);
+                        let remember = self.auth_remember;
+                        let _ = self.hub.respond(Reply::Auth {
+                            username,
+                            password,
+                            remember,
+                        });
+                        self.append_log(LogKind::Info, "已提交 SVN 身份验证信息（密码不写入日志）");
+                        self.status_text = "运行中：继续验证…".into();
+                    }
+                    Some(AskDialog::Cert { .. }) => {
+                        if self.cert_remember {
+                            self.trust_cert = true;
+                            self.persist_trust();
+                            self.hub.set_trust_server_cert(true);
+                        }
+                        let _ = self.hub.respond(Reply::Cert { accept: true });
+                        self.append_log(LogKind::Info, "已信任服务器证书并重试");
+                        self.status_text = "运行中：继续验证…".into();
+                    }
+                    None => {}
+                }
+            } else {
+                self.auth_password.clear();
+                let _ = self.hub.respond(Reply::Cancel);
+                self.append_log(LogKind::Info, "已取消身份验证/证书确认");
+                self.status_text = "正在取消任务…".into();
+            }
+            ui.request_repaint();
+        }
+    }
+
     fn handle_list_keys(&mut self, ui: &mut Ui<'_>) {
-        if self.commit_dialog_open || self.changes.is_empty() {
+        if self.commit_dialog_open
+            || self.confirm.is_some()
+            || self.ask.is_some()
+            || self.changes.is_empty()
+        {
             return;
         }
         let extend = ui.input().shift;
@@ -992,14 +1882,17 @@ impl WorkbenchApp {
                     .disabled(!self.busy_hint())
                     .clicked()
                 {
-                    self.notify(NoticeKind::Info, "阶段 1 没有正在运行的任务");
+                    self.on_cancel_clicked();
                 }
             });
     }
 
-    /// 阶段 1 没有后台任务，始终返回 false；保留按钮以验证禁用态样式。
     fn busy_hint(&self) -> bool {
-        false
+        if self.preview_data {
+            false
+        } else {
+            self.hub.is_busy()
+        }
     }
 }
 
@@ -1031,6 +1924,8 @@ impl App for WorkbenchApp {
             }
         }
 
+        // 先收取后台任务事件（日志 / 认证证书请求 / 完成），再绘制本帧。
+        self.drain_hub_events();
         self.handle_file_dialogs(ui);
         if let Some(action) = self.pending_theme.take() {
             self.commit_theme_action(ui, action);
@@ -1056,10 +1951,24 @@ impl App for WorkbenchApp {
                     .children(|ui| {
                         self.draw_workspace(ui, &palette);
                     });
+                self.draw_real_confirm_dialog(ui);
+                self.draw_ask_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
                 self.draw_status_bar(ui, &palette);
             });
+
+        // 启动后的首次反查放在首帧绘制之后，不拖慢冷启动。
+        if self.startup_pending {
+            self.startup_pending = false;
+            self.startup_refresh();
+        }
+        if !self.preview_data
+            && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some())
+        {
+            // 后台任务运行期间每 50ms 唤醒一次界面收取事件（空闲时不重绘）。
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
 
         if self.bench_quit {
             ui.quit();
@@ -1102,6 +2011,62 @@ fn log_color(kind: LogKind, palette: &Palette) -> Color {
         LogKind::Phase => palette.text,
     };
     color(rgb)
+}
+
+fn resolve_wc_path(input: &str) -> PathBuf {
+    let trimmed = input.trim();
+    if (trimmed == "~" || trimmed.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME")
+    {
+        let rest = trimmed.strip_prefix("~/").unwrap_or("");
+        if rest.is_empty() {
+            return PathBuf::from(home);
+        }
+        return PathBuf::from(home).join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
+fn initial_log_lines() -> Vec<LogLine> {
+    vec![
+        LogLine {
+            text: "SVNWorkBench 阶段 3 · 工作副本页".into(),
+            kind: LogKind::Phase,
+        },
+        LogLine {
+            text: "$ svn --version --quiet   # 命令层已就绪，按需调用系统 svn".into(),
+            kind: LogKind::Cmd,
+        },
+        LogLine {
+            text: "启动后自动反查工作副本地址，再刷新本地改动".into(),
+            kind: LogKind::Info,
+        },
+        LogLine {
+            text: "运行日志默认折叠；状态栏右下角保留最近一次任务结果".into(),
+            kind: LogKind::Info,
+        },
+    ]
+}
+
+/// 取文本末尾若干非空行（认证/证书弹窗展示 svn 错误摘要）。
+fn tail_message(message: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() <= max_lines {
+        lines.join("\n")
+    } else {
+        lines[lines.len() - max_lines..].join("\n")
+    }
 }
 
 #[cfg(test)]
