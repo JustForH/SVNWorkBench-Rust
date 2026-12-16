@@ -3,3 +3,7 @@
 *.swp
 *.tmp
 .DS_Store
+/dist/*.deb
+/dist/*.AppImage
+/dist/SVNWorkBench.AppDir/
+/dist/deb/

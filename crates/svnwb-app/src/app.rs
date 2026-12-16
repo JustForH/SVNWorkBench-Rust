@@ -12,6 +12,7 @@ use cpui::{
     Shortcut, Style, Theme, Ui,
 };
 use svnwb_config::ConfigStore;
+use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::download::LocalKind;
 use svnwb_core::encoding::{
@@ -143,6 +144,14 @@ struct LogViewState {
 }
 
 #[derive(Debug, Clone)]
+struct CredentialsState {
+    items: Vec<Credential>,
+    selected: Option<usize>,
+    notice: String,
+    error: bool,
+}
+
+#[derive(Debug, Clone)]
 struct DiffViewState {
     title: String,
     lines: Vec<String>,
@@ -232,6 +241,9 @@ enum ConfirmAction {
         dst: PathBuf,
         force: bool,
     },
+    DeleteCredentials {
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +283,9 @@ enum CheckoutUiAction {
     Select(String),
     Toggle(String),
     Expand(String),
+    SelectAll,
+    SelectNone,
+    Invert,
 }
 
 #[derive(Debug, Clone)]
@@ -388,6 +403,8 @@ pub struct WorkbenchApp {
     diff_ask: Option<DiffAskState>,
     log_limit: String,
     temp_counter: u64,
+    credentials: Option<CredentialsState>,
+    auth_dir: PathBuf,
 
     log_expanded: bool,
     log_lines: Vec<LogLine>,
@@ -548,6 +565,8 @@ impl WorkbenchApp {
             diff_ask: None,
             log_limit: "50".into(),
             temp_counter: 0,
+            credentials: None,
+            auth_dir: default_auth_dir(),
             log_expanded: false,
             log_lines: initial_log_lines(),
             status_text: "就绪".into(),
@@ -558,6 +577,12 @@ impl WorkbenchApp {
     /// 注入自定义 Hub（测试用假/真实 svn、专用日志目录）。
     pub fn with_hub(mut self, hub: Hub) -> Self {
         self.hub = hub;
+        self
+    }
+
+    /// 覆盖 svn 凭据缓存目录（测试隔离真实的 ~/.subversion）。
+    pub fn with_auth_dir(mut self, auth_dir: PathBuf) -> Self {
+        self.auth_dir = auth_dir;
         self
     }
 
@@ -758,6 +783,24 @@ impl WorkbenchApp {
     /// 对比方式询问弹窗是否打开。
     pub fn diff_ask_open(&self) -> bool {
         self.diff_ask.is_some()
+    }
+
+    /// 登录凭据弹窗是否打开。
+    pub fn credentials_open(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    /// 凭据弹窗当前列出的缓存文件名。
+    pub fn credential_files(&self) -> Vec<String> {
+        self.credentials
+            .as_ref()
+            .map(|state| state.items.iter().map(|item| item.file.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// 凭据弹窗当前提示文本。
+    pub fn credentials_notice(&self) -> Option<&str> {
+        self.credentials.as_ref().map(|state| state.notice.as_str())
     }
 
     fn current_wc(&self) -> Option<PathBuf> {
@@ -1104,6 +1147,41 @@ impl WorkbenchApp {
     }
 
     fn execute_confirm(&mut self, action: ConfirmAction) {
+        if let ConfirmAction::DeleteCredentials { paths } = action {
+            let mut deleted = 0usize;
+            let mut failed = Vec::new();
+            for path in &paths {
+                match delete_credential(path) {
+                    Ok(()) => deleted += 1,
+                    Err(err) => failed.push(format!(
+                        "{}（{err}）",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    )),
+                }
+            }
+            let items = list_credentials(&self.auth_dir);
+            let count = items.len();
+            let notice = if failed.is_empty() {
+                format!("已删除 {deleted} 条缓存的登录凭据（剩余 {count} 条）")
+            } else {
+                format!("已删除 {deleted} 条，失败：{}", failed.join("；"))
+            };
+            let error = !failed.is_empty();
+            if let Some(state) = &mut self.credentials {
+                state.items = items;
+                state.selected = None;
+                state.notice = notice.clone();
+                state.error = error;
+            }
+            self.append_log(
+                if error { LogKind::Warn } else { LogKind::Info },
+                notice.clone(),
+            );
+            self.status_text = format!("就绪 · {notice}");
+            return;
+        }
         let Some(wc) = self.current_wc() else {
             self.notify(NoticeKind::Warn, "请先填写工作副本路径");
             return;
@@ -1128,6 +1206,7 @@ impl WorkbenchApp {
             ConfirmAction::Export { url, dst, force } => {
                 self.start_export(url, dst, force);
             }
+            ConfirmAction::DeleteCredentials { .. } => unreachable!(),
         }
     }
 
@@ -1871,12 +1950,7 @@ impl WorkbenchApp {
         rows
     }
 
-    fn apply_checkout_toggle(
-        state: &mut CheckoutState,
-        rel: &str,
-        expanded_url: &str,
-    ) -> Option<String> {
-        let _ = expanded_url;
+    fn apply_checkout_toggle(state: &mut CheckoutState, rel: &str) -> Option<String> {
         let node = state.nodes.get(rel)?.clone();
         let new_state = !node.checked;
         let prefix = format!("{rel}/");
@@ -1994,6 +2068,21 @@ impl WorkbenchApp {
             .parse::<u32>()
             .map(|n| n.clamp(1, svnwb_svn::MAX_LOG_LIMIT))
             .unwrap_or(50)
+    }
+
+    fn open_credentials(&mut self) {
+        let items = list_credentials(&self.auth_dir);
+        let count = items.len();
+        self.credentials = Some(CredentialsState {
+            items,
+            selected: None,
+            notice: if count == 0 {
+                "（没有缓存的登录凭据）".into()
+            } else {
+                String::new()
+            },
+            error: false,
+        });
     }
 
     fn open_diff_view(&mut self, title: String, lines: Vec<String>, stats: DiffStats) {
@@ -2442,12 +2531,9 @@ impl WorkbenchApp {
                     .font_bold()
                     .text_size(18.0)
                     .text_color(color(palette.text));
-                ui.text(format!(
-                    "v{} · 阶段 5 差异与历史",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .text_sm()
-                .text_color(color(palette.muted));
+                ui.text(format!("v{} · SVN 工作台", env!("CARGO_PKG_VERSION")))
+                    .text_sm()
+                    .text_color(color(palette.muted));
                 ui.spacer();
 
                 ui.checkbox(&mut self.auto_refresh, "自动刷新");
@@ -2502,7 +2588,7 @@ impl WorkbenchApp {
                     });
 
                 if ui.button("账号管理").outline().clicked() {
-                    self.notify(NoticeKind::Info, "账号管理（SVN 登录凭据）将在阶段 6 接入");
+                    self.open_credentials();
                 }
             });
         action
@@ -3468,6 +3554,24 @@ impl WorkbenchApp {
             ui.text(state.notice.as_str())
                 .text_sm()
                 .text_color(color(notice_color));
+            let mut bulk: Option<CheckoutUiAction> = None;
+            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                if ui.button("全部勾选").outline().small().clicked() {
+                    bulk = Some(CheckoutUiAction::SelectAll);
+                }
+                if ui.button("全部取消").outline().small().clicked() {
+                    bulk = Some(CheckoutUiAction::SelectNone);
+                }
+                if ui.button("反选").outline().small().clicked() {
+                    bulk = Some(CheckoutUiAction::Invert);
+                }
+                ui.spacer();
+                let total = state.nodes.len();
+                let checked = state.nodes.values().filter(|n| n.checked).count();
+                ui.text(format!("已勾选 {checked}/{total}"))
+                    .text_sm()
+                    .text_color(color(palette.muted));
+            });
             ui.column()
                 .w_fill()
                 .h(230.0)
@@ -3572,8 +3676,7 @@ impl WorkbenchApp {
                         match action {
                             CheckoutUiAction::Select(rel) => state.selected = Some(rel),
                             CheckoutUiAction::Toggle(rel) => {
-                                if let Some(url) = Self::apply_checkout_toggle(&mut state, &rel, "")
-                                {
+                                if let Some(url) = Self::apply_checkout_toggle(&mut state, &rel) {
                                     pending_urls.push(url);
                                 }
                             }
@@ -3592,6 +3695,30 @@ impl WorkbenchApp {
                                     }
                                 }
                             }
+                            CheckoutUiAction::SelectAll
+                            | CheckoutUiAction::SelectNone
+                            | CheckoutUiAction::Invert => {}
+                        }
+                    }
+                    if let Some(action) = bulk {
+                        changed = true;
+                        match action {
+                            CheckoutUiAction::SelectAll => {
+                                for node in state.nodes.values_mut() {
+                                    node.checked = true;
+                                }
+                            }
+                            CheckoutUiAction::SelectNone => {
+                                for node in state.nodes.values_mut() {
+                                    node.checked = false;
+                                }
+                            }
+                            CheckoutUiAction::Invert => {
+                                for node in state.nodes.values_mut() {
+                                    node.checked = !node.checked;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 });
@@ -4113,6 +4240,185 @@ impl WorkbenchApp {
         }
     }
 
+    fn draw_credentials_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.credentials.take() else {
+            return;
+        };
+        let key = "credentials";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let palette = palette.clone();
+        let auth_dir = self.auth_dir.display().to_string();
+        let mut close = false;
+        let mut refresh = false;
+        let mut delete = false;
+        let mut select: Option<usize> = None;
+        let _ = ui.dialog(key).title("SVN 登录凭据").children(|ui| {
+            ui.text(format!("缓存目录: {auth_dir}"))
+                .text_sm()
+                .text_color(color(palette.muted))
+                .truncate();
+            ui.text("选中后点“删除所选…”；删除后 svn 下次连接会重新询问用户名/密码")
+                .text_sm()
+                .text_color(color(palette.muted))
+                .truncate();
+            ui.row()
+                .w_fill()
+                .h(22.0)
+                .px(8.0)
+                .items_center()
+                .children(|ui| {
+                    ui.text("用户名")
+                        .w(110.0)
+                        .text_sm()
+                        .text_color(color(palette.muted));
+                    ui.text("凭据名称")
+                        .w_fill()
+                        .text_sm()
+                        .text_color(color(palette.muted));
+                    ui.text("缓存文件")
+                        .w(130.0)
+                        .text_sm()
+                        .text_color(color(palette.muted));
+                });
+            ui.column()
+                .w_fill()
+                .h(220.0)
+                .bg(color(palette.surface))
+                .border(1.0, color(palette.border))
+                .rounded(3.0)
+                .children(|ui| {
+                    if state.items.is_empty() {
+                        ui.container(Style::column().fill().p(10.0)).children(|ui| {
+                            ui.text("（没有缓存的登录凭据）")
+                                .text_color(color(palette.muted));
+                        });
+                        return;
+                    }
+                    let items = state.items.clone();
+                    let selected = state.selected;
+                    let _ = ui
+                        .list(items.len())
+                        .row_height(26.0)
+                        .fill()
+                        .show(|ui, row| {
+                            let item = &items[row];
+                            let bg = if selected == Some(row) {
+                                palette.up_cur_bg
+                            } else {
+                                palette.surface
+                            };
+                            let ((), resp) = ui
+                                .row()
+                                .w_fill()
+                                .h(26.0)
+                                .px(8.0)
+                                .items_center()
+                                .bg(color(bg))
+                                .children_with_response(|ui| {
+                                    let user = if item.username.is_empty() {
+                                        "（未记录）"
+                                    } else {
+                                        item.username.as_str()
+                                    };
+                                    ui.text(user)
+                                        .w(110.0)
+                                        .text_sm()
+                                        .text_color(color(palette.text))
+                                        .truncate();
+                                    ui.text(item.name.as_str())
+                                        .w_fill()
+                                        .text_sm()
+                                        .text_color(color(palette.text))
+                                        .truncate();
+                                    ui.text(item.file.as_str())
+                                        .w(130.0)
+                                        .mono()
+                                        .text_size(11.5)
+                                        .text_color(color(palette.muted))
+                                        .truncate();
+                                });
+                            if resp.clicked() {
+                                select = Some(row);
+                            }
+                        });
+                });
+            let notice_color = if state.error {
+                palette.tree.deleted
+            } else {
+                palette.muted
+            };
+            ui.text(state.notice.as_str())
+                .text_sm()
+                .text_color(color(notice_color))
+                .truncate();
+            ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                if ui.button("刷新").outline().clicked() {
+                    refresh = true;
+                }
+                ui.spacer();
+                if ui.button("关闭").outline().clicked() {
+                    close = true;
+                }
+                if ui
+                    .button("删除所选…")
+                    .danger()
+                    .disabled(state.selected.is_none())
+                    .clicked()
+                {
+                    delete = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if let Some(idx) = select {
+            state.selected = Some(idx);
+            state.error = false;
+        }
+        if refresh {
+            state.items = list_credentials(&self.auth_dir);
+            if state.selected.is_some_and(|idx| idx >= state.items.len()) {
+                state.selected = None;
+            }
+            state.notice = format!("已刷新（{} 条缓存凭据）", state.items.len());
+            state.error = false;
+            ui.request_repaint();
+        }
+        if delete
+            && let Some(index) = state.selected
+            && let Some(item) = state.items.get(index).cloned()
+        {
+            let count = 1;
+            let body = format!(
+                "将删除以下 {count} 条缓存的登录凭据：\n{}\n\n删除后 svn 下次连接会重新询问用户名/密码。",
+                item.name
+            );
+            self.credentials = Some(state);
+            self.confirm = Some(ConfirmDialog {
+                action: ConfirmAction::DeleteCredentials {
+                    paths: vec![item.path],
+                },
+                title: "删除登录凭据".into(),
+                body,
+                ok_text: "确认删除".into(),
+                danger: true,
+            });
+            ui.request_repaint();
+            return;
+        }
+        if close || dismissed {
+            ui.close_dialog(key);
+            self.credentials = None;
+            ui.request_repaint();
+            return;
+        }
+        self.credentials = Some(state);
+        if select.is_some() || refresh {
+            ui.request_repaint();
+        }
+    }
+
     /// 真实模式的确认对话框（提交/还原/删除）。
     fn draw_real_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
         let Some(confirm) = self.confirm.clone() else {
@@ -4322,6 +4628,7 @@ impl WorkbenchApp {
             || self.log_view.is_some()
             || self.diff_view.is_some()
             || self.diff_ask.is_some()
+            || self.credentials.is_some()
             || self.changes.is_empty()
         {
             return;
@@ -4466,13 +4773,14 @@ impl App for WorkbenchApp {
                             self.draw_workspace(ui, &palette);
                         }
                     });
-                self.draw_real_confirm_dialog(ui);
                 self.draw_ask_dialog(ui);
                 self.draw_checkout_dialog(ui, &palette);
                 self.draw_cat_dialog(ui);
                 self.draw_diff_ask_dialog(ui);
                 self.draw_log_dialog(ui);
                 self.draw_diff_dialog(ui);
+                self.draw_credentials_dialog(ui, &palette);
+                self.draw_real_confirm_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
                 self.draw_status_bar(ui, &palette);

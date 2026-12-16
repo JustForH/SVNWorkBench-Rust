@@ -525,7 +525,19 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         );
         std::thread::sleep(Duration::from_millis(15));
     }
-    // 取消勾选第一行（目录 sub 排在前）
+    // 批量勾选：全部取消 → 全部勾选 → 取消勾选第一行（目录 sub 排在前）
+    let checked_count = |h: &Harness<WorkbenchApp>| {
+        h.all(Role::Button)
+            .iter()
+            .filter(|b| b.name() == Some("☑"))
+            .count()
+    };
+    harness.click(Role::Button, "全部取消");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(checked_count(&harness), 0);
+    harness.click(Role::Button, "全部勾选");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(checked_count(&harness), 2);
     let checked = harness
         .all(Role::Button)
         .into_iter()
@@ -534,14 +546,7 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     assert_eq!(checked.len(), 2);
     harness.click_at(checked[0].center());
     harness.advance(Duration::from_millis(30));
-    assert_eq!(
-        harness
-            .all(Role::Button)
-            .iter()
-            .filter(|b| b.name() == Some("☑"))
-            .count(),
-        1
-    );
+    assert_eq!(checked_count(&harness), 1);
 
     let dst = tmp.path().join("docs-wc");
     let dst_input = harness.get(Role::TextInput, "本地目录").center();

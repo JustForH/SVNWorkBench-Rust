@@ -87,3 +87,46 @@ jobs:
           wait $! || true
           cat "$RUNNER_TEMP/wayland.log"
           grep -q "SVNWB_FIRST_FRAME_MS=" "$RUNNER_TEMP/wayland.log"
+
+  package:
+    name: package (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            deb_arch: amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libfontconfig1-dev \
+            curl dpkg-dev fakeroot librsvg2-bin desktop-file-utils
+      - name: Build .deb
+        run: ./scripts/build-deb.sh
+      - name: Build AppImage
+        run: ./scripts/build-appimage.sh
+      - name: Inspect artifacts
+        run: |
+          ls -lh dist/*.deb dist/*.AppImage
+          dpkg-deb -I dist/*.deb
+          test -x dist/*.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svnworkbench-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error

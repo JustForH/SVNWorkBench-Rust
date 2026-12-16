@@ -2,11 +2,20 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），视觉目标对齐 Winc 的扁平、克制、清晰的质感；功能复刻 TortoiseSVN 核心工作流。
 
-> **当前进度：阶段 5（提交历史、内置差异视图与 meld 对比）已完成。** 已接入真实工作副本页、仓库浏览/逐层检出与查看内容、提交历史弹窗、内置差异视图、单文件/整版本对比及 meld 两版对比。凭据管理、343 项映射最终清点与打包在阶段 6 完成。
+> **当前进度：阶段 6 完成，全部 6 个阶段结束（v0.6.0）。** 已实现真实工作副本页、仓库浏览/逐层检出与查看内容、提交历史、内置差异视图与 meld 对比、登录凭据管理、343 项回归测试逐条映射，以及 `.deb` / AppImage 打包脚本与 CI 打包 job。
 >
-> 文档：[阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
+> 文档：[阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
 ## 已实现
+
+### 阶段 6：凭据管理、343 项映射与打包
+
+- “账号管理”→“SVN 登录凭据”窗口内模态框：列出 `~/.subversion/auth/svn.simple`（`SVNWB_SUBVERSION_DIR` 可覆盖）缓存的用户名/凭据名称/文件名；选中后“删除所选…”弹出危险确认框并展示凭据名称，确认删除文件并立即刷新列表，取消不删；窗口内错误/剩余数量提示。
+- 检出/更新选择框补齐“全部勾选 / 全部取消 / 反选”与勾选计数。
+- `docs/test-mapping.md`：将原 7 个 Python 回归脚本的 **343 项**断言逐条编号映射（`auto` 180 / `partial` 112 / `manual` 0 / `adapted` 51），每条注明 Rust 测试或实现落点与差异。
+- 打包：`scripts/build-deb.sh`（`.deb`）与 `scripts/build-appimage.sh`（AppImage；无 appimagetool 时下载 AppImageKit continuous 到 `target/tools/`）；`assets/svnworkbench.svg`、`assets/svnworkbench.desktop`、`NOTICE`；CI 新增 x64/ARM64 `package` job 上传产物。
+- 本机已生成并冒烟：`dist/svnworkbench_0.6.0-1_amd64.deb`、`dist/SVNWorkBench-0.6.0-x86_64.AppImage`。
+- 截图：`docs/images/stage6-credentials.png`。
 
 ### 阶段 5：提交历史、内置差异视图与 meld 对比
 
@@ -20,7 +29,7 @@
 
 - 仓库浏览页（主窗口内切换）：地址栏 + 转到 + 最近地址下拉（成功转到才记录，最多 10 条，可清除）、刷新、返回工作台；左侧懒加载目录树，右侧六列条目列表（名称/后缀/版本/作者/大小/日期）。
 - 仓库集合根：`svn list` 识别为集合根时回退 HTTP(S) 网页索引（curl，2 MiB/30 秒上限，复用同源缓存凭据，支持信任证书）；集合根禁止检出/导出/查看记录。
-- 操作条与右键菜单：检出到…、导出到…（目标存在时确认 `--force`）、查看内容、刷新节点、复制解码后地址、查看提交记录（阶段 5 占位）。
+- 操作条与右键菜单：检出到…、导出到…（目标存在时确认 `--force`）、查看内容、刷新节点、复制解码后地址、查看提交记录（阶段 5 接入提交历史弹窗）。
 - 检出/更新选择框：文件级勾选、懒加载展开、排除/恢复清单、同源工作副本读取 `svn status -v --xml` 初始化勾选、异源/文件占用/非空非工作副本校验；逐层 `set-depth`（exclude/immediates/infinity）检出与增量更新。
 - 查看内容：`svn cat` 原始字节 → 编码自动识别 + 手动编码切换、二进制提示、2 万行截断、只读等宽文本。
 - 截图：`docs/images/stage4-browser.png`。
@@ -61,6 +70,8 @@
 
 ![阶段 5：内置差异视图（整版本对比）](docs/images/stage5-diff.png)
 
+![阶段 6：SVN 登录凭据管理](docs/images/stage6-credentials.png)
+
 ## 运行
 
 环境要求：Linux x86_64（或 ARM64）、glibc ≥ 2.28、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行（测试还需 `svnadmin`）。
@@ -79,6 +90,17 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 | `SVNWB_SUBVERSION_DIR` | 覆盖 `.subversion` 根目录（凭据缓存解析用） |
 | `SVNWB_THEME` | 启动时临时指定主题名（调试/演示） |
 | `SVNWB_TRACE_STARTUP` | 输出首帧/首次 update 耗时打点 |
+
+## 打包
+
+```bash
+./scripts/build-deb.sh        # → dist/svnworkbench_<version>-1_<arch>.deb
+./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-<arch>.AppImage
+```
+
+- `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）与 hicolor 图标。
+- AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标与许可文档；未内嵌 Subversion 客户端，仍调用系统 `svn`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
+- CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
 ## 配置与自定义主题
 
@@ -114,7 +136,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前 **152 项测试**：core 88、config 9、svn 单元 16、集合根 HTTP 集成 3、假 svn 集成 6、真实 `svn`/`svnadmin` 集成 7、app 单元 10、无窗口 UI 8（阶段 1 预览模式）、真实工作流 UI 5。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前 **154 项测试**：core 88、config 9、svn 单元 16、集合根 HTTP 集成 3、假 svn 集成 6、真实 `svn`/`svnadmin` 集成 7、app 单元 10、无窗口 UI 10（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2）、真实工作流 UI 5。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 
@@ -126,9 +148,13 @@ cargo test --workspace --locked
 │   ├── svnwb-svn/      SvnOp 参数与校验、Runner 执行/重试/日志、单任务 Hub、事件/结果类型
 │   ├── svnwb-app/      CPUI 应用：工作副本页、仓库浏览/检出/查看内容/提交历史/差异/弹窗
 │   └── svnwb/          可执行入口（二进制名 svnworkbench）
-├── docs/               各阶段报告、测试迁移映射、截图
+├── assets/             SVG 图标与 desktop 元数据
+├── scripts/            .deb / AppImage 打包脚本
+├── dist/               打包脚本输出（.deb / .AppImage，已被 .gitignore 忽略）
+├── docs/               各阶段报告、测试迁移映射（343 项逐条）、截图
 ├── examples/themes/    JSON 自定义主题示例
-└── .github/workflows/  CI：x86_64 + ARM64 测试、X11/Wayland 冒烟
+├── NOTICE              MIT + 第三方许可声明
+└── .github/workflows/  CI：x86_64 + ARM64 测试、X11/Wayland 冒烟、打包上传
 ```
 
 ## 路线图
@@ -139,7 +165,7 @@ cargo test --workspace --locked
 - [x] 阶段 3：真实工作副本页（[报告](docs/stage-3-report.md)）
 - [x] 阶段 4：仓库浏览器、检出/更新与查看内容（[报告](docs/stage-4-report.md)）
 - [x] 阶段 5：差异与提交历史（[报告](docs/stage-5-report.md)）
-- [ ] 阶段 6：凭据管理、343 项回归测试逐条映射补齐、AppImage 与 .deb 打包、ARM64/Wayland CI 验证
+- [x] 阶段 6：凭据管理、343 项映射与打包（[报告](docs/stage-6-report.md)）
 
 ## 许可证
 
