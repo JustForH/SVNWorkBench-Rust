@@ -1788,7 +1788,7 @@ impl WorkbenchApp {
         }
         self.browser_root_url = url.clone();
         self.browser_url = url.clone();
-        self.browser_url_input = url.clone();
+        self.browser_url_input = decode_svn_url(&url);
         self.browser_dirs.clear();
         self.browser_expanded.clear();
         self.browser_collection_roots.clear();
@@ -1824,7 +1824,7 @@ impl WorkbenchApp {
 
     fn browser_navigate_dir(&mut self, url: &str) {
         self.browser_url = url.to_owned();
-        self.browser_url_input = url.to_owned();
+        self.browser_url_input = decode_svn_url(url);
         self.browser_selected = Some(url.to_owned());
         self.browser_ctx_url = None;
         self.browser_error = None;
@@ -2392,7 +2392,7 @@ impl WorkbenchApp {
     fn reset_browser_for_wc_change(&mut self) {
         self.browser_root_url.clear();
         self.browser_url.clear();
-        self.browser_url_input = self.svn_url.trim().to_owned();
+        self.browser_url_input = decode_svn_url(self.svn_url.trim());
         self.browser_items.clear();
         self.browser_dirs.clear();
         self.browser_collection_roots.clear();
@@ -4553,7 +4553,7 @@ impl WorkbenchApp {
         let palette = palette.clone();
         let title = format!("检出 / 更新 · {}", short_url(&state.url));
         let _ = ui.dialog(key).title(title).children(|ui| {
-            ui.text(state.url.as_str())
+            ui.text(decode_svn_url(&state.url))
                 .text_sm()
                 .text_color(color(palette.muted))
                 .truncate();
@@ -4806,7 +4806,7 @@ impl WorkbenchApp {
         let tail = short_url(&cat.url);
         let title = format!("查看内容 · {tail}");
         let _ = ui.dialog(key).title(title).children(|ui| {
-            ui.text(cat.url.as_str())
+            ui.text(decode_svn_url(&cat.url))
                 .mono()
                 .text_size(12.0)
                 .text_color(color(palette.muted))

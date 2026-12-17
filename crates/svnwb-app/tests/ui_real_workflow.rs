@@ -749,3 +749,76 @@ fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
     // 不再提供日志文件入口/文件相关按钮
     assert!(harness.find(Role::Button, "日志文件").is_none());
 }
+
+#[test]
+fn repo_browser_address_bar_decodes_percent_encoded_paths() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping decoded address UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::create_dir_all(wc.join("中文目录")).unwrap();
+    fs::write(wc.join("中文目录/说明.txt"), "内容\n").unwrap();
+    run_svn(&wc, &["add", "中文目录"]);
+    run_svn(&wc, &["commit", "-m", "add chinese dir"]);
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+
+    h.click(Role::Button, "仓库浏览");
+    pump_until(&mut h, "root list", |app| {
+        !app.browser_busy()
+            && app
+                .browser_item_names()
+                .iter()
+                .any(|(name, is_dir)| name == "中文目录" && *is_dir)
+    });
+    // 双击中文目录：内部 URL 仍带 %E4...，地址栏必须显示解码后的中文路径
+    h.double_click(Role::Label, "▸ 中文目录");
+    pump_until(&mut h, "chinese dir list", |app| {
+        !app.browser_busy()
+            && app
+                .browser_item_names()
+                .iter()
+                .any(|(name, _)| name == "说明.txt")
+    });
+    let input = h.get(Role::TextInput, "仓库地址");
+    let shown = input.node.value().unwrap_or_default().to_owned();
+    assert_eq!(
+        shown,
+        format!("{url}/中文目录"),
+        "地址栏应显示解码后的路径: {shown}"
+    );
+    assert!(!shown.contains('%'), "地址栏不应包含百分号编码: {shown}");
+
+    // 手动粘贴百分号编码的 URL 点“转到”，地址栏显示解码结果且列表正常读取
+    let encoded = format!("{url}/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95");
+    let input_center = h.get(Role::TextInput, "仓库地址").center();
+    h.click_at(input_center);
+    h.shortcut(cpui::Shortcut::command('a'));
+    h.advance(Duration::from_millis(30));
+    h.type_text(&encoded);
+    h.advance(Duration::from_millis(60));
+    h.click(Role::Button, "转到");
+    pump_until(&mut h, "encoded go", |app| {
+        !app.browser_busy()
+            && app
+                .browser_item_names()
+                .iter()
+                .any(|(name, _)| name == "说明.txt")
+    });
+    let input = h.get(Role::TextInput, "仓库地址");
+    let shown = input.node.value().unwrap_or_default().to_owned();
+    assert_eq!(
+        shown,
+        format!("{url}/中文目录"),
+        "转到后地址栏应解码: {shown}"
+    );
+    assert!(
+        !shown.contains('%'),
+        "转到后地址栏不应包含百分号编码: {shown}"
+    );
+}

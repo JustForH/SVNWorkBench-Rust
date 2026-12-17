@@ -2,7 +2,7 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），**v0.7.0 起采用四套内置明暗主题令牌与圆角卡片式布局**（窗框 + 侧栏卡片 + 主内容卡片），并继续深化 TortoiseSVN 核心工作流。
 
-> **当前版本：v0.8.1。** 在 v0.7.0 主题/界面重构与 v0.8.0 日志文件移除/自动开合/快速勾选基础上：修复更改工作副本后侧栏、顶栏摘要与仓库浏览不刷新的问题；源码、界面与当前文档中已清除外部参考品牌字样。
+> **当前版本：v0.8.2。** 在 v0.7.0 主题/界面重构、v0.8.0 日志文件移除/自动开合/快速勾选与 v0.8.1 切换刷新修复基础上：仓库浏览地址栏、检出/查看内容弹窗中的 SVN 地址统一显示解码后的可读文本（支持中文与百分号编码输入）。
 >
 > 文档：[v0.8.0 变更](docs/v0.8-report.md) · [界面重构报告](docs/redesign-report.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
@@ -20,6 +20,12 @@
 - 修复“工作副本与仓库”设置：更改工作副本路径且未手动改 SVN 地址时，自动清空旧地址并由新工作副本反查；侧栏左上角仓库/工作副本名称、顶栏摘要 pill、右上角仓库输入框、配置与仓库浏览缓存同步更新。
 - 仓库浏览页打开状态下切换工作副本：重建浏览列表并加载新仓库根目录；旧仓库缓存与最近跳转状态清理，不残留旧仓库内容。
 - 源码、界面、桌面文件、README 与当前报告移除外部参考项目品牌字样（UI 底部改为「极简主题 · 简洁工作台」）。
+
+### v0.8.2：仓库浏览地址解码显示
+
+- 仓库浏览地址栏：进入中文/含空格子目录后显示解码后的可读 URL；补全/转到手工粘贴的 `%XX` 编码地址后地址栏也解码显示，实际 SVN 读取仍正常执行。
+- 检出/更新对话框、查看内容弹窗中展示的节点地址同样显示解码文本；复制地址保持解码。
+- 新增真实仓库 UI 测试 `repo_browser_address_bar_decodes_percent_encoded_paths`。
 
 ### v0.7.0：内置主题、界面重构与 TortoiseSVN 工作流深化
 
@@ -43,7 +49,7 @@
 - 检出/更新选择框补齐“全部勾选 / 全部取消 / 反选”与勾选计数。
 - `docs/test-mapping.md`：将原 7 个 Python 回归脚本的 **343 项**断言逐条编号映射（`auto` 180 / `partial` 112 / `manual` 0 / `adapted` 51），每条注明 Rust 测试或实现落点与差异。
 - 打包：`scripts/build-deb.sh`（`.deb`）与 `scripts/build-appimage.sh`（AppImage；无 appimagetool 时下载 AppImageKit continuous 到 `target/tools/`）；`assets/svnworkbench.svg`、`assets/svnworkbench.desktop`、`NOTICE`；CI 新增 x64/ARM64 `package` job 上传产物。
-- 本机已生成并冒烟：`dist/svnworkbench_0.8.1-1_amd64.deb`、`dist/SVNWorkBench-0.8.1-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.8.2-1_amd64.deb`、`dist/SVNWorkBench-0.8.2-x86_64.AppImage`。
 - 截图：`docs/images/stage6-credentials.png`。
 
 ### 阶段 5：提交历史、内置差异视图与 meld 对比
@@ -176,7 +182,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前 **171 项测试**：core 88、config 9、svn 单元 17、集合根 HTTP 集成 3、假 svn 集成 7、真实 `svn`/`svnadmin` 集成 9、app 单元 12、无窗口 UI 19（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2 + 界面重构 6 + Tortoise 工作流 3）、真实工作流 UI 6、切换工作副本 UI 1。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前 **172 项测试**：core 88、config 9、svn 单元 17、集合根 HTTP 集成 3、假 svn 集成 7、真实 `svn`/`svnadmin` 集成 9、app 单元 12、无窗口 UI 19（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2 + 界面重构 6 + Tortoise 工作流 3）、真实工作流 UI 7、切换工作副本与解码地址 UI 2。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 
@@ -209,6 +215,7 @@ cargo test --workspace --locked
 - [x] v0.7.0：内置主题、图标体系、界面重构与 TortoiseSVN 工作流深化（[报告](docs/redesign-report.md)）
 - [x] v0.8.0：无日志文件、运行日志自动开合与快速勾选（[报告](docs/v0.8-report.md)）
 - [x] v0.8.1：修复更改工作副本后的侧栏/顶栏/仓库浏览刷新并清理品牌字样
+- [x] v0.8.2：仓库浏览地址栏与弹窗节点地址解码显示
 
 ## 许可证
 
