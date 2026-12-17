@@ -1,4 +1,4 @@
-//! 重构后的 Winc 风格界面：侧栏导航、图标、命令面板与工作流弹窗（无窗口 UI）。
+//! 重构后的界面：侧栏导航、图标、命令面板与工作流弹窗（无窗口 UI）。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -23,10 +23,10 @@ fn settle_ms(harness: &mut Harness<WorkbenchApp>, ms: u64) {
 }
 
 #[test]
-fn winc_shell_exposes_sidebar_icons_and_winc_tokens() {
+fn shell_exposes_sidebar_icons_and_theme_tokens() {
     let mut h = harness(preview_app(None));
     h.frame();
-    // Winc 晴昼 CPUI 主题令牌
+    // 晴昼 CPUI 主题令牌
     let theme = h.ctx.theme();
     assert_eq!(theme.background, Color::hex(0xe9ebef));
     assert_eq!(theme.surface, Color::hex(0xffffff));
@@ -161,7 +161,7 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
 }
 
 #[test]
-fn dark_winc_theme_switches_tokens() {
+fn dark_theme_switches_tokens() {
     let mut h = harness(preview_app(None));
     h.frame();
     h.click(Role::Button, "主题 · 晴昼");

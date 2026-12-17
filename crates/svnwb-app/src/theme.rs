@@ -1,6 +1,6 @@
-//! 把 `svnwb-core` 的 Winc 色板映射为 CPUI 的 `Theme` 令牌。
+//! 把 `svnwb-core` 的语义色板映射为 CPUI 的 `Theme` 令牌。
 //!
-//! 视觉对齐 Winc：窗框（frame）上放置圆角卡片，细分割线，克制的强调色，
+//! 视觉风格：窗框（frame）上放置圆角卡片，细分割线，克制的强调色，
 //! 主按钮用 accent_fill，链接/图标用更亮的 accent，语义状态色保持一致。
 
 use cpui::{Color, Theme};
@@ -24,7 +24,7 @@ fn mix_ink(rgb: Rgb, dark: bool, amount: f64) -> Rgb {
     rgb.mix(ink, amount)
 }
 
-/// 由 Winc 色板生成一套 CPUI 主题。
+/// 由语义色板生成一套 CPUI 主题。
 pub fn cpui_theme(palette: &Palette) -> Theme {
     let dark = palette.dark;
     let danger = palette.error;
@@ -37,7 +37,7 @@ pub fn cpui_theme(palette: &Palette) -> Theme {
     Theme {
         background: color(palette.frame_bg),
         foreground: color(palette.text),
-        // CPUI 的浮层（对话框/菜单/输入框）使用 surface：取 Winc popup 底色。
+        // CPUI 的浮层（对话框/菜单/输入框）使用 surface：取浮层底色。
         surface: color(palette.popup_bg),
         muted: color(palette.head_bg),
         muted_foreground: color(palette.muted),
@@ -75,7 +75,7 @@ pub fn cpui_theme(palette: &Palette) -> Theme {
         control_height_lg: 36.0,
         row_height: 32.0,
         spacing: 8.0,
-        // Winc 式轻量过渡：菜单、弹窗、悬停平滑但不过度。
+        // 轻量过渡：菜单、弹窗、悬停平滑但不过度。
         motion: 0.12,
         disabled_opacity: 0.46,
         ..if dark { Theme::dark() } else { Theme::light() }
@@ -88,7 +88,7 @@ mod tests {
     use svnwb_core::theme::palette_for;
 
     #[test]
-    fn winc_day_maps_to_light_tokens() {
+    fn day_theme_maps_to_light_tokens() {
         let p = palette_for("晴昼");
         let t = cpui_theme(&p);
         assert!(!t.is_dark());
@@ -102,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn winc_night_maps_to_dark_tokens() {
+    fn night_theme_maps_to_dark_tokens() {
         let p = palette_for("夜航");
         let t = cpui_theme(&p);
         assert!(t.is_dark());

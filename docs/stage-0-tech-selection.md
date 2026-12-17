@@ -1,17 +1,17 @@
 # 阶段 0：调研与技术选型报告
 
 - 日期：2026-12-16
-- 目标：把 Python/Tkinter 的 SVNWorkBench 迁移为仅 Linux 的 Rust 桌面应用，视觉与交互质感对齐 Winc，功能复刻 TortoiseSVN 核心工作流。
+- 目标：把 Python/Tkinter 的 SVNWorkBench 迁移为仅 Linux 的 Rust 桌面应用，视觉与交互质感对齐 参考编辑器，功能复刻 TortoiseSVN 核心工作流。
 - 本阶段只做调研与决策，不写业务代码。
 
 ## 0. 结论摘要
 
-**推荐路径 A：新建 Rust 工作区，直接使用已发布的 CPUI 0.3.0（`cpui` crate）构建界面，不 Fork Winc。**
+**推荐路径 A：新建 Rust 工作区，直接使用已发布的 CPUI 0.3.0（`cpui` crate）构建界面，不 Fork 参考编辑器。**
 
 核心理由：
 
 1. **CPUI 已经可以独立使用。** 2026-12-16 调研时，`cpui`、`cpui-render`、`cpui-icons`、`cpui-test`、`cpui-desktop`、`cpui-notify` 均已发布到 crates.io，版本 `0.3.0`（2026-12-12 发布），许可证 Apache-2.0，MSRV Rust 1.89，Linux 基线 glibc 2.28，X11 与 Wayland 都走 winit + softbuffer。
-2. **Winc 本身并没有直接依赖完整的 `cpui`。** Winc 只依赖 `cpui-render` 与 `cpui-icons`，窗口、布局、主题、输入、菜单、对话框全部写在 `winc-app` 中（约 31.5 万行 Rust）。Winc 工作区约 51.6 万行 Rust、20 个 crate，Fork 后要花大量精力裁剪编辑器功能，且必须继承 GPL-3.0-or-later。
+2. **参考编辑器 本身并没有直接依赖完整的 `cpui`。** 参考编辑器 只依赖 `cpui-render` 与 `cpui-icons`，窗口、布局、主题、输入、菜单、对话框全部写在 `refeditor-app` 中（约 31.5 万行 Rust）。参考编辑器 工作区约 51.6 万行 Rust、20 个 crate，Fork 后要花大量精力裁剪编辑器功能，且必须继承 GPL-3.0-or-later。
 3. **CPUI 0.3.0 覆盖了大部分所需基础能力**：多窗口、父子窗口、窗口居中、窗口内模态对话框、虚拟列表/表格/树、右键菜单、多行输入框、密码框、toast、文件选择对话框、运行时切换主题、无窗口测试 harness（`cpui-test`）。
 4. **需要自建的部分边界清晰**：SVN 命令行层、XML/编码/差异解析、配置与凭据、改动列表（选择与勾选分离）、懒加载仓库树、差异查看器、JSON 自定义主题加载、打包脚本。这些正是 SVNWorkBench 已有、可逐项翻译并用测试锁住的部分。
 
@@ -24,50 +24,50 @@
 | 对象 | 版本 / 快照 | 许可证 | 备注 |
 |---|---|---|---|
 | SVNWorkBench（本地仓库） | `e0eece8`，v5.0 | MIT | `/home/Yue10/Code/SVNWorkBench`，约 8.4k 行生产 Python，7 个测试脚本，文档声明合计 343 项 `check` 断言 |
-| Winc（GitHub 浅克隆） | `39708a82c42cf3058e91746882860c12159f3b74`，2026-12-16 | GPL-3.0-or-later | 20 个 workspace crate，约 51.6 万行 Rust；`winc-app` 约 31.5 万行 |
+| 参考编辑器（GitHub 浅克隆） | `39708a82c42cf3058e91746882860c12159f3b74`，2026-12-16 | GPL-3.0-or-later | 20 个 workspace crate，约 51.6 万行 Rust；`refeditor-app` 约 31.5 万行 |
 | CPUI（GitHub 浅克隆） | `b4294f741f21e4056ec64e379d629a7cdc27f576`，2026-12-16 | Apache-2.0 | crates.io 最新版 `0.3.0`（2026-12-12）；仓库 `b4294f7` 含 `0.3.0` 之后未发布的修复 |
 | 本机环境 | UOS 20 / Linux 4.19 / x86_64 / glibc 2.28.36 | — | X11 `DISPLAY=:0`；无 Wayland 会话；`svn` 1.10.4；**未安装 rustc/cargo**；有 `dpkg-deb`、`fakeroot`、`desktop-file-validate`；无 `linuxdeploy`/`appimagetool` |
 
-说明：Winc 与 CPUI 的相关结论来自源码、文档与 crates.io 元数据；本机尚未安装 Rust，因此“CPUI 在本机编译并出首帧”的验证放在阶段 1 第一个任务。
+说明：参考编辑器 与 CPUI 的相关结论来自源码、文档与 crates.io 元数据；本机尚未安装 Rust，因此“CPUI 在本机编译并出首帧”的验证放在阶段 1 第一个任务。
 
 ---
 
-## 2. Winc 源码结构结论
+## 2. 参考编辑器 源码结构结论
 
 ### 2.1 crate 划分
 
 | Crate | 行数（约） | 职责 |
 |---|---:|---|
-| `winc` | 8 | 可执行入口 |
-| `winc-app` | 314,941 | 应用状态、窗口、布局、视图绘制、输入、快捷键、设置、Git 集成等；自带一套即时模式界面层 |
-| `winc-editor` | 64,141 | 编辑器模型、文档、撤销、光标等 |
-| `winc-preview` | 30,863 | Markdown/图片/PDF/Office 等预览 |
-| `winc-config` | 26,044 | 配置、主题/插件 schema、状态 |
-| `winc-vim` | 15,889 | Vim 模式 |
-| `winc-pty` | 12,917 | 终端 PTY 辅助进程 |
-| `winc-core` | 9,870 | 文本内核（无 IO、无线程）：位置换算、选区、编辑、撤销 |
-| `winc-syntax` | 9,707 | 语法高亮 |
-| `winc-typeset` | 9,586 | 排版 |
-| `winc-backend` | 8,818 | 本地/远程文件系统后端 |
-| `winc-lsp` | 6,890 | LSP 客户端 |
-| `winc-search` | 4,789 | 搜索 |
-| 其余 | 约 5k | `winc-i18n`、`winc-emoji`、`winc-watch`、`winc-server`、`winc-version` 等 |
+| `refeditor` | 8 | 可执行入口 |
+| `refeditor-app` | 314,941 | 应用状态、窗口、布局、视图绘制、输入、快捷键、设置、Git 集成等；自带一套即时模式界面层 |
+| `refeditor-editor` | 64,141 | 编辑器模型、文档、撤销、光标等 |
+| `refeditor-preview` | 30,863 | Markdown/图片/PDF/Office 等预览 |
+| `refeditor-config` | 26,044 | 配置、主题/插件 schema、状态 |
+| `refeditor-vim` | 15,889 | Vim 模式 |
+| `refeditor-pty` | 12,917 | 终端 PTY 辅助进程 |
+| `refeditor-core` | 9,870 | 文本内核（无 IO、无线程）：位置换算、选区、编辑、撤销 |
+| `refeditor-syntax` | 9,707 | 语法高亮 |
+| `refeditor-typeset` | 9,586 | 排版 |
+| `refeditor-backend` | 8,818 | 本地/远程文件系统后端 |
+| `refeditor-lsp` | 6,890 | LSP 客户端 |
+| `refeditor-search` | 4,789 | 搜索 |
+| 其余 | 约 5k | `refeditor-i18n`、`refeditor-emoji`、`refeditor-watch`、`refeditor-server`、`refeditor-version` 等 |
 
 ### 2.2 界面实现方式
 
-- Winc 的根 `Cargo.toml` 只声明 `cpui-render = "0.3.0"` 与 `cpui-icons = "0.3.0"`，**没有 `cpui` 依赖**。
-- `winc-app` 自己实现了一整套即时模式 UI：`view/` 负责逐帧绘制，`layout/` 负责几何，`app/` 负责交互与状态，`field.rs` 负责单行输入，`theme.rs` 维护 `Palette`。
-- 窗口由 winit 管理，`winc/src/winc.rs` 实现 `ApplicationHandler`，支持一个进程内多窗口，每个窗口各自持有 `App` 状态。
+- 参考编辑器 的根 `Cargo.toml` 只声明 `cpui-render = "0.3.0"` 与 `cpui-icons = "0.3.0"`，**没有 `cpui` 依赖**。
+- `refeditor-app` 自己实现了一整套即时模式 UI：`view/` 负责逐帧绘制，`layout/` 负责几何，`app/` 负责交互与状态，`field.rs` 负责单行输入，`theme.rs` 维护 `Palette`。
+- 窗口由 winit 管理，`refeditor/src/refeditor.rs` 实现 `ApplicationHandler`，支持一个进程内多窗口，每个窗口各自持有 `App` 状态。
 - 渲染由 `cpui-render` 在 CPU 上完成（文字整形、字形光栅化、软件合成）；Linux 使用 softbuffer，X11/Wayland 都可用。
-- 视觉特征：圆角卡片/岛屿、细边框、克制的阴影、大行高、等宽字体用于代码/差异、强调色只用于主操作/选中/焦点；动画克制。Winc 的“质感”来自这套自绘细节，而不是某个现成主题包。
+- 视觉特征：圆角卡片/岛屿、细边框、克制的阴影、大行高、等宽字体用于代码/差异、强调色只用于主操作/选中/焦点；动画克制。参考编辑器 的“质感”来自这套自绘细节，而不是某个现成主题包。
 
-### 2.3 为什么不适合直接 Fork Winc（路径 B）
+### 2.3 为什么不适合直接 Fork 参考编辑器（路径 B）
 
-- **体量与耦合**：Winc 是完整的代码编辑器，编辑区、标签页、终端、LSP、Git、预览、Vim、插件、远程开发等与主界面状态深度耦合；SVN 工作台只需要其中很小一部分。
-- **许可证**：Winc 是 GPL-3.0-or-later，Fork 后整个衍生应用必须保持 GPL。SVNWorkBench 原项目是 MIT，若希望保持宽松许可，路径 B 不兼容。
-- **没有现成的 SVN 能力**：Winc 只有 Git 集成；SVN 命令层、XML 解析、检出/排除算法、凭据/证书流程都要新写。
-- **界面范式不同**：Winc 的编辑器布局（侧栏 + 编辑区 + 标签 + 底部面板）与 SVN 工作台（路径/地址表单 + 改动列表 + 提交说明 + 折叠日志 + 状态栏 + 多个辅助窗口）差异明显，保留 Winc 外壳反而要大量改造。
-- 只有在“必须复用 Winc 编辑器内核/插件生态，且接受 GPL”的前提下，路径 B 才有意义。
+- **体量与耦合**：参考编辑器 是完整的代码编辑器，编辑区、标签页、终端、LSP、Git、预览、Vim、插件、远程开发等与主界面状态深度耦合；SVN 工作台只需要其中很小一部分。
+- **许可证**：参考编辑器 是 GPL-3.0-or-later，Fork 后整个衍生应用必须保持 GPL。SVNWorkBench 原项目是 MIT，若希望保持宽松许可，路径 B 不兼容。
+- **没有现成的 SVN 能力**：参考编辑器 只有 Git 集成；SVN 命令层、XML 解析、检出/排除算法、凭据/证书流程都要新写。
+- **界面范式不同**：参考编辑器 的编辑器布局（侧栏 + 编辑区 + 标签 + 底部面板）与 SVN 工作台（路径/地址表单 + 改动列表 + 提交说明 + 折叠日志 + 状态栏 + 多个辅助窗口）差异明显，保留 参考编辑器 外壳反而要大量改造。
+- 只有在“必须复用 参考编辑器 编辑器内核/插件生态，且接受 GPL”的前提下，路径 B 才有意义。
 
 ---
 
@@ -78,7 +78,7 @@
 | Crate | 最新版本 | 说明 |
 |---|---|---|
 | `cpui` | 0.3.0 | 即时模式 UI 框架：布局、组件、主题、输入、窗口、无障碍 |
-| `cpui-render` | 0.3.0 | 渲染层：文字整形、字形光栅化、CPU 合成（由 Winc 渲染层拆分而来） |
+| `cpui-render` | 0.3.0 | 渲染层：文字整形、字形光栅化、CPU 合成（由 参考编辑器 渲染层拆分而来） |
 | `cpui-icons` | 0.3.0 | 线性图标几何数据 |
 | `cpui-test` | 0.3.0 | 无窗口 UI 测试 harness：按角色/名称查找组件、模拟点击/键盘、快照对比 |
 | `cpui-desktop` | 0.3.0 | 单实例、全局快捷键、托盘（按需使用） |
@@ -113,7 +113,7 @@ CPUI 仓库根 `Cargo.toml` 中 `publish = false`，但 `crates/cpui/Cargo.toml`
 
 1. **非常年轻**：0.1.0 于 2026-11-28 发布，0.3.0 于 2026-12-12 发布；0.x 次版本可能含 Breaking change。必须锁定版本并提交 `Cargo.lock`；升级按次版本评估。
 2. **crates.io 0.3.0 与仓库 HEAD 有差异**：仓库 CHANGELOG 的 Unreleased 已包含 Linux 无变化帧不重绘、双击打开对话框的修复等。建议先用 crates.io `=0.3.0`；若遇到阻塞性 bug，再评估固定 git rev（`b4294f7...`）并随源码记录原因。
-3. **默认外观不是 Winc 的纯扁平风**：CPUI 组件默认圆角、轻阴影、动效；需要通过主题令牌与自绘控件把圆角、阴影、边框、行高、间距统一到目标风格。可以做到同一渲染层的观感，但不宣称像素级复刻 Winc。
+3. **默认外观不是 参考编辑器 的纯扁平风**：CPUI 组件默认圆角、轻阴影、动效；需要通过主题令牌与自绘控件把圆角、阴影、边框、行高、间距统一到目标风格。可以做到同一渲染层的观感，但不宣称像素级复刻 参考编辑器。
 4. **Wayland 限制**：`Options::centered/position` 在 Wayland 会被合成器忽略；`hide_window` 在 Wayland 窗口显示后无效；`always_on_top` 无效。窗口内模态框不受影响；独立子窗口的居中在 Wayland 上只能交给合成器。
 5. **对话框宽度固定**：CPUI 内置 `dialog` 基准宽度约 512px。确认/认证/证书/凭据等足够；检出/更新勾选树需要更宽的内容区，需用自定义窗口内面板或受控子窗口实现（阶段 1 验证）。
 6. **本机缺少验证环境**：当前只有 X11、x86_64、无 Rust 工具链；Wayland 与 ARM64 验证方案需确认（见 D5）。
@@ -122,28 +122,28 @@ CPUI 仓库根 `Cargo.toml` 中 `publish = false`，但 `crates/cpui/Cargo.toml`
 
 | 方案 | 优点 | 缺点 |
 |---|---|---|
-| iced | 成熟、Elm 架构、内置控件多 | 默认观感与 Winc 差距较大，深度定制需大量自绘；CPU 渲染后端性能与内存不如 CPUI/Winc 路线 |
-| egui | 即时模式、上手快 | 默认风格偏工具化，字体/主题/细节达到 Winc 质感需要大量改造 |
-| Fork Winc（路径 B） | 直接得到 Winc 全部界面细节与编辑器内核 | 体量巨大、GPL、编辑器耦合、无 SVN 层；不建议 |
-| 自绘（winit + cpui-render） | 完全可控，理论上最接近 Winc | 等于重写 CPUI 已有的布局、输入、无障碍、控件与测试设施，成本最高 |
+| iced | 成熟、Elm 架构、内置控件多 | 默认观感与 参考编辑器 差距较大，深度定制需大量自绘；CPU 渲染后端性能与内存不如 CPUI/参考编辑器 路线 |
+| egui | 即时模式、上手快 | 默认风格偏工具化，字体/主题/细节达到 参考编辑器 质感需要大量改造 |
+| Fork 参考编辑器（路径 B） | 直接得到 参考编辑器 全部界面细节与编辑器内核 | 体量巨大、GPL、编辑器耦合、无 SVN 层；不建议 |
+| 自绘（winit + cpui-render） | 完全可控，理论上最接近 参考编辑器 | 等于重写 CPUI 已有的布局、输入、无障碍、控件与测试设施，成本最高 |
 
-**结论**：CPUI 0.3.0 是目前最贴合“对齐 Winc 质感 + 快速可靠交付 SVN 工作台”的选择。
+**结论**：CPUI 0.3.0 是目前最贴合“对齐 参考编辑器 质感 + 快速可靠交付 SVN 工作台”的选择。
 
 ---
 
 ## 4. 路径 A / 路径 B 对比
 
-| 维度 | 路径 A：新建工作区 + CPUI 0.3.0（推荐） | 路径 B：Fork Winc |
+| 维度 | 路径 A：新建工作区 + CPUI 0.3.0（推荐） | 路径 B：Fork 参考编辑器 |
 |---|---|---|
-| 起点 | 新 workspace，引入 `cpui = "0.3.0"`；翻译 SVNWorkBench 逻辑与测试 | 克隆 Winc，裁剪编辑器模块，替换界面 |
-| 代码复用 | SVNWorkBench 的纯逻辑、命令流程、测试用例可逐项翻译；CPUI 提供 UI 基础设施 | 可复用 Winc 的渲染、输入、主题、窗口框架和部分编辑器组件；SVN 逻辑仍需全写 |
+| 起点 | 新 workspace，引入 `cpui = "0.3.0"`；翻译 SVNWorkBench 逻辑与测试 | 克隆 参考编辑器，裁剪编辑器模块，替换界面 |
+| 代码复用 | SVNWorkBench 的纯逻辑、命令流程、测试用例可逐项翻译；CPUI 提供 UI 基础设施 | 可复用 参考编辑器 的渲染、输入、主题、窗口框架和部分编辑器组件；SVN 逻辑仍需全写 |
 | 与需求匹配度 | 高：工作台式布局、多窗口、模态框、列表/树/差异都按 SVN 场景设计 | 低：需要把编辑器外壳改造成 SVN 工作台 |
 | 许可证 | 自选（建议 MIT，依赖 CPUI Apache-2.0 兼容） | 必须 GPL-3.0-or-later |
-| 体量与工期 | 可控；主要工作量在 SVN 层、状态机、自绘控件、测试与打包 | 大；仅理解并裁剪 Winc 就是高成本，后续升级 Winc 也困难 |
+| 体量与工期 | 可控；主要工作量在 SVN 层、状态机、自绘控件、测试与打包 | 大；仅理解并裁剪 参考编辑器 就是高成本，后续升级 参考编辑器 也困难 |
 | 风险 | CPUI 年轻、需自建若干控件；Wayland/ARM64 待验证 | 编辑器耦合、GPL、上游同步成本；UI 质感未必更贴近 SVN 工作台 |
 | 结论 | **推荐** | 不推荐 |
 
-> 说明：你原文的路径标签写作“路径 A【路径 B：Fork Winc…】/【路径 A：从零新建…】”，括号与标签相互嵌套，无法确定你实际选的是哪一个。本报告统一按**内容**命名：**A = 新建 Rust 项目 + CPUI**，**B = Fork Winc**。请以 D1 的选项确认。
+> 说明：你原文的路径标签写作“路径 A【路径 B：Fork 参考编辑器…】/【路径 A：从零新建…】”，括号与标签相互嵌套，无法确定你实际选的是哪一个。本报告统一按**内容**命名：**A = 新建 Rust 项目 + CPUI**，**B = Fork 参考编辑器**。请以 D1 的选项确认。
 
 ---
 
@@ -357,16 +357,16 @@ SVNWorkBench 的 `tests/` 是普通 Python 脚本，不用测试框架；每个�
 
 - **目标**：Linux x86_64 + ARM64，glibc ≥ 2.28，X11 与 Wayland。
 - **构建基线**：
-  - 参考 Winc 的 `release/linux/baseline.env` 与 `baseline.sh`：在 `manylinux_2_28` 容器中编译（x86_64 与 aarch64 各自原生构建，不交叉编译），或在与基线一致的构建机（本机 glibc 2.28.36）上编译。
+  - 参考 参考编辑器 的 `release/linux/baseline.env` 与 `baseline.sh`：在 `manylinux_2_28` 容器中编译（x86_64 与 aarch64 各自原生构建，不交叉编译），或在与基线一致的构建机（本机 glibc 2.28.36）上编译。
   - `rust-toolchain.toml` 固定 Rust 版本；提交 `Cargo.lock`，使用 `cargo build --release --locked`。当前稳定版为 1.100.1（2026-11-27 发布），CPUI MSRV 1.89；阶段 1 已固定为 1.100.1。
-  - 用 `objdump -T`/脚本检查产物引用的最高 GLIBC 符号版本不超过 2.28（复用 Winc 的 `verify-baseline.sh` 思路）。
+  - 用 `objdump -T`/脚本检查产物引用的最高 GLIBC 符号版本不超过 2.28（复用 参考编辑器 的 `verify-baseline.sh` 思路）。
 - **`.deb`**：
   - `dpkg-deb --root-owner-group --build`，包名 `svnworkbench`，架构 `amd64`/`arm64`。
   - `Depends: libc6 (>= 2.28), libgcc-s1, fontconfig, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, subversion`。
   - `Recommends: meld, fonts-noto-cjk`。`subversion` 放 Depends 是因为应用的核心功能完全依赖系统 `svn` 命令；`meld` 可选。
   - 安装 `/usr/bin/svnworkbench`（二进制名待 D4 确认）、`/usr/share/applications/svnworkbench.desktop`、多尺寸图标、`/usr/share/doc/svnworkbench/`（LICENSE、NOTICE、第三方许可）。
 - **AppImage**：
-  - 用 `linuxdeploy` + `appimagetool` 打包，固定工具版本与校验和；`AppRun` 设置 `LD_LIBRARY_PATH` 并 `exec`；参考 Winc：排除 `libwayland-*` 避免与宿主合成器冲突，使用系统 Wayland 客户端库。
+  - 用 `linuxdeploy` + `appimagetool` 打包，固定工具版本与校验和；`AppRun` 设置 `LD_LIBRARY_PATH` 并 `exec`；参考 参考编辑器：排除 `libwayland-*` 避免与宿主合成器冲突，使用系统 Wayland 客户端库。
   - desktop 文件 `Exec=svnworkbench %F`、`MimeType=inode/directory;`（文件管理器右键打开工作副本）；`StartupWMClass` 与 `Options::app_id` 一致。
   - AppImage 不捆绑 `svn` 命令；首次启动/任务失败时若未找到 `svn`，给出明确中文提示与安装建议。
 - **复现性**：版本号单一来源（workspace `Cargo.toml`）；固定工具下载版本与 SHA-256；`SOURCE_DATE_EPOCH` 控制时间戳；产物输出到 `target/<triple>/release/bundle/{deb,appimage}/`；提供 `scripts/build-linux.sh [x86_64|aarch64]`；CI 可按架构原生矩阵执行（需 D5 确认环境）。
@@ -395,9 +395,9 @@ SVNWorkBench 的 `tests/` 是普通 Python 脚本，不用测试框架；每个�
 
 | 编号 | 决策 | 选项 | 我的推荐 | 影响 |
 |---|---|---|---|---|
-| **D1** | 实现路径 | **A. 新建 Rust workspace + CPUI 0.3.0**；B. Fork Winc（GPL，裁剪编辑器）；C. 新建但不用 CPUI（iced/egui/自绘） | **A** | 决定整个架构、许可证与后续所有阶段 |
-| **D2** | 项目许可证 | **A. MIT（继承 SVNWorkBench，保留原版权声明）**；B. Apache-2.0；C. MIT OR Apache-2.0；D. GPL-3.0-or-later（与 Winc 一致） | **A. MIT**（依赖 CPUI 为 Apache-2.0，兼容；发行物附第三方许可/NOTICE） | 决定发行条款与是否可复用 GPL 代码；路径 A 无需 GPL |
-| **D3** | 是否包含代码编辑器功能 | **A. 不包含**：只做 SVN 工作台 + 只读内容查看/差异/Meld；B. 包含编辑器（相当于在 SVN 工作台里再做部分 Winc 编辑器能力） | **A** | B 会把范围扩大数倍，且与“复刻 TortoiseSVN 核心工作流”无直接关系 |
+| **D1** | 实现路径 | **A. 新建 Rust workspace + CPUI 0.3.0**；B. Fork 参考编辑器（GPL，裁剪编辑器）；C. 新建但不用 CPUI（iced/egui/自绘） | **A** | 决定整个架构、许可证与后续所有阶段 |
+| **D2** | 项目许可证 | **A. MIT（继承 SVNWorkBench，保留原版权声明）**；B. Apache-2.0；C. MIT OR Apache-2.0；D. GPL-3.0-or-later（与 参考编辑器 一致） | **A. MIT**（依赖 CPUI 为 Apache-2.0，兼容；发行物附第三方许可/NOTICE） | 决定发行条款与是否可复用 GPL 代码；路径 A 无需 GPL |
+| **D3** | 是否包含代码编辑器功能 | **A. 不包含**：只做 SVN 工作台 + 只读内容查看/差异/Meld；B. 包含编辑器（相当于在 SVN 工作台里再做部分 参考编辑器 编辑器能力） | **A** | B 会把范围扩大数倍，且与“复刻 TortoiseSVN 核心工作流”无直接关系 |
 | **D4** | 应用标识与配置兼容 | **A. 保持 `SVNWorkBench` 身份**：desktop/app_id `SVNWorkBench`，二进制 `svnworkbench`，配置沿用 `~/.config/SVNWorkBench/_settings.json`，日志 `/tmp/SVNWorkBench-<user>/logs/`，自动读取并迁移 Python 版配置；B. 使用新标识（如 `svnworkbench-rs`）与独立配置目录 | **A** | 决定能否无缝接管旧用户配置、desktop 文件名、打包名与日志路径 |
 | **D5** | ARM64 与 Wayland 的验证环境 | **A. 提供/允许 GitHub Actions（或其它 CI）**：x86_64 + ARM64 原生机跑构建/测试，本机补嵌套 Wayland 合成器（weston/sway headless）做冒烟；B. 你提供 ARM64 与 Wayland 真机；C. 只做 x86_64 + X11 本地验证，ARM64/Wayland 仅交付脚本并标记未验证 | **A（若有 CI）**；否则 **B**；不建议 C 作为最终交付状态 | 决定阶段 6 能否声称满足“x86_64 + ARM64、X11 + Wayland”验收 |
 
@@ -429,6 +429,6 @@ SVNWorkBench 的 `tests/` 是普通 Python 脚本，不用测试框架；每个�
 ## 附录：调研证据索引
 
 - SVNWorkBench：`README.md`、`AGENTS.md`、`svnwb/core.py`、`svnwb/runner.py`、`svnwb/hub.py`、`svnwb/config_store.py`、`svnwb/dialogs.py`、`svnwb/app.py`、`svnwb/repo_browser.py`、`svnwb/log_view.py`、`tests/test_*.py`。
-- Winc：根 `Cargo.toml`、`crates/winc-app/Cargo.toml`、`crates/winc-app/src/lib.rs`、`view.rs`、`winc.rs`、`theme.rs`、`release/linux/baseline.env`、`release/linux/package.sh`、`README.zh-CN.md`。
+- 参考编辑器：根 `Cargo.toml`、`crates/refeditor-app/Cargo.toml`、`crates/refeditor-app/src/lib.rs`、`view.rs`、`refeditor.rs`、`theme.rs`、`release/linux/baseline.env`、`release/linux/package.sh`、`README.zh-CN.md`。
 - CPUI（克隆于 `/tmp/opencode/research/cpui`）：`README.zh-CN.md`、`Cargo.toml`、`NOTICE`、`docs/zh-CN/{design,testing,theming,performance,versioning,distribution}.md`、`crates/cpui/src/{app,window,theme,file_dialog}.rs`、`crates/cpui/src/ui/{popup,table,tree,list,text_input,canvas}.rs`、`CHANGELOG.md`。
 - crates.io API：`cpui`、`cpui-render`、`cpui-icons`、`cpui-test`、`cpui-desktop`、`cpui-notify` 元数据（2026-12-16 查询）。

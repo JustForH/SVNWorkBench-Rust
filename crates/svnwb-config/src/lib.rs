@@ -405,7 +405,7 @@ mod tests {
                 &[" lib/Win/ ".to_owned(), "lib/Win".to_owned(), "".to_owned()],
             )
             .unwrap();
-        store.set_theme("深空").unwrap(); // 旧内置名迁移为 Winc 夜航
+        store.set_theme("深空").unwrap(); // 旧内置名迁移为 夜航
         store.set_diff_tool("meld").unwrap();
         store.set_trust_server_cert(true).unwrap();
         store
@@ -534,7 +534,7 @@ mod tests {
         let store = ConfigStore::load_from(&dir, &legacy).unwrap();
         assert_eq!(store.settings().theme, "晴昼");
         assert_eq!(store.settings().diff_tool, "ask");
-        // 旧版暗色名迁移为 Winc 夜航；新主题名原样保留。
+        // 旧版暗色名迁移为 夜航；新主题名原样保留。
         fs::write(
             dir.join(SETTINGS_FILE),
             r#"{"theme":"深空","migrated":true}"#,

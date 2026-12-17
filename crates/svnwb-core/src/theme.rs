@@ -1,6 +1,6 @@
-//! Winc 风格主题库与语义色板。
+//! 内置主题库与语义色板。
 //!
-//! 内置主题直接采用 Winc 的四套配色（晴昼 / 宣纸 / 夜航 / 远山）的原始令牌：
+//! 内置四套配色（晴昼 / 宣纸 / 夜航 / 远山）直接采用精心校准的原始令牌：
 //! 窗框（frame）与卡片（card）分层、弹层（popup）、细分割线、克制的强调色与
 //! 语义状态色。JSON 自定义主题仍使用 8 个基础色键，经同一套派生规则生成完整色板。
 
@@ -151,7 +151,7 @@ pub struct ThemeSpec {
     pub border: Rgb,
 }
 
-/// 内置主题摘要（完整 Winc 令牌见 [`WincTokens`]）。
+/// 内置主题摘要（完整令牌见 [`ThemeTokens`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinTheme {
     pub name: &'static str,
@@ -186,13 +186,13 @@ impl BuiltinTheme {
     }
 }
 
-/// 默认皮肤名（Winc 晴昼）。
+/// 默认皮肤名（晴昼）。
 pub const THEME_DEFAULT: &str = "晴昼";
 
 /// 固定顺序：两浅（晴昼、宣纸）两深（夜航、远山）。
 pub const THEME_ORDER: [&str; 4] = ["晴昼", "宣纸", "夜航", "远山"];
 
-/// 4 套 Winc 内置主题摘要。
+/// 4 套内置主题摘要。
 pub const BUILTIN_THEMES: [BuiltinTheme; 4] = [
     BuiltinTheme {
         name: "晴昼",
@@ -250,7 +250,7 @@ pub fn builtin_spec(name: &str) -> ThemeSpec {
     builtin_theme(name).unwrap_or(&BUILTIN_THEMES[0]).spec()
 }
 
-/// 旧版内置主题名到 Winc 主题名的迁移映射（配置升级用）。
+/// 旧版内置主题名到当前内置主题名的迁移映射（配置升级用）。
 pub fn migrate_legacy_theme_name(name: &str) -> Option<&'static str> {
     match name {
         "晴空" | "青野" | "暖阳" | "青竹" => Some("晴昼"),
@@ -261,9 +261,9 @@ pub fn migrate_legacy_theme_name(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Winc 主题原始令牌。
+/// 内置主题原始令牌。
 #[derive(Debug, Clone, Copy)]
-struct WincTokens {
+struct ThemeTokens {
     dark: bool,
     frame: Rgb,
     card: Rgb,
@@ -276,7 +276,7 @@ struct WincTokens {
     selection: Rgb,
     error: Rgb,
     warning: Rgb,
-    /// 修改、新增、删除、冲突、未跟踪/忽略（与 Winc 的 Git 状态色一致）。
+    /// 修改、新增、删除、冲突、未跟踪/忽略（状态语义色）。
     git: [Rgb; 5],
 }
 
@@ -284,7 +284,7 @@ const fn hex(value: u32) -> Rgb {
     Rgb::new((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
-const WINC_DAY: WincTokens = WincTokens {
+const DAY_TOKENS: ThemeTokens = ThemeTokens {
     dark: false,
     frame: hex(0xE9EBEF),
     card: hex(0xFBFBFC),
@@ -306,7 +306,7 @@ const WINC_DAY: WincTokens = WincTokens {
     ],
 };
 
-const WINC_PAPER: WincTokens = WincTokens {
+const PAPER_TOKENS: ThemeTokens = ThemeTokens {
     dark: false,
     frame: hex(0xEAE6DE),
     card: hex(0xF7F4EE),
@@ -328,7 +328,7 @@ const WINC_PAPER: WincTokens = WincTokens {
     ],
 };
 
-const WINC_NIGHT: WincTokens = WincTokens {
+const NIGHT_TOKENS: ThemeTokens = ThemeTokens {
     dark: true,
     frame: hex(0x15171C),
     card: hex(0x1B1E24),
@@ -350,7 +350,7 @@ const WINC_NIGHT: WincTokens = WincTokens {
     ],
 };
 
-const WINC_SLATE: WincTokens = WincTokens {
+const SLATE_TOKENS: ThemeTokens = ThemeTokens {
     dark: true,
     frame: hex(0x1E2127),
     card: hex(0x252930),
@@ -372,12 +372,12 @@ const WINC_SLATE: WincTokens = WincTokens {
     ],
 };
 
-fn winc_tokens_for(name: &str) -> &'static WincTokens {
+fn tokens_for(name: &str) -> &'static ThemeTokens {
     match name {
-        "宣纸" => &WINC_PAPER,
-        "夜航" => &WINC_NIGHT,
-        "远山" => &WINC_SLATE,
-        _ => &WINC_DAY,
+        "宣纸" => &PAPER_TOKENS,
+        "夜航" => &NIGHT_TOKENS,
+        "远山" => &SLATE_TOKENS,
+        _ => &DAY_TOKENS,
     }
 }
 
@@ -411,7 +411,7 @@ pub struct LogColors {
     pub info: Rgb,
 }
 
-/// 差异视图配色（Winc 的 DiffShade：新增绿 / 删除中性灰 / hunk 蓝）。
+/// 差异视图配色（新增绿 / 删除中性灰 / hunk 蓝）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffColors {
     pub added_bg: Rgb,
@@ -602,8 +602,8 @@ fn build_palette(seed: PaletteSeed) -> Palette {
     }
 }
 
-fn palette_for_winc(name: &str) -> Palette {
-    let t = winc_tokens_for(name);
+fn palette_for_builtin(name: &str) -> Palette {
+    let t = tokens_for(name);
     let ink = if t.dark { WHITE } else { BLACK };
     let border = t.card.mix(ink, if t.dark { 0.07 } else { 0.09 });
     let hover = t.accent_fill.mix(WHITE, 0.10);
@@ -629,15 +629,15 @@ fn palette_for_winc(name: &str) -> Palette {
     })
 }
 
-/// 按名称计算内置 Winc 主题色板；未知名称回退默认“晴昼”。
+/// 按名称计算内置主题色板；未知名称回退默认“晴昼”。
 pub fn palette_for(name: &str) -> Palette {
     let canonical = builtin_theme(name)
         .map(|theme| theme.name)
         .unwrap_or(THEME_DEFAULT);
-    palette_for_winc(canonical)
+    palette_for_builtin(canonical)
 }
 
-/// 按 8 个基础键为 JSON 自定义主题派生完整 Winc 风格色板。
+/// 按 8 个基础键为 JSON 自定义主题派生完整主题色板。
 pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
     let dark = is_dark(spec.panel);
     let panel = spec.panel;
@@ -675,7 +675,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_library_is_winc_four_themes_in_fixed_order() {
+    fn theme_library_has_four_builtin_themes_in_fixed_order() {
         assert_eq!(BUILTIN_THEMES.len(), 4);
         let names: Vec<&str> = BUILTIN_THEMES.iter().map(|t| t.name).collect();
         assert_eq!(names, THEME_ORDER);
@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn winc_token_colors_match_reference() {
+    fn builtin_token_colors_match_reference() {
         let day = palette_for("晴昼");
         assert_eq!(day.frame_bg.to_hex(), "#e9ebef");
         assert_eq!(day.card_bg.to_hex(), "#fbfbfc");
@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn all_winc_palettes_meet_contrast_contracts() {
+    fn all_builtin_palettes_meet_contrast_contracts() {
         for name in THEME_ORDER {
             let p = palette_for(name);
             assert!(

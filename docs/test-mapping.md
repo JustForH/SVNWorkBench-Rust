@@ -2,7 +2,7 @@
 
 源基线：SVNWorkBench v5.0（`e0eece8`）的 7 个 Python 回归脚本，共 **343 项** `check`/`ok` 断言。本文件按源脚本顺序逐条枚举为稳定 ID（`E2E-001`…`THM-056`），并给出 Rust 侧对应测试、实现落点或重构适配说明。
 
-> 注（v0.7.0 界面重构）：内置主题已由旧 10 套替换为 Winc 四套（晴昼 / 宣纸 / 夜航 / 远山），旧主题名在配置加载时自动迁移；下表中 `THEME` 相关 Rust 测试名已同步为重构后的测试。逐条映射保留原始 Python 断言文本，作为回归语义清单。
+> 注（v0.7.0 界面重构）：内置主题已由旧 10 套替换为四套内置主题（晴昼 / 宣纸 / 夜航 / 远山），旧主题名在配置加载时自动迁移；下表中 `THEME` 相关 Rust 测试名已同步为重构后的测试。逐条映射保留原始 Python 断言文本，作为回归语义清单。
 
 测试套件简写：`core::` = `svnwb-core` 单元测试，`config::` = `svnwb-config` 单元测试，`svn::` = `svnwb-svn` 单元测试，`hub_fake::` / `hub_real::` / `collection::` = `svnwb-svn` 集成测试，`app::` = `svnwb-app` 单元测试，`ui_stage1::` / `ui_stage6::` = 无窗口 CPUI 测试，`ui_real::` = 真实 `svn` + 无窗口 CPUI 工作流测试。
 
@@ -351,23 +351,23 @@
 
 | ID | 源检查项 | Rust 对应测试 / 实现落点 | 状态 | 备注 |
 |---|---|---|---|---|
-| `THM-001` | 主题库 10 套且 THEME_ORDER 完整 | `core::theme::tests::theme_library_is_winc_four_themes_in_fixed_order` | auto |  |
-| `THM-002` | 主题顺序固定（Python 3.5 的 dict 无序，菜单靠这个元组） | `core::theme::tests::theme_library_is_winc_four_themes_in_fixed_order` | auto |  |
+| `THM-001` | 主题库 10 套且 THEME_ORDER 完整 | `core::theme::tests::theme_library_has_four_builtin_themes_in_fixed_order` | auto |  |
+| `THM-002` | 主题顺序固定（Python 3.5 的 dict 无序，菜单靠这个元组） | `core::theme::tests::theme_library_has_four_builtin_themes_in_fixed_order` | auto |  |
 | `THM-003` | 默认主题是晴空: %r | `core::theme::tests::unknown_theme_and_legacy_names_are_migrated_or_fallback` | auto |  |
-| `THM-004` | 每套皮肤恰好 8 个语义键（bg/panel/primary/...） | `core::theme::tests::every_builtin_hex_value_is_valid + core::theme::tests::winc_token_colors_match_reference` | auto |  |
+| `THM-004` | 每套皮肤恰好 8 个语义键（bg/panel/primary/...） | `core::theme::tests::every_builtin_hex_value_is_valid + core::theme::tests::builtin_token_colors_match_reference` | auto |  |
 | `THM-005` | 所有颜色都是 #RRGGBB | `core::theme::tests::every_builtin_hex_value_is_valid` | auto |  |
-| `THM-006` | 10 套皮肤的关键色与用户给定值一致（未擅自改色） | `core::theme::tests::winc_token_colors_match_reference` | auto |  |
+| `THM-006` | 10 套皮肤的关键色与用户给定值一致（未擅自改色） | `core::theme::tests::builtin_token_colors_match_reference` | auto |  |
 | `THM-007` | 缺失/未知皮肤名回退晴空 | `core::theme::tests::unknown_theme_and_legacy_names_are_migrated_or_fallback` | auto |  |
 | `THM-008` | 配置值两端空白可容忍 | `core::theme::tests::unknown_theme_and_legacy_names_are_migrated_or_fallback + config::tests::invalid_values_are_normalized` | auto |  |
-| `THM-009` | 导入即套晴空（APP_BG/SURFACE/ACCENT/TEXT/MUTED） | `core::theme::tests::winc_token_colors_match_reference` | adapted | Rust 用 Palette 结构体导出，不再用模块级常量 |
-| `THM-010` | 兼容导出 ACCENT_ALT / ON_ACCENT | `core::theme::tests::winc_token_colors_match_reference` | adapted | 语义色统一在 Palette 结构体 |
-| `THM-011` | 晴空 8 键映射到界面语义色 | `app::theme::tests::winc_day_maps_to_light_tokens` | auto |  |
-| `THM-012` | 晴空状态色：修改蓝/新增绿/删除红/冲突橙/灰 | `core::status::tests::status_visual_uses_semantic_colors + core::theme::tests::winc_token_colors_match_reference` | auto |  |
-| `THM-013` | 所有皮肤正文/面板对比度 >= 3.5 | `core::theme::tests::all_winc_palettes_meet_contrast_contracts + core::theme::tests::color_mix_and_contrast_helpers_work` | auto |  |
-| `THM-014` | 主色按钮文字（ON_ACCENT）对比度 >= 2.8 | `core::theme::tests::all_winc_palettes_meet_contrast_contracts` | auto |  |
-| `THM-015` | 当前行高亮与正文对比度 >= 2.2 | `core::theme::tests::all_winc_palettes_meet_contrast_contracts` | auto |  |
-| `THM-016` | 所有皮肤下状态色与面板对比度 >= 3.5 | `core::theme::tests::all_winc_palettes_meet_contrast_contracts` | auto |  |
-| `THM-017` | 深空/极光/暗金判定为深色且状态色已提亮 | `core::theme::tests::dark_themes_use_separate_frame_and_card + app::theme::tests::winc_night_maps_to_dark_tokens` | auto |  |
+| `THM-009` | 导入即套晴空（APP_BG/SURFACE/ACCENT/TEXT/MUTED） | `core::theme::tests::builtin_token_colors_match_reference` | adapted | Rust 用 Palette 结构体导出，不再用模块级常量 |
+| `THM-010` | 兼容导出 ACCENT_ALT / ON_ACCENT | `core::theme::tests::builtin_token_colors_match_reference` | adapted | 语义色统一在 Palette 结构体 |
+| `THM-011` | 晴空 8 键映射到界面语义色 | `app::theme::tests::day_theme_maps_to_light_tokens` | auto |  |
+| `THM-012` | 晴空状态色：修改蓝/新增绿/删除红/冲突橙/灰 | `core::status::tests::status_visual_uses_semantic_colors + core::theme::tests::builtin_token_colors_match_reference` | auto |  |
+| `THM-013` | 所有皮肤正文/面板对比度 >= 3.5 | `core::theme::tests::all_builtin_palettes_meet_contrast_contracts + core::theme::tests::color_mix_and_contrast_helpers_work` | auto |  |
+| `THM-014` | 主色按钮文字（ON_ACCENT）对比度 >= 2.8 | `core::theme::tests::all_builtin_palettes_meet_contrast_contracts` | auto |  |
+| `THM-015` | 当前行高亮与正文对比度 >= 2.2 | `core::theme::tests::all_builtin_palettes_meet_contrast_contracts` | auto |  |
+| `THM-016` | 所有皮肤下状态色与面板对比度 >= 3.5 | `core::theme::tests::all_builtin_palettes_meet_contrast_contracts` | auto |  |
+| `THM-017` | 深空/极光/暗金判定为深色且状态色已提亮 | `core::theme::tests::dark_themes_use_separate_frame_and_card + app::theme::tests::night_theme_maps_to_dark_tokens` | auto |  |
 | `THM-018` | current_palette 快照与 apply_palette 往返一致 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | partial | 换肤保持状态已测；palette 快照 API 不再暴露 |
 | `THM-019` | 没有配置记录时 theme 默认晴空: %r | `config::tests::defaults_match_original` | auto |  |
 | `THM-020` | 配置文件里的非法皮肤名回退晴空 | `config::tests::invalid_values_are_normalized` | auto |  |
@@ -376,7 +376,7 @@
 | `THM-023` | 启动时按配置恢复深空并套到 root: %r | `ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | auto |  |
 | `THM-024` | 窗口/任务栏图标：内嵌 PNG 解出 256/64/32 三档并挂在 root 上留引用 | `ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | adapted | 桌面图标由打包 .desktop/PNG/SVG 提供，不嵌入 Tk PhotoImage |
 | `THM-025` | 顶栏有主题按钮且单选变量同步 | `ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart + ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | auto |  |
-| `THM-026` | ttk 按钮/输入框/树/主按钮/滚动条样式跟随皮肤 | `app::theme::tests::winc_day_maps_to_light_tokens` | adapted | CPUI 组件由 Theme/Palette 驱动，无需 ttk 样式表 |
+| `THM-026` | ttk 按钮/输入框/树/主按钮/滚动条样式跟随皮肤 | `app::theme::tests::day_theme_maps_to_light_tokens` | adapted | CPUI 组件由 Theme/Palette 驱动，无需 ttk 样式表 |
 | `THM-027` | 换肤不重建/不丢窗口图标（PhotoImage 引用保持） | `ui_stage1::custom_json_theme_loads_and_switches_without_losing_state` | adapted | CPUI 即时模式切换不重建窗口，无需 Tk PhotoImage 引用保持 |
 | `THM-028` | 切到暗金：root 与改动列表立刻换色 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | auto |  |
 | `THM-029` | 换肤写入配置对象: %r | `ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | auto |  |
@@ -390,19 +390,19 @@
 | `THM-037` | 换肤不覆盖运行结果，只把失败色换成新皮肤的可读色 | `app::tests::notice_color_keeps_semantics_across_themes + app::tests::log_colors_follow_palette` | auto |  |
 | `THM-038` | 换肤不改日志内容，日志面板与标签一起换色 | `app::tests::log_colors_follow_palette + ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | auto |  |
 | `THM-039` | 改动列表状态/悬停/当前行标签全部换色 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | partial | 状态/当前行颜色取自 Palette；换肤遍历未逐像素断言 |
-| `THM-040` | 次要文字与运行中状态点换色 | `app::theme::tests::winc_day_maps_to_light_tokens` | partial | 次要文字/状态点语义色已测；运行中动效点未单测 |
-| `THM-041` | 换肤菜单 10 项顺序与 THEME_ORDER 一致且都是单选 | `theme_registry::tests::registry_starts_with_four_winc_builtin_themes + ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | auto |  |
-| `THM-042` | 菜单使用当前皮肤（白底/强调色悬停） | `app::theme::tests::winc_day_maps_to_light_tokens` | adapted | CPUI 菜单跟随 Theme 强调色/面板色 |
+| `THM-040` | 次要文字与运行中状态点换色 | `app::theme::tests::day_theme_maps_to_light_tokens` | partial | 次要文字/状态点语义色已测；运行中动效点未单测 |
+| `THM-041` | 换肤菜单 10 项顺序与 THEME_ORDER 一致且都是单选 | `theme_registry::tests::registry_starts_with_four_builtin_themes + ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | auto |  |
+| `THM-042` | 菜单使用当前皮肤（白底/强调色悬停） | `app::theme::tests::day_theme_maps_to_light_tokens` | adapted | CPUI 菜单跟随 Theme 强调色/面板色 |
 | `THM-043` | 从菜单选素纸立即生效并写入配置 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | auto |  |
-| `THM-044` | 已弹出的菜单对象也跟随换色 | `app::theme::tests::winc_day_maps_to_light_tokens` | adapted | motion=0 即时切换，菜单重开取新主题；不维护已弹出 Tk Menu 对象 |
+| `THM-044` | 已弹出的菜单对象也跟随换色 | `app::theme::tests::day_theme_maps_to_light_tokens` | adapted | motion=0 即时切换，菜单重开取新主题；不维护已弹出 Tk Menu 对象 |
 | `THM-045` | 辅助窗口创建时继承当前皮肤；Combobox 高 32px、下拉列表同色 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | adapted | 单窗口页+窗口内模态继承当前 Theme；无独立辅助窗口/Combobox |
 | `THM-046` | 已有辅助窗口的底色/前景换色 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | partial | 窗口内弹窗颜色取当前 Palette；开窗状态换肤未单测 |
-| `THM-047` | 辅助窗口 Text 与标签颜色换色且内容不变 | `app::theme::tests::winc_day_maps_to_light_tokens` | adapted | 页内文本即席取 Palette，无需置色 |
+| `THM-047` | 辅助窗口 Text 与标签颜色换色且内容不变 | `app::theme::tests::day_theme_maps_to_light_tokens` | adapted | 页内文本即席取 Palette，无需置色 |
 | `THM-048` | CheckBox 勾选状态保留并换色 | `draw_ask_dialog` | adapted | CPUI checkbox 由 Theme 驱动 |
 | `THM-049` | 换肤后 Combobox 已有下拉列表一起换色 | `ui_stage1::theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks` | adapted | 地址输入为 text_input，最近下拉为菜单，均由 Theme 驱动 |
 | `THM-050` | 内置差异窗口的底色与增/删/块/文件标签一起换色 | `draw_diff_dialog` | partial | 差异行/标题颜色取 Palette；换肤后差异内容着色未单测 |
 | `THM-051` | 内置差异窗口内容保留 | `draw_diff_dialog` | partial | 差异内容保存在状态中；换肤不重建已覆盖，未单列 |
-| `THM-052` | 换肤后新开的辅助窗口自动继承（option 数据库） | `app::theme::tests::winc_day_maps_to_light_tokens` | adapted | 单窗口统一 Theme，新建弹窗自动继承 |
+| `THM-052` | 换肤后新开的辅助窗口自动继承（option 数据库） | `app::theme::tests::day_theme_maps_to_light_tokens` | adapted | 单窗口统一 Theme，新建弹窗自动继承 |
 | `THM-053` | 运行中传入非法皮肤名回退晴空并写回 | `core::theme::tests::unknown_theme_and_legacy_names_are_migrated_or_fallback + config::tests::invalid_values_are_normalized` | auto |  |
 | `THM-054` | 重启后配置仍读取到上次皮肤: %r | `ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | auto |  |
 | `THM-055` | 重启窗口恢复上次选择的皮肤 | `ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | auto |  |

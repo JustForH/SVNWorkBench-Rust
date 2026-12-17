@@ -162,6 +162,8 @@ struct DiffViewState {
 struct WorkspaceDialogState {
     wc: String,
     url: String,
+    initial_wc: String,
+    initial_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1704,6 +1706,7 @@ impl WorkbenchApp {
         let fetched = decode_svn_url(&info.url);
         let changed = self.wc_ok_path.as_deref() != Some(path.as_str());
         let manual = matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked);
+        let previous_url = self.svn_url.clone();
         let current_url = self.svn_url.trim().to_owned();
         if current_url.is_empty() || self.url_auto.as_deref() == Some(current_url.as_str()) {
             self.svn_url = fetched.clone();
@@ -1719,6 +1722,14 @@ impl WorkbenchApp {
         }
         self.wc_ok_path = Some(path);
         self.save_wc_fields();
+        // 工作副本/地址变化（设置保存、切换、重定位、清理配置等）后，仓库浏览必须换到新地址并重新读取。
+        if origin != ProbeOrigin::Startup || self.svn_url != previous_url {
+            let target = self.svn_url.trim().trim_end_matches('/').to_owned();
+            self.reset_browser_for_wc_change();
+            if self.browser_open && !target.is_empty() {
+                self.browser_go(target, false);
+            }
+        }
         if manual || origin == ProbeOrigin::Startup || changed {
             self.start_status(origin == ProbeOrigin::Startup);
         }
@@ -2372,7 +2383,26 @@ impl WorkbenchApp {
         self.workspace_dialog = Some(WorkspaceDialogState {
             wc: self.wc_path.clone(),
             url: self.svn_url.clone(),
+            initial_wc: self.wc_path.clone(),
+            initial_url: self.svn_url.clone(),
         });
+    }
+
+    /// 工作副本切换后清空仓库浏览缓存，避免继续显示旧仓库内容。
+    fn reset_browser_for_wc_change(&mut self) {
+        self.browser_root_url.clear();
+        self.browser_url.clear();
+        self.browser_url_input = self.svn_url.trim().to_owned();
+        self.browser_items.clear();
+        self.browser_dirs.clear();
+        self.browser_collection_roots.clear();
+        self.browser_expanded.clear();
+        self.browser_selected = None;
+        self.browser_loading = false;
+        self.browser_error = None;
+        self.browser_ctx_url = None;
+        self.browser_row_resp.clear();
+        self.browser_pending_recent = None;
     }
 
     fn open_update_to_revision_dialog(&mut self, rev: Option<String>) {
@@ -2935,7 +2965,7 @@ impl WorkbenchApp {
             .items_center()
             .bg(color(palette.frame_bg))
             .children(|ui| {
-                // 品牌标识：Winc 风格圆角小块 + 分支图标
+                // 品牌标识：圆角小块 + 分支图标
                 let p_brand = palette.clone();
                 ui.canvas(26.0, 26.0).paint(move |p| {
                     p.rounded(
@@ -3364,7 +3394,7 @@ impl WorkbenchApp {
                 {
                     toggle_trust = true;
                 }
-                ui.text("Winc 主题 · 简洁工作台")
+                ui.text("极简主题 · 简洁工作台")
                     .text_size(10.5)
                     .text_color(color(palette.dim));
             });
@@ -5551,7 +5581,15 @@ impl WorkbenchApp {
         }
         if submit {
             let wc = state.wc.trim().to_owned();
-            let url = state.url.trim().to_owned();
+            let raw_url = state.url.trim().to_owned();
+            let wc_changed = wc != state.initial_wc.trim();
+            let url_edited = raw_url != state.initial_url.trim();
+            // 改工作副本且未手动改地址时，清空地址由新工作副本自动反查，避免沿用旧仓库地址。
+            let url = if wc_changed && !url_edited {
+                String::new()
+            } else {
+                raw_url
+            };
             if !wc.is_empty() && !resolve_wc_path(&wc).is_dir() {
                 self.notify(NoticeKind::Warn, format!("工作副本目录不存在: {wc}"));
                 self.workspace_dialog = Some(state);
@@ -5562,6 +5600,7 @@ impl WorkbenchApp {
             self.url_auto = None;
             self.wc_ok_path = None;
             self.save_wc_fields();
+            self.reset_browser_for_wc_change();
             ui.close_dialog(key);
             self.workspace_dialog = None;
             if self.preview_data {

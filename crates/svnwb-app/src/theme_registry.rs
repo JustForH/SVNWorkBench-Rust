@@ -132,7 +132,7 @@ impl ThemeRegistry {
         builtin_spec(THEME_DEFAULT)
     }
 
-    /// 取主题的完整语义色板（内置主题走 Winc 原始令牌，自定义走派生规则；未知回退默认）。
+    /// 取主题的完整语义色板（内置主题走原始令牌，自定义走派生规则；未知回退默认）。
     pub fn palette(&self, name: &str) -> Palette {
         if builtin_theme(name).is_some() {
             return svnwb_core::theme::palette_for(name);
@@ -175,7 +175,7 @@ mod tests {
     }"##;
 
     #[test]
-    fn registry_starts_with_four_winc_builtin_themes() {
+    fn registry_starts_with_four_builtin_themes() {
         let registry = ThemeRegistry::load_from_dir(Path::new("/definitely/not/here"));
         let infos = registry.infos();
         assert_eq!(infos.len(), 4);

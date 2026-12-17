@@ -356,3 +356,80 @@ fn resolve_conflict_dialog_marks_real_conflict_resolved() {
         "冲突应已消除"
     );
 }
+
+#[test]
+fn changing_working_copy_refreshes_sidebar_topbar_and_open_repository_browser() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping working-copy switch UI test: svn/svnadmin missing");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc1, url1) = setup_repo(tmp.path(), &[("one\n", "first repo")]);
+    // 第二个仓库与工作副本（内容不同，便于验证浏览器已刷新）
+    let repo2 = tmp.path().join("repo2");
+    assert!(
+        Command::new("svnadmin")
+            .args(["create", repo2.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url2 = format!("file://{}", repo2.display());
+    let wc2 = tmp.path().join("wc2");
+    let out = Command::new("svn")
+        .args(["checkout", &url2, wc2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    fs::write(wc2.join("b.txt"), "two\n").unwrap();
+    run_svn(&wc2, &["add", "b.txt"]);
+    run_svn(&wc2, &["commit", "-m", "second repo"]);
+    run_svn(&wc2, &["update"]);
+
+    let app = build_app(tmp.path(), &wc1, hub_for(tmp.path()));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url1 && app.status_text().contains("工作副本干净")
+    });
+
+    // 打开仓库浏览并等待第一个仓库根列表
+    h.click(Role::Button, "仓库浏览");
+    pump_until(&mut h, "repo1 browser", |app| {
+        app.browser_open()
+            && !app.browser_busy()
+            && app.browser_item_names() == vec![("a.txt".to_owned(), false)]
+    });
+
+    // 在仓库浏览页打开工作副本设置，只改工作副本路径（不改预填的 SVN 地址）
+    h.click(Role::Button, "工作副本设置");
+    wait_find(&mut h, Role::Dialog, "工作副本与仓库", "workspace dialog");
+    replace_input(&mut h, "工作副本", &wc2.display().to_string());
+    h.click(Role::Button, "保存并刷新");
+
+    pump_until(&mut h, "switch working copy", |app| {
+        app.svn_url() == url2
+            && app.wc_path() == wc2.display().to_string()
+            && !app.browser_busy()
+            && app.browser_item_names() == vec![("b.txt".to_owned(), false)]
+    });
+
+    // 左上角仓库/工作副本名、右上角摘要 pill 与仓库浏览输入框都应显示新工作副本信息
+    let labels: Vec<String> = h
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(str::to_owned))
+        .collect();
+    assert!(labels.iter().any(|l| l == "repo2"), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "wc2"), "{labels:?}");
+    assert!(
+        !labels.iter().any(|l| l == "repo"),
+        "不应残留旧仓库名: {labels:?}"
+    );
+    let url_input = h.get(Role::TextInput, "仓库地址");
+    assert_eq!(url_input.node.value(), Some(url2.as_str()));
+
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert_eq!(saved.settings().dst, wc2.display().to_string());
+    assert_eq!(saved.settings().svn_url, url2);
+}

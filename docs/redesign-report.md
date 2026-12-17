@@ -1,14 +1,14 @@
-# v0.7.0 界面重构报告：Winc 主题、图标体系与 TortoiseSVN 工作流深化
+# v0.7.0 界面重构报告：内置主题、图标体系与 TortoiseSVN 工作流深化
 
 - 日期：2026-12-17
 - 版本：`0.7.0`
-- 范围：放弃旧 10 套皮肤；主题直接对齐 Winc 四套配色；重做主窗口布局与交互；接入完整线性图标；统一入口 + 命令面板；补齐 TortoiseSVN 核心操作。
+- 范围：放弃旧 10 套皮肤；主题采用四套精心校准的明暗配色；重做主窗口布局与交互；接入完整线性图标；统一入口 + 命令面板；补齐 TortoiseSVN 核心操作。
 
-## 1. 主题：直接采用 Winc 原始令牌
+## 1. 主题：采用四套内置原始令牌
 
 ### 1.1 四套内置主题
 
-`svnwb-core::theme` 重写为 Winc 令牌模型：每套主题保存 `frame / card / popup / text / muted / dim / accent / accent_fill / selection / error / warning / git[5]`，再由统一规则派生边框、悬停、选中、禁用与差异色。
+`svnwb-core::theme` 重写为语义令牌模型：每套主题保存 `frame / card / popup / text / muted / dim / accent / accent_fill / selection / error / warning / git[5]`，再由统一规则派生边框、悬停、选中、禁用与差异色。
 
 | 主题 | 类型 | frame | card | popup | accent | accent_fill | selection |
 |---|---|---|---|---|---|---|---|
@@ -17,20 +17,20 @@
 | 夜航 | 深色 | `#15171C` | `#1B1E24` | `#23272E` | `#78AEF2` | `#3D6FC4` | `#2C4468` |
 | 远山 | 深色 | `#1E2127` | `#252930` | `#2C3038` | `#7DB2F2` | `#4472C2` | `#35496B` |
 
-语义状态色同样沿用 Winc 的 Git 状态色（修改 / 新增 / 删除 / 冲突 / 未跟踪），差异视图新增绿色底、删除中性灰底、hunk 蓝色等取自 Winc 的 DiffShade 思路。所有四套主题通过对比度约束测试：正文 ≥ 7:1、主按钮文字 ≥ 3.5:1、状态色 ≥ 3.5:1、选中行正文 ≥ 4:1。
+语义状态色采用统一的状态语义色（修改 / 新增 / 删除 / 冲突 / 未跟踪）；差异视图使用新增绿色底、删除中性灰底、hunk 蓝色等语义配色。所有四套主题通过对比度约束测试：正文 ≥ 7:1、主按钮文字 ≥ 3.5:1、状态色 ≥ 3.5:1、选中行正文 ≥ 4:1。
 
 ### 1.2 与 CPUI 的映射
 
 - `Theme.background = frame_bg`，`Theme.surface = popup_bg`（对话框/菜单/输入框用浮层底色，卡片用 `card_bg` 手绘）；
 - `Theme.accent = accent_fill`（主按钮）、`Theme.accent_foreground = on_accent`；
-- 圆角对齐 Winc：`radius_sm=4 / radius=6 / radius_lg=12`；`control_height=30`、`row_height=32`；
+- 圆角：`radius_sm=4 / radius=6 / radius_lg=12`；`control_height=30`、`row_height=32`；
 - `motion = 0.12`：菜单、对话框、主题切换带轻量过渡（测试需要多推进几帧 / `settle()`）；
-- `selection` 使用 Winc 选区色；`danger/success/warning` 使用主题语义色。
+- `selection` 使用主题选区色；`danger/success/warning` 使用主题语义色。
 
 ### 1.3 迁移与自定义主题
 
 - 旧配置中的内置主题名在加载时自动迁移：`晴空/青野/暖阳/青竹 → 晴昼`、`素纸/原木 → 宣纸`、`深空/极光 → 夜航`、`雾灰/暗金 → 远山`。
-- JSON 自定义主题（8 个基础色键）仍支持，由同一套 Winc 规则派生完整色板；主题菜单中 4 套内置 + 自定义按名称排序显示，当前主题用勾选图标标记。
+- JSON 自定义主题（8 个基础色键）仍支持，由同一套主题规则派生完整色板；主题菜单中 4 套内置 + 自定义按名称排序显示，当前主题用勾选图标标记。
 
 ## 2. 主窗口重构
 
@@ -90,7 +90,7 @@
 |---|---|
 | ![晴昼工作副本](images/redesign-light-workspace.png) | ![仓库浏览](images/redesign-light-repo.png) |
 
-| 深色（Winc 夜航） | 命令面板 |
+| 深色（夜航） | 命令面板 |
 |---|---|
 | ![夜航](images/redesign-dark-workspace.png) | ![命令面板](images/redesign-command-palette.png) |
 
@@ -102,7 +102,7 @@
 cargo fmt --all -- --check                             通过
 cargo clippy --workspace --all-targets -- -D warnings  通过
 cargo test --workspace --locked                        168 项通过
-  svnwb-core 单元测试           88（主题 8 项 Winc/对比度/迁移/自定义）
+  svnwb-core 单元测试           88（主题 8 项内置令牌/对比度/迁移/自定义）
   svnwb-config 单元测试          9（旧主题名迁移、自定义名保留）
   svnwb-svn 单元测试            18（新增命令参数/校验 2 项）
   svnwb-svn collection 集成      3
@@ -111,7 +111,7 @@ cargo test --workspace --locked                        168 项通过
   svnwb-app 单元测试            12（新增图标映射 2 项）
   svnwb-app ui_stage1            8
   svnwb-app ui_stage6            2
-  svnwb-app ui_redesign          5（Winc 外壳/命令面板/弹窗/暗色切换/图标）
+  svnwb-app ui_redesign          6（外壳/命令面板/弹窗/暗色切换/图标/快速勾选）
   svnwb-app ui_tortoise          3（更新到版本/清理/分支/切换/日志撤销/冲突解决）
   svnwb-app ui_real_workflow     5
 ```

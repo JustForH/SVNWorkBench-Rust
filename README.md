@@ -1,10 +1,10 @@
 # SVNWorkBench（Rust / CPUI）
 
-将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），**v0.7.0 起直接采用 Winc 的四套主题令牌与圆角卡片式布局**（窗框 + 侧栏卡片 + 主内容卡片），并继续深化 TortoiseSVN 核心工作流。
+将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），**v0.7.0 起采用四套内置明暗主题令牌与圆角卡片式布局**（窗框 + 侧栏卡片 + 主内容卡片），并继续深化 TortoiseSVN 核心工作流。
 
-> **当前版本：v0.8.0。** 在 v0.7.0 Winc 主题/界面重构基础上：**移除所有日志文件落盘与日志文件入口**，运行日志仅保留内存面板；执行 SVN 命令时自动展开运行日志栏、任务链完成后自动折叠（若执行前已手动展开则保持展开）；新增「快速勾选」菜单（全部勾选 / 全部取消 / 反选 / 按状态勾选修改、未版本控制等）。
+> **当前版本：v0.8.1。** 在 v0.7.0 主题/界面重构与 v0.8.0 日志文件移除/自动开合/快速勾选基础上：修复更改工作副本后侧栏、顶栏摘要与仓库浏览不刷新的问题；源码、界面与当前文档中已清除外部参考品牌字样。
 >
-> 文档：[v0.8.0 变更](docs/v0.8-report.md) · [Winc 重构报告](docs/winc-redesign.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
+> 文档：[v0.8.0 变更](docs/v0.8-report.md) · [界面重构报告](docs/redesign-report.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
 ## 已实现
 
@@ -15,10 +15,16 @@
 - **快速勾选**：工作副本页头新增「快速勾选」菜单：全部勾选、全部取消、反选，并按当前列表实际存在的状态动态列出「勾选修改（n 项）」「勾选未版本控制（n 项）」等；只改勾选不改高亮选区，状态栏显示数量反馈。
 - 面板提示文案更新为「执行 SVN 命令时自动展开，完成后自动折叠」；「清空显示」提示不再提及日志文件。
 
-### v0.7.0：Winc 主题、界面重构与 TortoiseSVN 工作流深化
+### v0.8.1：切换工作副本刷新与品牌字样清理
 
-- **主题**：直接使用 Winc 四套配色原始令牌（晴昼 / 宣纸 / 夜航 / 远山）：窗框 `frame`、卡片 `card`、浮层 `popup`、细边框、强调色与语义状态色；旧配置中的旧主题名自动迁移（如 `晴空`→`晴昼`、`深空`→`夜航`、`暖阳`→`宣纸`、`暗金`→`远山`）。JSON 自定义主题仍保留（8 个基础色键按 Winc 规则派生）。
-- **界面重构**：顶栏（品牌标识、仓库摘要 pill、图标化刷新/命令面板/主题/账号/更多操作）＋左侧圆角侧栏卡片（仓库标识、导航、快速操作、证书信任）＋主内容圆角卡片；改动列表带状态图标/文件图标与 Winc 选中态；提交说明与提交按钮整合为底部输入条；仓库浏览采用目录树 + 文件列表双卡片，目录/文件图标按类型映射；运行日志折叠条与状态栏轻量化。
+- 修复“工作副本与仓库”设置：更改工作副本路径且未手动改 SVN 地址时，自动清空旧地址并由新工作副本反查；侧栏左上角仓库/工作副本名称、顶栏摘要 pill、右上角仓库输入框、配置与仓库浏览缓存同步更新。
+- 仓库浏览页打开状态下切换工作副本：重建浏览列表并加载新仓库根目录；旧仓库缓存与最近跳转状态清理，不残留旧仓库内容。
+- 源码、界面、桌面文件、README 与当前报告移除外部参考项目品牌字样（UI 底部改为「极简主题 · 简洁工作台」）。
+
+### v0.7.0：内置主题、界面重构与 TortoiseSVN 工作流深化
+
+- **主题**：内置四套配色原始令牌（晴昼 / 宣纸 / 夜航 / 远山）：窗框 `frame`、卡片 `card`、浮层 `popup`、细边框、强调色与语义状态色；旧配置中的旧主题名自动迁移（如 `晴空`→`晴昼`、`深空`→`夜航`、`暖阳`→`宣纸`、`暗金`→`远山`）。JSON 自定义主题仍保留（8 个基础色键按统一主题规则派生）。
+- **界面重构**：顶栏（品牌标识、仓库摘要 pill、图标化刷新/命令面板/主题/账号/更多操作）＋左侧圆角侧栏卡片（仓库标识、导航、快速操作、证书信任）＋主内容圆角卡片；改动列表带状态图标/文件图标与柔和选中态；提交说明与提交按钮整合为底部输入条；仓库浏览采用目录树 + 文件列表双卡片，目录/文件图标按类型映射；运行日志折叠条与状态栏轻量化。
 - **图标体系**：`crates/svnwb-app/src/icons.rs` 统一映射文件类型（代码/图片/归档/配置/Markdown/文本/二进制/字体/音视频等）、SVN 状态（修改/新增/删除/冲突/未版本控制/忽略等）和主题明暗图标；所有按钮、菜单项、树/列表行、差异行、日志和状态栏均接入图标。
 - **统一入口与命令面板**：顶栏「更多操作」收纳更新到版本、切换/重定位、创建分支/标签、工作副本设置、清理、解决冲突、证书信任、日志开关/文件位置；`Ctrl+K` 或搜索按钮打开命令面板，可筛选并执行全部主要操作。
 - **TortoiseSVN 工作流新增**：
@@ -37,7 +43,7 @@
 - 检出/更新选择框补齐“全部勾选 / 全部取消 / 反选”与勾选计数。
 - `docs/test-mapping.md`：将原 7 个 Python 回归脚本的 **343 项**断言逐条编号映射（`auto` 180 / `partial` 112 / `manual` 0 / `adapted` 51），每条注明 Rust 测试或实现落点与差异。
 - 打包：`scripts/build-deb.sh`（`.deb`）与 `scripts/build-appimage.sh`（AppImage；无 appimagetool 时下载 AppImageKit continuous 到 `target/tools/`）；`assets/svnworkbench.svg`、`assets/svnworkbench.desktop`、`NOTICE`；CI 新增 x64/ARM64 `package` job 上传产物。
-- 本机已生成并冒烟：`dist/svnworkbench_0.8.0-1_amd64.deb`、`dist/SVNWorkBench-0.8.0-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.8.1-1_amd64.deb`、`dist/SVNWorkBench-0.8.1-x86_64.AppImage`。
 - 截图：`docs/images/stage6-credentials.png`。
 
 ### 阶段 5：提交历史、内置差异视图与 meld 对比
@@ -75,13 +81,13 @@
 ### 阶段 1：骨架与 UI 基础
 
 - CPUI 0.3.0 原生窗口（X11 实测 + KWin 虚拟 Wayland 实测），冷启动首帧（release、缓存已热）约 133–186 ms（X11）。
-- 10 套内置皮肤 + JSON 自定义主题；运行时即时切换，不丢输入/选区/勾选（v0.7.0 起内置皮肤替换为 Winc 四套，见上）。
+- 10 套内置皮肤 + JSON 自定义主题；运行时即时切换，不丢输入/选区/勾选（v0.7.0 起内置皮肤替换为四套内置主题，见上）。
 - 基础控件：按钮、输入框、复选框、下拉菜单、窗口内模态确认框、目录选择、toast/状态栏、默认折叠日志。
 - 自绘 `ChangeList`：虚拟列表、状态着色、独立勾选命中区、选择与勾选完全分离、Ctrl/Shift 多选、空格批量勾选、键盘导航、右键菜单。
 
 ### 截图
 
-| Winc 晴昼 · 工作副本 | Winc 晴昼 · 仓库浏览 | Winc 夜航 · 暗色 |
+| 晴昼 · 工作副本 | 晴昼 · 仓库浏览 | 夜航 · 暗色 |
 |---|---|---|
 | ![晴昼工作副本](docs/images/redesign-light-workspace.png) | ![仓库浏览](docs/images/redesign-light-repo.png) | ![夜航](docs/images/redesign-dark-workspace.png) |
 
@@ -158,9 +164,9 @@ mkdir -p ~/.config/SVNWorkBench/themes
 cp examples/themes/*.json ~/.config/SVNWorkBench/themes/
 ```
 
-内置主题：`晴昼`（默认，Winc 浅色）、`宣纸`（暖色浅色）、`夜航`（默认暗色）、`远山`（柔和暗色）。旧版主题名在加载配置时自动迁移；`_settings.json` 中若仍写旧名也会按映射归一。
+内置主题：`晴昼`（默认浅色）、`宣纸`（暖色浅色）、`夜航`（默认暗色）、`远山`（柔和暗色）。旧版主题名在加载配置时自动迁移；`_settings.json` 中若仍写旧名也会按映射归一。
 
-规则：8 个颜色键必填且为 `#RRGGBB`；`name` 不与内置主题重名、最长 32 字符；单文件 ≤ 64 KiB；明暗由 `panel` 亮度推断，派生结果遵循 Winc 的卡片/选中/状态色层次。
+规则：8 个颜色键必填且为 `#RRGGBB`；`name` 不与内置主题重名、最长 32 字符；单文件 ≤ 64 KiB；明暗由 `panel` 亮度推断，派生结果遵循统一的卡片/选中/状态色层次。
 
 ## 测试与检查
 
@@ -170,7 +176,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前 **170 项测试**：core 88、config 9、svn 单元 17、集合根 HTTP 集成 3、假 svn 集成 7、真实 `svn`/`svnadmin` 集成 9、app 单元 12、无窗口 UI 19（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2 + Winc 重构 6 + Tortoise 工作流 3）、真实工作流 UI 6。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前 **171 项测试**：core 88、config 9、svn 单元 17、集合根 HTTP 集成 3、假 svn 集成 7、真实 `svn`/`svnadmin` 集成 9、app 单元 12、无窗口 UI 19（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2 + 界面重构 6 + Tortoise 工作流 3）、真实工作流 UI 6、切换工作副本 UI 1。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 
@@ -180,12 +186,12 @@ cargo test --workspace --locked
 │   ├── svnwb-core/     纯逻辑：主题/JSON 主题、状态模型、改动列表状态机、XML/编码/URL/凭据/还原计划
 │   ├── svnwb-config/   _settings.json、旧配置迁移、原子写入
 │   ├── svnwb-svn/      SvnOp 参数与校验、Runner 执行/重试/日志、单任务 Hub、事件/结果类型
-│   ├── svnwb-app/      CPUI 应用：Winc 主题/图标体系、侧栏+卡片外壳、工作副本/仓库/历史/差异/命令面板/弹窗
+│   ├── svnwb-app/      CPUI 应用：内置主题/图标体系、侧栏+卡片外壳、工作副本/仓库/历史/差异/命令面板/弹窗
 │   └── svnwb/          可执行入口（二进制名 svnworkbench）
 ├── assets/             SVG 图标与 desktop 元数据
 ├── scripts/            .deb / AppImage 打包脚本
 ├── dist/               打包脚本输出（.deb / .AppImage，已被 .gitignore 忽略）
-├── docs/               各阶段报告、Winc 重构报告、测试迁移映射（343 项逐条）、截图
+├── docs/               各阶段报告、界面重构报告、测试迁移映射（343 项逐条）、截图
 ├── examples/themes/    JSON 自定义主题示例
 ├── NOTICE              MIT + 第三方许可声明
 └── .github/workflows/  CI：x86_64 + ARM64 测试、X11/Wayland 冒烟、打包上传
@@ -200,8 +206,9 @@ cargo test --workspace --locked
 - [x] 阶段 4：仓库浏览器、检出/更新与查看内容（[报告](docs/stage-4-report.md)）
 - [x] 阶段 5：差异与提交历史（[报告](docs/stage-5-report.md)）
 - [x] 阶段 6：凭据管理、343 项映射与打包（[报告](docs/stage-6-report.md)）
-- [x] v0.7.0：Winc 主题、图标体系、界面重构与 TortoiseSVN 工作流深化（[报告](docs/winc-redesign.md)）
+- [x] v0.7.0：内置主题、图标体系、界面重构与 TortoiseSVN 工作流深化（[报告](docs/redesign-report.md)）
 - [x] v0.8.0：无日志文件、运行日志自动开合与快速勾选（[报告](docs/v0.8-report.md)）
+- [x] v0.8.1：修复更改工作副本后的侧栏/顶栏/仓库浏览刷新并清理品牌字样
 
 ## 许可证
 

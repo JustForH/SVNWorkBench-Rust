@@ -131,7 +131,7 @@ fn draw_row(
     let text = cpui::Color::hex(palette.text.hex_u32());
     let dim = cpui::Color::hex(palette.dim.hex_u32());
 
-    // 状态图标（Winc 线性图标）+ 短标签
+    // 状态图标（线性图标）+ 短标签
     let icon_rect = Rect::new(STATUS_X + 2.0, (h - 14.0) / 2.0, 14.0, 14.0);
     p.icon(status_icon(entry.status), icon_rect, fg);
     let short = entry
