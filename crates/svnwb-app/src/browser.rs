@@ -1,5 +1,6 @@
 //! 仓库浏览后台服务：独立于主任务 Hub 的 `svn list` / `svn cat` / 集合根 HTTP 索引读取。
 
+use std::cmp::Ordering;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -7,8 +8,64 @@ use std::thread;
 use svnwb_core::auth::cached_credentials;
 use svnwb_core::paths::subversion_auth_dir;
 use svnwb_core::urlutil::{join_url, looks_like_collection_error};
-use svnwb_core::xml::{ListEntry, parse_list_xml};
+use svnwb_core::xml::{ListEntry, file_suffix, parse_list_xml};
 use svnwb_svn::collection::fetch_collection_index;
+
+/// 仓库浏览右侧列表可排序的列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserSortColumn {
+    Name,
+    Suffix,
+    Revision,
+    Author,
+    Size,
+    Date,
+}
+
+/// 当前列排序状态：列与升/降序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserSortState {
+    pub column: BrowserSortColumn,
+    pub ascending: bool,
+}
+
+fn compare_text(a: &str, b: &str) -> Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b))
+}
+
+fn revision_number(item: &BrowserItem) -> u64 {
+    item.revision.trim().parse::<u64>().unwrap_or(0)
+}
+
+fn size_bytes(item: &BrowserItem) -> u64 {
+    item.size.trim().parse::<u64>().unwrap_or(0)
+}
+
+/// 按指定列对仓库浏览条目排序；同值按名称升序稳定排序。
+pub fn sort_browser_items(items: &mut [BrowserItem], sort: BrowserSortState) {
+    items.sort_by(|a, b| {
+        let primary = match sort.column {
+            BrowserSortColumn::Name => compare_text(&a.name, &b.name),
+            BrowserSortColumn::Suffix => {
+                let sa = file_suffix(&a.name).to_lowercase();
+                let sb = file_suffix(&b.name).to_lowercase();
+                sa.cmp(&sb)
+            }
+            BrowserSortColumn::Revision => revision_number(a).cmp(&revision_number(b)),
+            BrowserSortColumn::Author => compare_text(&a.author, &b.author),
+            BrowserSortColumn::Size => size_bytes(a).cmp(&size_bytes(b)),
+            BrowserSortColumn::Date => a.date.cmp(&b.date),
+        };
+        let primary = if sort.ascending {
+            primary
+        } else {
+            primary.reverse()
+        };
+        primary.then_with(|| compare_text(&a.name, &b.name))
+    });
+}
 
 /// 仓库浏览条目（目录/文件，含完整地址）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,5 +314,87 @@ fn cat_url(url: &str, trust_cert: bool) -> Result<Vec<u8>, String> {
             "读取文件内容失败：\n{}",
             stderr_tail(&output.stderr)
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(
+        name: &str,
+        kind: &str,
+        revision: &str,
+        author: &str,
+        size: &str,
+        date: &str,
+    ) -> BrowserItem {
+        BrowserItem {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            revision: revision.to_owned(),
+            author: author.to_owned(),
+            date: date.to_owned(),
+            size: size.to_owned(),
+            url: format!("https://example.com/svn/repo/{name}"),
+        }
+    }
+
+    fn names(items: &[BrowserItem]) -> Vec<&str> {
+        items.iter().map(|item| item.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sorts_browser_items_by_every_column_and_direction() {
+        let base = vec![
+            item(
+                "b.rs",
+                "file",
+                "10",
+                "bob",
+                "200",
+                "2026-12-17T03:00:00.000000Z",
+            ),
+            item("a", "dir", "2", "alice", "", "2026-12-17T01:00:00.000000Z"),
+            item(
+                "c.txt",
+                "file",
+                "5",
+                "carol",
+                "50",
+                "2026-12-17T02:00:00.000000Z",
+            ),
+        ];
+        let sort = |column, ascending| BrowserSortState { column, ascending };
+        let mut items = base.clone();
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Name, true));
+        assert_eq!(names(&items), vec!["a", "b.rs", "c.txt"]);
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Name, false));
+        assert_eq!(names(&items), vec!["c.txt", "b.rs", "a"]);
+
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Suffix, true));
+        assert_eq!(names(&items), vec!["a", "b.rs", "c.txt"]);
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Suffix, false));
+        assert_eq!(names(&items), vec!["c.txt", "b.rs", "a"]);
+
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Revision, true));
+        assert_eq!(names(&items), vec!["a", "c.txt", "b.rs"]);
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Revision, false));
+        assert_eq!(names(&items), vec!["b.rs", "c.txt", "a"]);
+
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Author, true));
+        assert_eq!(names(&items), vec!["a", "b.rs", "c.txt"]);
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Author, false));
+        assert_eq!(names(&items), vec!["c.txt", "b.rs", "a"]);
+
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Size, true));
+        assert_eq!(names(&items), vec!["a", "c.txt", "b.rs"]);
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Size, false));
+        assert_eq!(names(&items), vec!["b.rs", "c.txt", "a"]);
+
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Date, true));
+        assert_eq!(names(&items), vec!["a", "c.txt", "b.rs"]);
+        sort_browser_items(&mut items, sort(BrowserSortColumn::Date, false));
+        assert_eq!(names(&items), vec!["b.rs", "c.txt", "a"]);
     }
 }

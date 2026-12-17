@@ -656,6 +656,62 @@ fn repo_browser_parent_row_blank_and_tree_context_actions() {
         app.browser_open() && app.browser_item_names().len() == 3
     });
 
+    // 点击列标签切换排序方式：升序 → 降序，再按大小排序。
+    h.click(Role::Button, "名称");
+    h.advance(Duration::from_millis(80));
+    assert_eq!(
+        h.app.browser_item_names(),
+        vec![
+            ("a.txt".to_owned(), false),
+            ("empty".to_owned(), true),
+            ("sub".to_owned(), true),
+        ]
+    );
+    h.click(Role::Button, "名称");
+    h.advance(Duration::from_millis(80));
+    assert_eq!(
+        h.app.browser_item_names(),
+        vec![
+            ("sub".to_owned(), true),
+            ("empty".to_owned(), true),
+            ("a.txt".to_owned(), false),
+        ]
+    );
+    h.click(Role::Button, "大小");
+    h.advance(Duration::from_millis(80));
+    assert_eq!(
+        h.app.browser_item_names(),
+        vec![
+            ("empty".to_owned(), true),
+            ("sub".to_owned(), true),
+            ("a.txt".to_owned(), false),
+        ]
+    );
+    h.click(Role::Button, "大小");
+    h.advance(Duration::from_millis(80));
+    assert_eq!(
+        h.app.browser_item_names(),
+        vec![
+            ("a.txt".to_owned(), false),
+            ("empty".to_owned(), true),
+            ("sub".to_owned(), true),
+        ]
+    );
+
+    // 空白区域右键 → 查看提交记录，打开当前目录的提交历史。
+    h.secondary_click_at(blank_below_rows);
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "查看提交记录").is_some());
+    h.click(Role::MenuItem, "查看提交记录");
+    pump_until(&mut h, "browser blank view log", |app| {
+        app.log_open() && !app.hub_busy()
+    });
+    assert!(h.find(Role::Dialog, "提交历史 · repo").is_some());
+    assert!(!h.app.log_revisions().is_empty());
+    h.click(Role::Button, "关闭");
+    h.frame();
+    assert!(!h.app.log_open());
+
     // 右侧列表双击目录进入 → 双击首行返回上一层。
     h.double_click(Role::Label, "▸ sub");
     pump_browser(&mut h, "sub listing", |app| {
@@ -684,6 +740,7 @@ fn repo_browser_parent_row_blank_and_tree_context_actions() {
     h.secondary_click_at(blank);
     h.advance(Duration::from_millis(140));
     assert!(h.find(Role::MenuItem, "返回上一层").is_some());
+    assert!(h.find(Role::MenuItem, "查看提交记录").is_some());
     assert!(h.find(Role::MenuItem, "刷新当前目录").is_some());
     assert!(h.find(Role::MenuItem, "复制当前地址").is_some());
     h.click(Role::MenuItem, "复制当前地址");

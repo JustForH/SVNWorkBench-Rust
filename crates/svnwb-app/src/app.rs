@@ -32,7 +32,10 @@ use svnwb_svn::{
     TaskErrorKind, TaskResult,
 };
 
-use crate::browser::{BrowserItem, BrowserReply, BrowserService, Listing};
+use crate::browser::{
+    BrowserItem, BrowserReply, BrowserService, BrowserSortColumn, BrowserSortState, Listing,
+    sort_browser_items,
+};
 use crate::icons::{checkout_row_icon, file_icon, status_icon, theme_icon};
 
 use crate::sample::sample_changes;
@@ -545,6 +548,7 @@ pub struct WorkbenchApp {
     browser_pending: usize,
     browser_pending_recent: Option<String>,
     browser_recent: Vec<String>,
+    browser_sort: Option<BrowserSortState>,
     browser_ctx_url: Option<String>,
     browser_row_resp: BTreeMap<String, Response>,
     browser_tree_ctx_url: Option<String>,
@@ -718,6 +722,7 @@ impl WorkbenchApp {
             browser_pending: 0,
             browser_pending_recent: None,
             browser_recent,
+            browser_sort: None,
             browser_ctx_url: None,
             browser_row_resp: BTreeMap::new(),
             browser_tree_ctx_url: None,
@@ -920,11 +925,14 @@ impl WorkbenchApp {
         self.browser_open
     }
 
-    /// 当前仓库浏览右侧列表条目（名称, 是否目录）。
+    /// 当前仓库浏览右侧列表条目（名称, 是否目录），按当前排序状态排列。
     pub fn browser_item_names(&self) -> Vec<(String, bool)> {
-        self.browser_items
-            .iter()
-            .map(|item| (item.name.clone(), item.is_dir()))
+        self.sorted_browser_items()
+            .into_iter()
+            .map(|item| {
+                let is_dir = item.is_dir();
+                (item.name, is_dir)
+            })
             .collect()
     }
 
@@ -1801,6 +1809,88 @@ impl WorkbenchApp {
         parent_url_within(&self.browser_url, &self.browser_root_url)
     }
 
+    fn sorted_browser_items(&self) -> Vec<BrowserItem> {
+        let mut items = self.browser_items.clone();
+        if let Some(sort) = self.browser_sort {
+            sort_browser_items(&mut items, sort);
+        }
+        items
+    }
+
+    fn toggle_browser_sort(&mut self, column: BrowserSortColumn) {
+        self.browser_sort = Some(match self.browser_sort {
+            Some(state) if state.column == column => BrowserSortState {
+                column,
+                ascending: !state.ascending,
+            },
+            _ => BrowserSortState {
+                column,
+                ascending: true,
+            },
+        });
+    }
+
+    /// 仓库浏览列标签：点击切换升/降序，活动列显示箭头。
+    fn browser_sort_header(
+        ui: &mut Ui<'_>,
+        palette: &Palette,
+        label: &str,
+        width: Sizing,
+        column: BrowserSortColumn,
+        current: Option<BrowserSortState>,
+    ) -> bool {
+        let palette = palette.clone();
+        let active = current.filter(|state| state.column == column);
+        let description = match active {
+            Some(state) if state.ascending => "当前升序，点击切换为降序",
+            Some(_) => "当前降序，点击切换为升序",
+            None => "点击按此列升序排序",
+        };
+        ui.canvas(width, 30.0)
+            .aria_role(Role::Button)
+            .aria_label(label)
+            .aria_description(description)
+            .paint(move |p| {
+                let (w, h) = p.size();
+                let hovered = p.response().hovered();
+                if hovered && w > 2.0 {
+                    p.rounded(
+                        Rect::new(0.0, 2.0, w - 2.0, (h - 4.0).max(0.0)),
+                        5.0,
+                        color(palette.hover_bg),
+                    );
+                }
+                let font = Font::ui(13.5).weight(if active.is_some() {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                });
+                let text_color = if active.is_some() || hovered {
+                    palette.text
+                } else {
+                    palette.dim
+                };
+                p.text(font, (0.0, (h - 18.0) / 2.0), label, color(text_color));
+                if let Some(state) = active {
+                    let text_width = p.measure(font, label);
+                    p.icon(
+                        if state.ascending {
+                            IconName::ArrowUp
+                        } else {
+                            IconName::ArrowDown
+                        },
+                        Rect::new(text_width + 4.0, (h - 12.0) / 2.0, 12.0, 12.0),
+                        color(if hovered {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        }),
+                    );
+                }
+            })
+            .clicked()
+    }
+
     fn record_recent(&mut self, url: &str) {
         let next = svnwb_core::urlutil::push_recent_url(
             &self.browser_recent,
@@ -2453,6 +2543,7 @@ impl WorkbenchApp {
         self.browser_selected = None;
         self.browser_loading = false;
         self.browser_error = None;
+        self.browser_sort = None;
         self.reset_browser_context();
         self.browser_pending_recent = None;
     }
@@ -4174,7 +4265,7 @@ impl WorkbenchApp {
                 } else if item.is_some() {
                     "已选中 · 右键可用更多操作"
                 } else {
-                    "双击打开 · 首行返回上一层 · 空白处右键"
+                    "双击打开 · 首行返回 · 空白右键 · 列名排序"
                 };
                 ui.text(hint)
                     .text_size(13.0)
@@ -4184,10 +4275,12 @@ impl WorkbenchApp {
 
             // 左树右列表
             let tree_rows = self.browser_tree_rows();
+            let sort_state = self.browser_sort;
+            let mut sort_clicked: Option<BrowserSortColumn> = None;
             let mut tree_actions: Vec<(bool, String)> = Vec::new();
             let mut tree_resp: BTreeMap<String, BrowserTreeResponses> = BTreeMap::new();
             let mut tree_ctx_new: Option<(String, BrowserTreePart)> = None;
-            let items = self.browser_items.clone();
+            let items = self.sorted_browser_items();
             let mut list_actions: Vec<(u8, usize)> = Vec::new();
             let mut row_resp: BTreeMap<String, Response> = BTreeMap::new();
             let mut card_resp: Option<Response> = None;
@@ -4359,30 +4452,21 @@ impl WorkbenchApp {
                             .gap(0.0)
                             .items_center()
                             .children(|ui| {
-                                ui.text("名称")
-                                    .w_fill()
-                                    .text_size(13.5)
-                                    .text_color(color(palette.dim));
-                                ui.text("后缀")
-                                    .w(52.0)
-                                    .text_size(13.5)
-                                    .text_color(color(palette.dim));
-                                ui.text("版本")
-                                    .w(48.0)
-                                    .text_size(13.5)
-                                    .text_color(color(palette.dim));
-                                ui.text("作者")
-                                    .w(86.0)
-                                    .text_size(13.5)
-                                    .text_color(color(palette.dim));
-                                ui.text("大小")
-                                    .w(68.0)
-                                    .text_size(13.5)
-                                    .text_color(color(palette.dim));
-                                ui.text("日期")
-                                    .w(136.0)
-                                    .text_size(13.5)
-                                    .text_color(color(palette.dim));
+                                let headers: [(&str, Sizing, BrowserSortColumn); 6] = [
+                                    ("名称", Sizing::FILL, BrowserSortColumn::Name),
+                                    ("后缀", Sizing::Fixed(52.0), BrowserSortColumn::Suffix),
+                                    ("版本", Sizing::Fixed(48.0), BrowserSortColumn::Revision),
+                                    ("作者", Sizing::Fixed(86.0), BrowserSortColumn::Author),
+                                    ("大小", Sizing::Fixed(68.0), BrowserSortColumn::Size),
+                                    ("日期", Sizing::Fixed(136.0), BrowserSortColumn::Date),
+                                ];
+                                for (label, width, column) in headers {
+                                    if Self::browser_sort_header(
+                                        ui, palette, label, width, column, sort_state,
+                                    ) {
+                                        sort_clicked = Some(column);
+                                    }
+                                }
                             });
                         let parent_enabled = parent_url.is_some();
                         let parent_hover = palette.hover_bg;
@@ -4561,6 +4645,10 @@ impl WorkbenchApp {
             self.browser_tree_resp = tree_resp;
             self.browser_card_resp = card_resp;
             self.browser_list_resp = list_resp;
+            if let Some(column) = sort_clicked {
+                self.toggle_browser_sort(column);
+                ui.request_repaint();
+            }
             // 应用树操作
             for (is_toggle, url) in tree_actions {
                 if is_toggle {
@@ -4745,6 +4833,9 @@ impl WorkbenchApp {
                 if let Some(resp) = target {
                     let parent = self.browser_parent_url();
                     let url = self.browser_url.clone();
+                    let is_collection_root = self
+                        .browser_collection_roots
+                        .contains(url.trim_end_matches('/'));
                     let mut menu_action: Option<BrowserMenuAction> = None;
                     let mut go_parent = false;
                     let menu = ui.context_menu(&resp).children(|ui| {
@@ -4757,6 +4848,14 @@ impl WorkbenchApp {
                             go_parent = true;
                         }
                         ui.menu_separator();
+                        if ui
+                            .menu_item("查看提交记录")
+                            .icon(IconName::History)
+                            .disabled(url.is_empty() || is_collection_root)
+                            .clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::ViewLog(url.clone()));
+                        }
                         if ui
                             .menu_item("刷新当前目录")
                             .icon(IconName::Refresh)
