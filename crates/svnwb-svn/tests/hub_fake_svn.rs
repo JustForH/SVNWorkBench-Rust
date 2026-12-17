@@ -19,10 +19,9 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn hub_for(tmp: &Path, script: &Path) -> Hub {
+fn hub_for(_tmp: &Path, script: &Path) -> Hub {
     Hub::new(HubOptions {
         trust_server_cert: false,
-        log_dir: tmp.join("logs"),
         svn_bin: script.display().to_string(),
     })
 }
@@ -31,15 +30,19 @@ fn recv_until_done(
     hub: &mut Hub,
     deadline: Duration,
     mut on_event: impl FnMut(&mut Hub, &Event),
-) -> (Result<TaskResult, svnwb_svn::TaskError>, PathBuf) {
+) -> (Result<TaskResult, svnwb_svn::TaskError>, String) {
     let end = Instant::now() + deadline;
+    let mut log_lines: Vec<String> = Vec::new();
     loop {
         assert!(Instant::now() < end, "timed out waiting for Done");
         match hub.recv_timeout(Duration::from_millis(100)) {
-            Ok(Event::Done {
-                result, log_path, ..
-            }) => return (result, log_path),
-            Ok(event) => on_event(hub, &event),
+            Ok(Event::Done { result, .. }) => return (result, log_lines.join("\n")),
+            Ok(event) => {
+                if let Event::Log { text, .. } = &event {
+                    log_lines.push(text.clone());
+                }
+                on_event(hub, &event);
+            }
             Err(_) => continue,
         }
     }
@@ -102,7 +105,7 @@ fn auth_retry_prompts_and_masks_password_in_log() {
         other => panic!("unexpected: {other:?}"),
     }
 
-    let log = fs::read_to_string(&log_path).unwrap();
+    let log = log_path;
     assert!(log.contains("--password ******"), "{log}");
     assert!(!log.contains("secret"), "password leaked into log:\n{log}");
     assert!(log.contains("--no-auth-cache"), "{log}");
@@ -137,7 +140,7 @@ fn auth_remember_uses_plaintext_config_option_and_can_be_cancelled() {
         }
     });
     assert!(matches!(result, Ok(TaskResult::Info(_))));
-    let log = fs::read_to_string(&log_path).unwrap();
+    let log = log_path;
     assert!(
         log.contains("--config-option servers:global:store-plaintext-passwords=yes"),
         "{log}"
@@ -213,7 +216,7 @@ fn cert_retry_detects_new_flag_and_trusts_or_cancels() {
     });
     assert_eq!(asked, 1);
     assert!(matches!(result, Ok(TaskResult::Info(_))));
-    let log = fs::read_to_string(&log_path).unwrap();
+    let log = log_path;
     assert!(
         log.contains(
             "--trust-server-cert-failures=unknown-ca,cn-mismatch,expired,not-yet-valid,other"
@@ -266,7 +269,7 @@ XML"#,
         }
     });
     assert!(matches!(result, Ok(TaskResult::Info(_))));
-    let log = fs::read_to_string(&log_path).unwrap();
+    let log = log_path;
     assert!(
         log.contains("--trust-server-cert --non-interactive"),
         "{log}"
@@ -322,17 +325,17 @@ exec sleep 30"#,
     assert_eq!(err.kind, TaskErrorKind::Cancelled);
     assert_eq!(err.message, "任务已取消");
     assert!(!hub.is_busy());
-    // 被取消的 svn 输出不包含成功日志
-    let log = fs::read_to_string(&log_path).unwrap();
-    assert!(log.contains("# 目标: repo  模式: info"), "{log}");
+    // 被取消的任务只记录已发出的命令事件，不写日志文件，也不产生错误摘要
+    let log = log_path;
+    assert!(log.contains("svn --non-interactive"), "{log}");
+    assert!(!log.contains("错误:"), "{log}");
 }
 
 #[test]
 fn missing_svn_binary_reports_spawn_error() {
-    let tmp = tempfile::tempdir().unwrap();
+    let _tmp = tempfile::tempdir().unwrap();
     let mut hub = Hub::new(HubOptions {
         trust_server_cert: false,
-        log_dir: tmp.path().join("logs"),
         svn_bin: "/nonexistent/svnwb-fake-svn".into(),
     });
     hub.start(SvnOp::Info {
@@ -343,4 +346,29 @@ fn missing_svn_binary_reports_spawn_error() {
     let err = result.unwrap_err();
     assert_eq!(err.kind, TaskErrorKind::Spawn);
     assert!(err.message.contains("未找到 svn 命令"), "{}", err.message);
+}
+
+#[test]
+fn tasks_emit_log_events_without_creating_log_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_script(
+        tmp.path(),
+        "svn-ok",
+        &format!("cat <<'XML'\n{INFO_XML}\nXML"),
+    );
+    let mut hub = hub_for(tmp.path(), &script);
+    hub.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let (result, log) = recv_until_done(&mut hub, Duration::from_secs(3), |_, _| {});
+    assert!(matches!(result, Ok(TaskResult::Info(_))));
+    assert!(log.contains("svn --non-interactive"), "{log}");
+    let mut entries: Vec<String> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["svn-ok".to_owned()]);
 }

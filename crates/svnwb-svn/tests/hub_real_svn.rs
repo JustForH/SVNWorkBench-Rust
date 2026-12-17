@@ -34,23 +34,26 @@ fn run_svn(cwd: &Path, args: &[&str]) -> String {
 }
 
 /// 启动任务并泵事件直到 Done，返回（结果、日志路径、全部事件）。
-fn run_task(hub: &mut Hub, op: SvnOp) -> (Result<TaskResult, TaskError>, PathBuf, Vec<Event>) {
+fn run_task(hub: &mut Hub, op: SvnOp) -> (Result<TaskResult, TaskError>, String, Vec<Event>) {
     let run_id = hub.start(op).expect("start task");
     let mut events = Vec::new();
+    let mut log_lines: Vec<String> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         assert!(Instant::now() < deadline, "task {run_id} timed out");
         match hub.recv_timeout(Duration::from_millis(100)) {
             Ok(event) => {
+                if let Event::Log { text, .. } = &event {
+                    log_lines.push(text.clone());
+                }
                 events.push(event.clone());
                 if let Event::Done {
                     run_id: done_id,
                     result,
-                    log_path,
                 } = event
                     && done_id == run_id
                 {
-                    return (result, log_path, events);
+                    return (result, log_lines.join("\n"), events);
                 }
             }
             Err(_) => continue,
@@ -58,14 +61,11 @@ fn run_task(hub: &mut Hub, op: SvnOp) -> (Result<TaskResult, TaskError>, PathBuf
     }
 }
 
-fn expect_ok(hub: &mut Hub, op: SvnOp) -> (TaskResult, PathBuf) {
-    let (result, log_path, _events) = run_task(hub, op);
+fn expect_ok(hub: &mut Hub, op: SvnOp) -> (TaskResult, String) {
+    let (result, log, _events) = run_task(hub, op);
     match result {
-        Ok(value) => (value, log_path),
-        Err(err) => panic!(
-            "task failed: {err:?}\nlog: {}",
-            fs::read_to_string(&log_path).unwrap_or_default()
-        ),
+        Ok(value) => (value, log),
+        Err(err) => panic!("task failed: {err:?}\nlog: {log}"),
     }
 }
 
@@ -99,7 +99,7 @@ fn setup_fixture(tag: &str) -> Option<Fixture> {
         "checkout failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let hub = Hub::new(HubOptions::with_log_dir(tmp.path().join("logs")));
+    let hub = Hub::new(HubOptions::default());
     Some(Fixture {
         _tmp: tmp,
         wc,
@@ -175,8 +175,7 @@ fn info_status_add_commit_update_and_log_flow() {
     match result {
         TaskResult::Committed { revision } => {
             assert_eq!(revision.as_deref(), Some("1"));
-            let log = fs::read_to_string(&commit_log).unwrap();
-            assert!(log.contains("提交完成，新版本 r1"), "{log}");
+            assert!(commit_log.contains("提交完成，新版本 r1"), "{commit_log}");
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -540,17 +539,15 @@ fn hub_validates_invalid_inputs_without_starting_task() {
         .unwrap_err();
     assert!(err.to_string().contains("工作副本目录不存在"));
 
-    // 运行日志落在指定目录，文件头含目标与模式
-    let (_result, log_path, events) = run_task(&mut fx.hub, SvnOp::Status { wc: fx.wc.clone() });
-    assert!(log_path.starts_with(fx._tmp.path().join("logs")));
+    // 日志仅通过事件推送给界面（不落盘）
+    let (_result, log, events) = run_task(&mut fx.hub, SvnOp::Status { wc: fx.wc.clone() });
     assert!(
         events
             .iter()
             .any(|e| matches!(e, Event::Log { text, .. } if text.contains("--non-interactive")))
     );
-    let log = fs::read_to_string(&log_path).unwrap();
-    assert!(log.contains("# 目标: wc  模式: status  时间:"));
     assert!(log.contains("svn --non-interactive status --xml --no-ignore"));
+    assert!(!log.contains("# 目标:"));
 }
 
 #[test]
@@ -603,7 +600,7 @@ fn download_does_layered_set_depth_excludes_restores_and_rejects_conflicts() {
         !dst.join("docs/guide.md").exists(),
         "排除的单个文件不应下载"
     );
-    let log = fs::read_to_string(&log_path).unwrap();
+    let log = log_path;
     assert!(log.contains("checkout --depth=immediates"));
     assert!(log.contains("update --set-depth=immediates lib"));
     assert!(log.contains("update --set-depth=exclude lib/Win"));
@@ -629,7 +626,7 @@ fn download_does_layered_set_depth_excludes_restores_and_rejects_conflicts() {
     assert!(dst.join("lib/Win/win.txt").exists());
     assert!(dst.join("docs/guide.md").exists());
     assert!(!dst.join("lib/Mips").exists());
-    let log = fs::read_to_string(&log_path).unwrap();
+    let log = log_path;
     assert!(log.contains("改为增量更新"));
     assert!(log.contains("update --set-depth=infinity lib/Win"));
     assert!(log.contains("update --set-depth=exclude lib/Mips"));

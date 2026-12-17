@@ -2,11 +2,18 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），**v0.7.0 起直接采用 Winc 的四套主题令牌与圆角卡片式布局**（窗框 + 侧栏卡片 + 主内容卡片），并继续深化 TortoiseSVN 核心工作流。
 
-> **当前版本：v0.7.0（Winc 主题与界面重构）。** 在阶段 0–6 全部完成的基础上：放弃旧版 10 套配色，内置主题改为 Winc 的 **晴昼 / 宣纸 / 夜航 / 远山**；重做主窗口为 Winc 风格侧栏 + 卡片工作台；接入 CPUI 线性图标（文件类型 / SVN 状态 / 操作）；新增「更多操作」统一入口与 `Ctrl+K` 命令面板；补齐更新到版本、清理、解决冲突、切换/重定位、创建分支/标签、撤销版本改动等 TortoiseSVN 工作流。
+> **当前版本：v0.8.0。** 在 v0.7.0 Winc 主题/界面重构基础上：**移除所有日志文件落盘与日志文件入口**，运行日志仅保留内存面板；执行 SVN 命令时自动展开运行日志栏、任务链完成后自动折叠（若执行前已手动展开则保持展开）；新增「快速勾选」菜单（全部勾选 / 全部取消 / 反选 / 按状态勾选修改、未版本控制等）。
 >
-> 文档：[Winc 重构报告](docs/winc-redesign.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
+> 文档：[v0.8.0 变更](docs/v0.8-report.md) · [Winc 重构报告](docs/winc-redesign.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
 ## 已实现
+
+### v0.8.0：无日志文件、运行日志自动开合与快速勾选
+
+- **彻底移除日志文件**：`svnwb-svn` 的 Hub/Runner 不再创建或写入任何日志文件，`Event::Done` 不再携带 `log_path`，`HubOptions` 移除 `log_dir`；`svnwb-core::paths` 与 `svnwb-config::AppPaths` 移除日志目录；移除 `SVNWB_LOG_DIR` 环境变量、运行日志面板的「日志文件」按钮和「更多操作 → 日志文件位置」。日志仍通过 `Event::Log` 内存事件实时显示在运行日志面板（最多保留 2000 行，可用「清空显示」清除），不落盘。
+- **运行日志自动展开/折叠**：任何真实 SVN 命令（含启动反查、刷新、更新、提交、检出、导出、日志、差异、清理、切换、分支等及链式 status 刷新）启动时自动展开运行日志栏；整条任务链全部完成后自动折叠。若执行前用户已手动展开运行日志栏，则任务结束后保持展开不自动折叠；手动开合后以用户操作为准。仓库浏览页底部也保留同一运行日志栏。
+- **快速勾选**：工作副本页头新增「快速勾选」菜单：全部勾选、全部取消、反选，并按当前列表实际存在的状态动态列出「勾选修改（n 项）」「勾选未版本控制（n 项）」等；只改勾选不改高亮选区，状态栏显示数量反馈。
+- 面板提示文案更新为「执行 SVN 命令时自动展开，完成后自动折叠」；「清空显示」提示不再提及日志文件。
 
 ### v0.7.0：Winc 主题、界面重构与 TortoiseSVN 工作流深化
 
@@ -30,7 +37,7 @@
 - 检出/更新选择框补齐“全部勾选 / 全部取消 / 反选”与勾选计数。
 - `docs/test-mapping.md`：将原 7 个 Python 回归脚本的 **343 项**断言逐条编号映射（`auto` 180 / `partial` 112 / `manual` 0 / `adapted` 51），每条注明 Rust 测试或实现落点与差异。
 - 打包：`scripts/build-deb.sh`（`.deb`）与 `scripts/build-appimage.sh`（AppImage；无 appimagetool 时下载 AppImageKit continuous 到 `target/tools/`）；`assets/svnworkbench.svg`、`assets/svnworkbench.desktop`、`NOTICE`；CI 新增 x64/ARM64 `package` job 上传产物。
-- 本机已生成并冒烟：`dist/svnworkbench_0.7.0-1_amd64.deb`、`dist/SVNWorkBench-0.7.0-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.8.0-1_amd64.deb`、`dist/SVNWorkBench-0.8.0-x86_64.AppImage`。
 - 截图：`docs/images/stage6-credentials.png`。
 
 ### 阶段 5：提交历史、内置差异视图与 meld 对比
@@ -55,7 +62,7 @@
 - 启动首帧后自动 `svn info` 反查地址再 `svn status --xml --no-ignore` 刷新列表；失效配置路径自动清理并回写；支持命令行传入工作副本目录（先清空地址再反查）。
 - 真实添加 / 提交 / 还原 / 删除 / 更新，全部只操作勾选条目：确认框（清单限高可滚动、提交说明、整棵还原警告、危险删除按钮）、空勾选/空说明拦截、提交成功清空说明并常驻结果、还原按状态分 `--depth=empty` 与 `--depth=infinity` 两批、删除 `--force`。
 - 认证/证书窗口内模态弹窗：用户名/密码（`PasswordInput`、可显示）、记住密码、记住证书信任；密码打码不写日志，取消/关闭会终止等待。
-- 后台事件轮询（50ms，空闲不重绘）、可取消任务、实时运行日志（默认折叠、最多 2000 行）、状态栏常驻结果、日志文件路径提示。
+- 后台事件轮询（50ms，空闲不重绘）、可取消任务、实时运行日志（内存事件，不落盘；v0.8.0 起执行 SVN 命令自动展开、完成后自动折叠）、状态栏常驻结果。
 - 真实工作流截图见下方 `docs/images/stage3-real.png`。
 
 ### 阶段 2：核心 SVN 层与配置
@@ -112,7 +119,6 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 |---|---|
 | `SVNWB_CONFIG_DIR` | 覆盖配置目录（默认 `$XDG_CONFIG_HOME/SVNWorkBench` 或 `~/.config/SVNWorkBench`） |
 | `SVNWB_LEGACY_SETTINGS` | 覆盖旧配置迁移源（默认可执行文件旁 `configs/_settings.json`） |
-| `SVNWB_LOG_DIR` | 覆盖运行日志目录（默认 `/tmp/SVNWorkBench-<user>/logs/`） |
 | `SVNWB_SUBVERSION_DIR` | 覆盖 `.subversion` 根目录（凭据缓存解析用） |
 | `SVNWB_THEME` | 启动时临时指定主题名（调试/演示） |
 | `SVNWB_TRACE_STARTUP` | 输出首帧/首次 update 耗时打点 |
@@ -164,7 +170,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前 **168 项测试**：core 88、config 9、svn 单元 18、集合根 HTTP 集成 3、假 svn 集成 6、真实 `svn`/`svnadmin` 集成 9、app 单元 12、无窗口 UI 18（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2 + Winc 重构 5 + Tortoise 工作流 3）、真实工作流 UI 5。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前 **170 项测试**：core 88、config 9、svn 单元 17、集合根 HTTP 集成 3、假 svn 集成 7、真实 `svn`/`svnadmin` 集成 9、app 单元 12、无窗口 UI 19（阶段 1 预览 8 + 阶段 6 凭据/快捷键 2 + Winc 重构 6 + Tortoise 工作流 3）、真实工作流 UI 6。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 
@@ -195,6 +201,7 @@ cargo test --workspace --locked
 - [x] 阶段 5：差异与提交历史（[报告](docs/stage-5-report.md)）
 - [x] 阶段 6：凭据管理、343 项映射与打包（[报告](docs/stage-6-report.md)）
 - [x] v0.7.0：Winc 主题、图标体系、界面重构与 TortoiseSVN 工作流深化（[报告](docs/winc-redesign.md)）
+- [x] v0.8.0：无日志文件、运行日志自动开合与快速勾选（[报告](docs/v0.8-report.md)）
 
 ## 许可证
 

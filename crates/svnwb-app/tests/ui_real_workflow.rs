@@ -76,10 +76,9 @@ fn build_app(tmp: &Path, wc: Option<&Path>, hub: Hub) -> WorkbenchApp {
     .with_hub(hub)
 }
 
-fn hub_for(tmp: &Path, svn_bin: &str) -> Hub {
+fn hub_for(_tmp: &Path, svn_bin: &str) -> Hub {
     Hub::new(HubOptions {
         trust_server_cert: false,
-        log_dir: tmp.join("logs"),
         svn_bin: svn_bin.to_owned(),
     })
 }
@@ -131,19 +130,6 @@ fn row_names(harness: &Harness<WorkbenchApp>) -> Vec<String> {
 fn click_row_checkbox(harness: &mut Harness<WorkbenchApp>, name: &str) {
     let rect = harness.get(Role::ListItem, name).rect();
     harness.click_at((rect.x + 24.0, rect.y + rect.h / 2.0));
-}
-
-fn log_texts(log_dir: &Path) -> String {
-    let mut out = String::new();
-    if let Ok(entries) = fs::read_dir(log_dir) {
-        for entry in entries.flatten() {
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                out.push_str(&text);
-                out.push('\n');
-            }
-        }
-    }
-    out
 }
 
 #[test]
@@ -241,7 +227,11 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     );
     let names = row_names(&harness);
     assert!(names[0].contains("I 忽略") && names[0].ends_with("libfoo.so"));
-    assert!(log_texts(&tmp.path().join("logs")).contains("提交完成，新版本 r2"));
+    assert!(
+        harness.app.log_text().contains("提交完成，新版本 r2"),
+        "{}",
+        harness.app.log_text()
+    );
 
     // 修改 a.txt → 刷新 → 勾选 → 还原（确认框）→ 恢复原内容
     fs::write(wc.join("a.txt"), "line1\nline2\nchanged\n").unwrap();
@@ -284,7 +274,7 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
         app.toast_text() == Some("更新完成") && app.status_text().contains("工作副本干净")
     });
 
-    // 运行日志默认折叠但已累积事件；点击折叠标题展开后能看到命令日志
+    // 任务链结束后自动折叠的运行日志仍保留事件；点击折叠标题展开后能看到命令日志
     let log_button = harness
         .all(Role::Button)
         .into_iter()
@@ -389,7 +379,7 @@ printf '%s\n' '<?xml version="1.0"?><info><entry kind="dir" path="." revision="1
         ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
     assert_eq!(saved.settings().svn_url, "https://example.com/svn/repo");
 
-    let logs = log_texts(&tmp.path().join("logs"));
+    let logs = harness.app.log_text();
     assert!(logs.contains("--username alice"), "{logs}");
     assert!(logs.contains("--password ******"), "{logs}");
     assert!(
@@ -695,4 +685,67 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(!harness.app.diff_view_open());
+}
+
+#[test]
+fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping log panel auto test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, _url) = setup_repo(tmp.path());
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup", |app| {
+        app.status_text().contains("工作副本干净") && app.svn_url().starts_with("file://")
+    });
+    assert!(
+        !harness.app.log_panel_expanded(),
+        "启动完成后应自动折叠日志栏"
+    );
+
+    // 手动展开后执行 SVN 命令：执行期间保持展开，完成后不再自动折叠。
+    let log_button = harness
+        .all(Role::Button)
+        .into_iter()
+        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
+        .expect("log toggle button");
+    harness.click_at(log_button.center());
+    harness.frame();
+    assert!(harness.app.log_panel_expanded());
+    harness.click(Role::Button, "刷新");
+    assert!(harness.app.log_panel_expanded());
+    pump_until(&mut harness, "manual-open refresh", |app| {
+        app.svn_url().starts_with("file://") && !app.hub_busy()
+    });
+    assert!(
+        harness.app.log_panel_expanded(),
+        "执行前已手动展开的运行日志，完成后应保持展开"
+    );
+
+    // 手动收起，再执行 SVN 命令：执行期间自动展开，完成后自动折叠。
+    let log_button = harness
+        .all(Role::Button)
+        .into_iter()
+        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
+        .expect("log toggle button");
+    harness.click_at(log_button.center());
+    harness.frame();
+    assert!(!harness.app.log_panel_expanded());
+    harness.click(Role::Button, "更新");
+    assert!(
+        harness.app.log_panel_expanded(),
+        "开始执行 SVN 命令后应自动展开运行日志"
+    );
+    pump_until(&mut harness, "auto collapse update", |app| {
+        app.toast_text() == Some("更新完成")
+    });
+    assert!(
+        !harness.app.log_panel_expanded(),
+        "任务全部完成后应自动折叠运行日志"
+    );
+    assert!(harness.app.log_text().contains("svn --non-interactive"));
+    // 不再提供日志文件入口/文件相关按钮
+    assert!(harness.find(Role::Button, "日志文件").is_none());
 }

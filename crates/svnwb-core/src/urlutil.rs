@@ -203,7 +203,7 @@ pub fn looks_like_collection_error(text: &str) -> bool {
         || lower.contains("does not contain the name of a repository")
 }
 
-/// 安全文件名（日志文件名里的目标名）：保留字母数字、中文、`_ . -`，其余折叠为 `_`。
+/// 安全文件名（临时文件与导出名）：保留字母数字、中文、`_ . -`，其余折叠为 `_`。
 pub fn safe_filename(name: &str) -> String {
     let mut out = String::new();
     let mut last_underscore = false;

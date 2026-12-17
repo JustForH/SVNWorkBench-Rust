@@ -1,4 +1,4 @@
-//! svn 子进程执行、统一参数装饰、认证/证书重试、输出解析与日志落盘。
+//! svn 子进程执行、统一参数装饰、认证/证书重试与输出解析（日志仅通过事件显示，不落盘）。
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use svnwb_core::download::{
     Depth, LocalKind, TreeDecision, exclude_paths, restore_roots, tree_decision,
@@ -117,80 +117,6 @@ pub fn decorate(
     real
 }
 
-pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m as u32, d as u32)
-}
-
-fn utc_parts(now: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    (
-        y,
-        m,
-        d,
-        (rem / 3600) as u32,
-        ((rem % 3600) / 60) as u32,
-        (rem % 60) as u32,
-    )
-}
-
-/// 日志文件名时间戳 `YYYYMMDD_HHMMSS`（UTC）。
-pub(crate) fn utc_stamp_compact() -> String {
-    let (y, m, d, hh, mm, ss) = utc_parts(SystemTime::now());
-    format!("{y:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
-}
-
-fn utc_display() -> String {
-    let (y, m, d, hh, mm, ss) = utc_parts(SystemTime::now());
-    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
-}
-
-struct LogFile {
-    file: Option<File>,
-}
-
-impl LogFile {
-    fn open(path: &Path, target: &str, mode: &str) -> Self {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let file = File::create(path).ok().map(|mut file| {
-            let _ = writeln!(
-                file,
-                "# 目标: {target}  模式: {mode}  时间: {} (UTC)",
-                utc_display()
-            );
-            let _ = file.flush();
-            file
-        });
-        Self { file }
-    }
-
-    fn write(&mut self, text: &str) {
-        if let Some(file) = &mut self.file {
-            let _ = writeln!(file, "{text}");
-            let _ = file.flush();
-        }
-    }
-
-    fn close(&mut self) {
-        self.file = None;
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Sink<'a> {
     Log,
@@ -248,7 +174,6 @@ pub(crate) struct Runner {
     cancel: Arc<AtomicBool>,
     events: Sender<Event>,
     replies: Receiver<Reply>,
-    log: LogFile,
     creds: Option<Credentials>,
     trust_cert: bool,
     trust_flags_cache: Option<Vec<String>>,
@@ -263,9 +188,6 @@ impl Runner {
         cancel: Arc<AtomicBool>,
         events: Sender<Event>,
         replies: Receiver<Reply>,
-        log_path: &Path,
-        target: &str,
-        mode: &str,
         trust_cert: bool,
     ) -> Self {
         Self {
@@ -274,7 +196,6 @@ impl Runner {
             cancel,
             events,
             replies,
-            log: LogFile::open(log_path, target, mode),
             creds: None,
             trust_cert,
             trust_flags_cache: None,
@@ -286,10 +207,9 @@ impl Runner {
         let text = text.into();
         let _ = self.events.send(Event::Log {
             run_id: self.run_id,
-            text: text.clone(),
+            text,
             kind,
         });
-        self.log.write(&text);
     }
 
     fn is_cancelled(&self) -> bool {
@@ -304,7 +224,6 @@ impl Runner {
         {
             self.log(LogKind::Err, format!("错误: {}", err.message));
         }
-        self.log.close();
         result
     }
 
@@ -1248,15 +1167,5 @@ mod tests {
         assert!(contains_any("certificate verification failed", &CERT_HINTS));
         assert!(!contains_any("svn: E155010 node not found", &AUTH_HINTS));
         assert!(!contains_any("", &CERT_HINTS));
-    }
-
-    #[test]
-    fn utc_date_conversion_is_correct() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
-        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
-        let stamp = utc_stamp_compact();
-        assert_eq!(stamp.len(), 15);
-        assert_eq!(&stamp[8..9], "_");
     }
 }

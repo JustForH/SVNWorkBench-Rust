@@ -198,7 +198,7 @@ pub const DEFAULT_LOG_LIMIT: u32 = 50;
 pub const MAX_LOG_LIMIT: u32 = 2000;
 
 impl SvnOp {
-    /// 日志文件名/界面使用的英文模式键。
+    /// 界面/模式使用的英文模式键。
     pub fn mode_key(&self) -> &'static str {
         match self {
             Self::Info { .. } => "info",
@@ -254,7 +254,7 @@ impl SvnOp {
         }
     }
 
-    /// 日志文件名里的目标名。
+    /// 目标名（界面与日志显示的简洁名称）。
     pub fn target_name(&self) -> String {
         let from_path = |path: &Path| {
             path.file_name()

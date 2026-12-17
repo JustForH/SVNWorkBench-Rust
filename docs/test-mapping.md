@@ -38,7 +38,7 @@
 | `E2E-002` | 对比方式写入配置、菜单同步且重载保留 | `config::tests::save_roundtrip_preserves_chinese_and_normalizes + ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | auto |  |
 | `E2E-003` | 记住密码使用三段式 --config-option: %s | `svn::runner::tests::decorate_adds_interactive_cert_and_credential_flags` | auto |  |
 | `E2E-004` | svn 接受三段式参数；不记住密码只加 --no-auth-cache: %s | `svn::runner::tests::decorate_adds_interactive_cert_and_credential_flags + hub_fake::auth_remember_uses_plaintext_config_option_and_can_be_cancelled` | auto |  |
-| `E2E-005` | 日志目录环境变量覆盖/默认 = /tmp/SVNWorkBench-<用户>/logs: %s | `core::paths::tests::log_dir_uses_override_or_user_scoped_tmp` | auto |  |
+| `E2E-005` | 日志目录环境变量覆盖/默认 = /tmp/SVNWorkBench-<用户>/logs: %s | `ui_real::log_panel_auto_expands_during_svn_and_collapses_after_unless_manual`（v0.8.0 改为内存日志） | adapted | 按新需求移除日志文件与日志目录环境变量；运行日志仅内存显示 |
 | `E2E-006` | 默认配置目录/XDG 覆盖/SVNWB_CONFIG_DIR 均正确: %s | `core::paths::tests::xdg_is_respected` | auto |  |
 | `E2E-007` | 旧配置字段迁入、打 migrated、旧文件保留 | `config::tests::legacy_migration_is_one_time_and_keeps_old_file` | auto |  |
 | `E2E-008` | 迁移只做一次，不再回填: %s | `config::tests::legacy_migration_is_one_time_and_keeps_old_file` | auto |  |
@@ -278,7 +278,7 @@
 | `DLG-003` | 模态窗口最小化自动还原 | `draw_real_confirm_dialog` | adapted | 窗口内模态对话框不可最小化 |
 | `DLG-004` | 对比方式弹窗可取消 | `draw_diff_ask_dialog` | partial | 对比方式取消逻辑实现，未单测 |
 | `DLG-005` | 对比方式弹窗选内置并记住 | `ui_real::change_list_diff_log_whole_and_file_diff_workflow + ui_stage1::theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart` | partial | 选内置已测；记住勾选写配置未逐项 UI 断言 |
-| `DLG-006` | 日志窗口可打开关闭 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 运行日志改为页内折叠面板 + “日志文件”入口，不再独立窗口 |
+| `DLG-006` | 日志窗口可打开关闭 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 运行日志改为页内折叠面板（v0.8.0 移除日志文件入口，执行 SVN 命令自动展开、完成后折叠） |
 | `DLG-007` | 认证弹窗填写并连接 | `ui_real::auth_dialog_prompts_and_password_is_not_logged` | auto |  |
 | `DLG-008` | 证书弹窗信任并重试 | `hub_fake::cert_retry_detects_new_flag_and_trusts_or_cancels + hub_fake::cert_retry_falls_back_to_old_trust_server_cert_flag` | partial | Runner 证书重试已测；证书弹窗 UI 交互未单测 |
 | `DLG-009` | 认证弹窗可取消 | `hub_fake::auth_remember_uses_plaintext_config_option_and_can_be_cancelled` | partial | UI 取消按钮未单列断言 |
@@ -307,7 +307,7 @@
 | `DLG-032` | 启动时自动反查地址并静默刷新改动列表 | `ui_real::real_workflow_startup_refresh_add_commit_revert_delete_update` | auto |  |
 | `DLG-033` | 启动时非工作副本路径及残留地址被清除 | `ui_real::startup_clears_invalid_saved_workcopy_and_stale_url` | auto |  |
 | `DLG-034` | 重启不显示非法工作副本路径与残留地址 | `ui_real::startup_clears_invalid_saved_workcopy_and_stale_url` | auto |  |
-| `DLG-035` | 日志窗口标题与文件列表 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | partial | 日志面板已有清空/日志文件入口；原“日志窗口”文件列表未单列 |
+| `DLG-035` | 日志窗口标题与文件列表 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | partial | 日志面板已有清空入口；v0.8.0 移除日志文件入口；原“日志窗口”文件列表不适用 |
 | `DLG-036` | 日志窗口未选文件时窗口内提示（不弹模态消息框） | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 无独立日志窗口；未选文件提示不适用 |
 | `DLG-037` | 认证弹窗输入框/密码打码/记住密码与返回凭据 | `ui_real::auth_dialog_prompts_and_password_is_not_logged` | auto |  |
 | `DLG-038` | 证书弹窗记住选择并返回 remember | `draw_ask_dialog` | partial | 证书弹窗 UI 记住选项逻辑实现，未单测 |
@@ -342,8 +342,8 @@
 | `KEY-003` | SVN 地址框 Ctrl+Shift+A 全选 | `ui_stage6::text_input_ctrl_a_selects_all_and_typing_replaces` | adapted | CPUI 文本输入 Ctrl+A 忽略大小写 |
 | `KEY-004` | 工作副本框 Ctrl+X 剪切 | `ui_stage6::text_input_ctrl_a_selects_all_and_typing_replaces` | adapted | CPUI 文本输入原生剪切 |
 | `KEY-005` | 工作副本框 Ctrl+V 粘贴 | `ui_stage6::text_input_ctrl_a_selects_all_and_typing_replaces` | adapted | CPUI 文本输入原生粘贴 |
-| `KEY-006` | 日志区（禁用 Text）Ctrl+A 全选 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 日志区改为只读行文本不可选中；可打开日志文件复制（设计调整） |
-| `KEY-007` | 日志区 Ctrl+C 复制全部日志 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 同上；清空显示/日志文件按钮保留 |
+| `KEY-006` | 日志区（禁用 Text）Ctrl+A 全选 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 日志区改为只读行文本不可选中；v0.8.0 不再写日志文件（设计调整） |
+| `KEY-007` | 日志区 Ctrl+C 复制全部日志 | `ui_stage1::log_panel_starts_collapsed_and_toggles_without_blocking` | adapted | 同上；仅保留清空显示按钮（清空显示/日志文件按钮中的日志文件已移除） |
 | `KEY-008` | TEntry / 弹窗输入框 Ctrl+A 全选 | `ui_stage6::text_input_ctrl_a_selects_all_and_typing_replaces` | adapted | 所有输入框共用 CPUI text_input 行为 |
 | `KEY-009` | TCombobox 地址框 Ctrl+A 全选 | `ui_stage6::text_input_ctrl_a_selects_all_and_typing_replaces` | adapted | 仓库地址输入由 Combobox 改为 text_input，Ctrl+A 同样生效 |
 

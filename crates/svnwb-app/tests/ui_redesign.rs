@@ -57,6 +57,8 @@ fn winc_shell_exposes_sidebar_icons_and_winc_tokens() {
     assert!(h.find(Role::CheckBox, "信任自签名证书").is_some());
     assert!(h.find(Role::Button, "提交").is_some());
     assert!(h.find(Role::TextInput, "提交说明").is_some());
+    assert!(h.find(Role::Button, "日志文件").is_none());
+    assert!(h.find(Role::Button, "快速勾选").is_some());
 }
 
 #[test]
@@ -116,6 +118,7 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
     ] {
         assert!(h.find(Role::MenuItem, item).is_some(), "缺少菜单项: {item}");
     }
+    assert!(h.find(Role::MenuItem, "日志文件位置").is_none());
     h.click(Role::MenuItem, "更新到版本…");
     settle_ms(&mut h, 160);
     assert_eq!(h.app.workflow_dialog_open(), Some("update_to_rev"));
@@ -184,4 +187,88 @@ fn file_icons_are_used_and_testable() {
         svnwb_app::icons::file_icon("folder", true),
         cpui::IconName::Folder
     );
+}
+
+#[test]
+fn quick_check_menu_bulk_and_by_status_actions() {
+    let mut h = harness(preview_app(None));
+    h.frame();
+    // 全部勾选
+    h.click(Role::Button, "快速勾选");
+    settle_ms(&mut h, 160);
+    assert!(h.find(Role::MenuItem, "全部勾选").is_some());
+    assert!(h.find(Role::MenuItem, "反选").is_some());
+    assert!(h.find(Role::MenuItem, "按状态勾选").is_some());
+    h.click(Role::MenuItem, "全部勾选");
+    settle_ms(&mut h, 60);
+    assert_eq!(
+        h.app.change_list().checked_count(),
+        h.app.change_list().len()
+    );
+
+    // 全部取消
+    h.click(Role::Button, "快速勾选");
+    settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, "全部取消");
+    settle_ms(&mut h, 60);
+    assert_eq!(h.app.change_list().checked_count(), 0);
+
+    // 按状态勾选：未版本控制
+    let unversioned_label = format!(
+        "勾选未版本控制（{} 项）",
+        h.app
+            .change_list()
+            .items()
+            .iter()
+            .filter(|item| item.status == svnwb_core::status::ItemStatus::Unversioned)
+            .count()
+    );
+    h.click(Role::Button, "快速勾选");
+    settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, unversioned_label.as_str());
+    settle_ms(&mut h, 60);
+    let checked = h.app.change_list().checked_paths();
+    assert!(!checked.is_empty());
+    assert!(
+        checked.iter().all(|path| *path == "notes.txt"),
+        "{checked:?}"
+    );
+
+    // 按状态勾选：修改（替换上一次勾选）
+    let modified_label = format!(
+        "勾选修改（{} 项）",
+        h.app
+            .change_list()
+            .items()
+            .iter()
+            .filter(|item| item.status == svnwb_core::status::ItemStatus::Modified)
+            .count()
+    );
+    h.click(Role::Button, "快速勾选");
+    settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, modified_label.as_str());
+    settle_ms(&mut h, 60);
+    let checked = h.app.change_list().checked_paths();
+    assert!(
+        checked.iter().all(|path| *path != "notes.txt"),
+        "{checked:?}"
+    );
+    assert_eq!(
+        checked.len(),
+        h.app
+            .change_list()
+            .items()
+            .iter()
+            .filter(|item| item.status == svnwb_core::status::ItemStatus::Modified)
+            .count()
+    );
+
+    // 反选
+    let total = h.app.change_list().len();
+    let before = h.app.change_list().checked_count();
+    h.click(Role::Button, "快速勾选");
+    settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, "反选");
+    settle_ms(&mut h, 60);
+    assert_eq!(h.app.change_list().checked_count(), total - before);
 }

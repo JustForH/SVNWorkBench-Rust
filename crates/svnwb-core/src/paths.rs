@@ -1,4 +1,4 @@
-//! 应用目录约定（配置、主题、日志等）。
+//! 应用目录约定（配置、主题、凭据等）。
 //!
 //! 环境变量覆盖名与原 SVNWorkBench 保持一致，便于复用测试方式与迁移配置。
 
@@ -54,40 +54,6 @@ pub fn current_user() -> String {
         .unwrap_or_else(|| "user".to_owned())
 }
 
-/// 由环境值计算运行日志目录：`SVNWB_LOG_DIR` 优先；否则 `<临时目录>/SVNWorkBench-<user>/logs`。
-pub fn log_dir_from(override_dir: Option<OsString>, temp_root: PathBuf, user: &str) -> PathBuf {
-    if let Some(dir) = non_empty(override_dir) {
-        return dir;
-    }
-    let safe_user: String = user
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe_user = if safe_user.is_empty() {
-        "user".to_owned()
-    } else {
-        safe_user
-    };
-    temp_root
-        .join(format!("{APP_NAME}-{safe_user}"))
-        .join("logs")
-}
-
-/// 当前用户的运行日志目录。
-pub fn log_dir() -> PathBuf {
-    log_dir_from(
-        std::env::var_os("SVNWB_LOG_DIR"),
-        std::env::temp_dir(),
-        &current_user(),
-    )
-}
-
 /// 由环境值计算 SVN 凭据缓存目录：`SVNWB_SUBVERSION_DIR` 覆盖 `.subversion` 根目录。
 pub fn subversion_auth_dir_from(
     override_root: Option<OsString>,
@@ -137,16 +103,6 @@ mod tests {
     fn empty_override_is_ignored() {
         let dir = config_dir_from(Some("".into()), None, Some("/home/u".into()));
         assert_eq!(dir, PathBuf::from("/home/u/.config/SVNWorkBench"));
-    }
-
-    #[test]
-    fn log_dir_uses_override_or_user_scoped_tmp() {
-        let dir = log_dir_from(Some("/tmp/custom-logs".into()), "/tmp".into(), "alice");
-        assert_eq!(dir, PathBuf::from("/tmp/custom-logs"));
-        let dir = log_dir_from(None, "/tmp".into(), "alice");
-        assert_eq!(dir, PathBuf::from("/tmp/SVNWorkBench-alice/logs"));
-        let dir = log_dir_from(None, "/tmp".into(), "a/b c");
-        assert_eq!(dir, PathBuf::from("/tmp/SVNWorkBench-a_b_c/logs"));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use svnwb_core::download::LocalKind;
 use svnwb_core::encoding::{
     CAT_ENCODING_CHOICES, DiffStats, cat_display, decode_text, diff_stats, truncate_lines,
 };
-use svnwb_core::paths::{APP_NAME, log_dir};
+use svnwb_core::paths::APP_NAME;
 use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
 use svnwb_core::urlutil::{decode_svn_url, is_excluded, join_url, repo_path_to_url, topmost_paths};
@@ -31,7 +31,7 @@ use svnwb_svn::{
 };
 
 use crate::browser::{BrowserItem, BrowserReply, BrowserService, Listing};
-use crate::icons::{file_icon, theme_icon};
+use crate::icons::{file_icon, status_icon, theme_icon};
 
 use crate::sample::sample_changes;
 use crate::theme::{color, cpui_theme};
@@ -369,6 +369,14 @@ enum ConfirmAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickCheckAction {
+    All,
+    None,
+    Invert,
+    Status(svnwb_core::status::ItemStatus),
+}
+
 #[derive(Debug, Clone)]
 struct ConfirmDialog {
     action: ConfirmAction,
@@ -479,7 +487,6 @@ pub struct WorkbenchApp {
     auth_password: String,
     auth_remember: bool,
     cert_remember: bool,
-    last_log_path: Option<PathBuf>,
     close_ask_dialog: bool,
 
     config: Option<ConfigStore>,
@@ -536,6 +543,7 @@ pub struct WorkbenchApp {
     workspace_dialog: Option<WorkspaceDialogState>,
 
     log_expanded: bool,
+    log_auto_open: bool,
     log_lines: Vec<LogLine>,
     status_text: String,
     toast: Option<(String, NoticeKind)>,
@@ -622,7 +630,6 @@ impl WorkbenchApp {
             .unwrap_or(DiffMode::Ask);
         let hub = Hub::new(HubOptions {
             trust_server_cert: trust_cert,
-            log_dir: log_dir(),
             svn_bin: "svn".to_owned(),
         });
         let startup_pending = !wc_path.is_empty();
@@ -651,7 +658,6 @@ impl WorkbenchApp {
             auth_password: String::new(),
             auth_remember: false,
             cert_remember: false,
-            last_log_path: None,
             close_ask_dialog: false,
             config,
             registry,
@@ -703,13 +709,14 @@ impl WorkbenchApp {
             command_palette: None,
             workspace_dialog: None,
             log_expanded: false,
+            log_auto_open: false,
             log_lines: initial_log_lines(),
             status_text: "就绪".into(),
             toast: None,
         }
     }
 
-    /// 注入自定义 Hub（测试用假/真实 svn、专用日志目录）。
+    /// 注入自定义 Hub（测试用假/真实 svn）。
     pub fn with_hub(mut self, hub: Hub) -> Self {
         self.hub = hub;
         self
@@ -759,6 +766,20 @@ impl WorkbenchApp {
     /// 当前状态栏左侧文本。
     pub fn status_text(&self) -> &str {
         &self.status_text
+    }
+
+    /// 运行日志栏当前是否展开（测试/只读检查）。
+    pub fn log_panel_expanded(&self) -> bool {
+        self.log_expanded
+    }
+
+    /// 当前界面运行日志文本（不含磁盘文件，仅内存事件）。
+    pub fn log_text(&self) -> String {
+        self.log_lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// 状态栏右下角常驻结果文本（没有时为 `None`）。
@@ -1008,6 +1029,7 @@ impl WorkbenchApp {
             Ok(_run_id) => {
                 self.pending = Some(pending);
                 self.status_text = format!("运行中：{label}");
+                self.note_svn_task_started();
                 true
             }
             Err(err) => {
@@ -1074,6 +1096,30 @@ impl WorkbenchApp {
             return;
         }
         self.pending = Some(PendingKind::Status { quiet });
+        self.note_svn_task_started();
+    }
+
+    /// 启动 SVN 命令时自动展开运行日志栏；若用户已手动展开则保持不动。
+    fn note_svn_task_started(&mut self) {
+        if !self.log_expanded {
+            self.log_expanded = true;
+            self.log_auto_open = true;
+        }
+    }
+
+    /// 手动开合运行日志栏：清除自动折叠标记，之后任务结束不再自动改变。
+    fn toggle_log_panel_manual(&mut self) {
+        self.log_expanded = !self.log_expanded;
+        self.log_auto_open = false;
+    }
+
+    /// 全部任务链结束后，仅折叠由任务自动展开的日志栏。
+    fn maybe_collapse_svn_log(&mut self) {
+        if self.log_auto_open && !self.preview_data && !self.hub.is_busy() && self.pending.is_none()
+        {
+            self.log_expanded = false;
+            self.log_auto_open = false;
+        }
     }
 
     fn startup_refresh(&mut self) {
@@ -1397,25 +1443,23 @@ impl WorkbenchApp {
                     self.ask = Some(AskDialog::Cert { message });
                     self.cert_remember = false;
                 }
-                SvnEvent::Done {
-                    result, log_path, ..
-                } => {
+                SvnEvent::Done { result, .. } => {
                     if self.ask.take().is_some() {
                         self.close_ask_dialog = true;
                     }
-                    self.on_task_done(result, log_path);
+                    self.on_task_done(result);
                 }
             }
         }
     }
 
-    fn on_task_done(&mut self, result: Result<TaskResult, TaskError>, log_path: PathBuf) {
-        self.last_log_path = Some(log_path);
+    fn on_task_done(&mut self, result: Result<TaskResult, TaskError>) {
         let pending = self.pending.take();
         match result {
             Ok(value) => self.on_task_success(pending, value),
             Err(err) => self.on_task_error(pending, err),
         }
+        self.maybe_collapse_svn_log();
     }
 
     fn on_task_error(&mut self, pending: Option<PendingKind>, err: TaskError) {
@@ -1688,20 +1732,6 @@ impl WorkbenchApp {
         if self.hub.is_busy() {
             self.hub.cancel();
             self.status_text = "正在取消任务…".into();
-        }
-    }
-
-    fn on_log_files_clicked(&mut self) {
-        if self.preview_data {
-            self.notify(
-                NoticeKind::Info,
-                "阶段 1 预览：日志文件将在阶段 2 落盘到 /tmp/SVNWorkBench-<user>/logs/",
-            );
-            return;
-        }
-        match &self.last_log_path {
-            Some(path) => self.notify(NoticeKind::Info, format!("最近日志：{}", path.display())),
-            None => self.notify(NoticeKind::Info, "尚无运行日志"),
         }
     }
 
@@ -3125,13 +3155,6 @@ impl WorkbenchApp {
                         {
                             more_action = Some("toggle_log");
                         }
-                        if ui
-                            .menu_item("日志文件位置")
-                            .icon(IconName::FileText)
-                            .clicked()
-                        {
-                            more_action = Some("log_file");
-                        }
                     });
             });
         if toggle_trust {
@@ -3145,8 +3168,7 @@ impl WorkbenchApp {
             Some("branch") => self.open_branch_tag_dialog(),
             Some("cleanup") => self.open_cleanup_dialog(),
             Some("resolve") => self.open_resolve_dialog(),
-            Some("toggle_log") => self.log_expanded = !self.log_expanded,
-            Some("log_file") => self.on_log_files_clicked(),
+            Some("toggle_log") => self.toggle_log_panel_manual(),
             Some("workspace_settings") => self.open_workspace_dialog(),
             _ => {}
         }
@@ -3401,9 +3423,9 @@ impl WorkbenchApp {
                         .small()
                         .clicked()
                     {
-                        self.log_expanded = !self.log_expanded;
+                        self.toggle_log_panel_manual();
                     }
-                    ui.text("默认折叠，任务启动时不自动展开")
+                    ui.text("执行 SVN 命令时自动展开，完成后自动折叠")
                         .text_size(11.5)
                         .text_color(color(palette.dim));
                     ui.spacer();
@@ -3415,16 +3437,7 @@ impl WorkbenchApp {
                         .clicked()
                     {
                         self.log_lines.clear();
-                        self.status_text = "已清空日志显示（任务日志文件不受影响）".into();
-                    }
-                    if ui
-                        .button("日志文件")
-                        .icon(IconName::FileText)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        self.on_log_files_clicked();
+                        self.status_text = "已清空日志显示".into();
                     }
                 });
 
@@ -3509,7 +3522,18 @@ impl WorkbenchApp {
 
     fn draw_workspace(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         ui.column().w_fill().h_fill().gap(10.0).children(|ui| {
-            // 页头
+            // 页头 + 快速勾选
+            let status_counts: Vec<(svnwb_core::status::ItemStatus, usize)> = {
+                let items = self.changes.items();
+                svnwb_core::status::ItemStatus::SORTED
+                    .iter()
+                    .filter_map(|&status| {
+                        let count = items.iter().filter(|item| item.status == status).count();
+                        (count > 0).then_some((status, count))
+                    })
+                    .collect()
+            };
+            let mut quick_action: Option<QuickCheckAction> = None;
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 ui.column().w_fill().gap(2.0).children(|ui| {
                     ui.text("本地改动")
@@ -3527,7 +3551,87 @@ impl WorkbenchApp {
                         .text_color(color(palette.muted))
                         .truncate();
                 });
+                let quick_btn = ui
+                    .button("快速勾选")
+                    .icon(IconName::SquareCheck)
+                    .outline()
+                    .small()
+                    .tooltip("按状态快速勾选、全选或反选")
+                    .response();
+                let counts = status_counts.clone();
+                let has_items = !self.changes.is_empty();
+                let _ = ui
+                    .dropdown_menu(&quick_btn)
+                    .align(Align::End)
+                    .children(|ui| {
+                        if ui
+                            .menu_item("全部勾选")
+                            .icon(IconName::Check)
+                            .disabled(!has_items)
+                            .clicked()
+                        {
+                            quick_action = Some(QuickCheckAction::All);
+                        }
+                        if ui
+                            .menu_item("全部取消")
+                            .icon(IconName::Minus)
+                            .disabled(!has_items)
+                            .clicked()
+                        {
+                            quick_action = Some(QuickCheckAction::None);
+                        }
+                        if ui
+                            .menu_item("反选")
+                            .icon(IconName::ArrowLeftRight)
+                            .disabled(!has_items)
+                            .clicked()
+                        {
+                            quick_action = Some(QuickCheckAction::Invert);
+                        }
+                        if !counts.is_empty() {
+                            ui.menu_separator();
+                            ui.menu_item("按状态勾选").disabled(true);
+                            for (status, count) in &counts {
+                                let label = status
+                                    .label()
+                                    .split_once(' ')
+                                    .map_or(status.label().to_owned(), |(_, name)| name.to_owned());
+                                if ui
+                                    .menu_item(format!("勾选{label}（{count} 项）"))
+                                    .icon(status_icon(*status))
+                                    .clicked()
+                                {
+                                    quick_action = Some(QuickCheckAction::Status(*status));
+                                }
+                            }
+                        }
+                    });
             });
+            if let Some(action) = quick_action {
+                match action {
+                    QuickCheckAction::All => {
+                        self.changes.check_all();
+                        self.status_text = format!("已勾选全部 {} 项", self.changes.len());
+                    }
+                    QuickCheckAction::None => {
+                        self.changes.uncheck_all();
+                        self.status_text = "已取消全部勾选".into();
+                    }
+                    QuickCheckAction::Invert => {
+                        self.changes.invert_checked();
+                        self.status_text =
+                            format!("已反选：当前勾选 {} 项", self.changes.checked_count());
+                    }
+                    QuickCheckAction::Status(status) => {
+                        let count = self.changes.check_status(status);
+                        let label = status
+                            .label()
+                            .split_once(' ')
+                            .map_or(status.label().to_owned(), |(_, name)| name.to_owned());
+                        self.status_text = format!("已勾选{label}：{count} 项");
+                    }
+                }
+            }
 
             // 改动列表卡片
             ui.column()
@@ -4398,6 +4502,7 @@ impl WorkbenchApp {
             if let Some(action) = toolbar_action {
                 self.on_browser_action(ui, action);
             }
+            self.draw_log_panel(ui, palette);
         });
     }
 
@@ -6635,7 +6740,7 @@ fn initial_log_lines() -> Vec<LogLine> {
             kind: LogKind::Info,
         },
         LogLine {
-            text: "运行日志默认折叠；状态栏右下角保留最近一次任务结果".into(),
+            text: "运行 SVN 命令时运行日志自动展开，完成后自动折叠".into(),
             kind: LogKind::Info,
         },
     ]

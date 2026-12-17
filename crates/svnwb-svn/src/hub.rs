@@ -1,17 +1,13 @@
 //! 单任务调度 Hub：同一时刻只运行一个主任务，事件经 mpsc 推送给界面。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use svnwb_core::paths::log_dir;
-use svnwb_core::urlutil::safe_filename;
-
 use crate::command::SvnOp;
-use crate::runner::{Runner, utc_stamp_compact};
+use crate::runner::Runner;
 use crate::types::{Event, Reply, StartError};
 
 /// Hub 的运行配置。
@@ -19,8 +15,6 @@ use crate::types::{Event, Reply, StartError};
 pub struct HubOptions {
     /// 是否默认信任服务器证书（来自配置 `trust_server_cert`）。
     pub trust_server_cert: bool,
-    /// 运行日志目录（默认 `/tmp/SVNWorkBench-<user>/logs/` 或 `SVNWB_LOG_DIR`）。
-    pub log_dir: PathBuf,
     /// svn 可执行文件（默认 `svn`；测试可注入假脚本）。
     pub svn_bin: String,
 }
@@ -29,17 +23,7 @@ impl Default for HubOptions {
     fn default() -> Self {
         Self {
             trust_server_cert: false,
-            log_dir: log_dir(),
             svn_bin: "svn".to_owned(),
-        }
-    }
-}
-
-impl HubOptions {
-    pub fn with_log_dir(log_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            log_dir: log_dir.into(),
-            ..Self::default()
         }
     }
 }
@@ -114,20 +98,6 @@ impl Hub {
         let run_id = self.next_run_id;
         let cancel = Arc::new(AtomicBool::new(false));
         let busy = Arc::clone(&self.busy);
-        let target = safe_filename(&op.target_name());
-        let mode = op.mode_key();
-        let stamp = utc_stamp_compact();
-        let base_log = self
-            .options
-            .log_dir
-            .join(format!("{stamp}_{target}_{mode}.log"));
-        let log_path = if base_log.exists() {
-            self.options
-                .log_dir
-                .join(format!("{stamp}_{target}_{mode}_{run_id}.log"))
-        } else {
-            base_log
-        };
 
         let (reply_tx, reply_rx) = mpsc::channel();
         self.reply_tx = Some(reply_tx);
@@ -138,25 +108,11 @@ impl Hub {
 
         busy.store(true, Ordering::SeqCst);
         let worker = thread::spawn(move || {
-            let runner = Runner::new(
-                run_id,
-                svn_bin,
-                cancel,
-                tx.clone(),
-                reply_rx,
-                &log_path,
-                &target,
-                mode,
-                trust,
-            );
+            let runner = Runner::new(run_id, svn_bin, cancel, tx.clone(), reply_rx, trust);
             let result = runner.run(&op);
             // 先清 busy 再发 Done：界面收到 Done 后可立刻启动下一个任务。
             busy.store(false, Ordering::SeqCst);
-            let _ = tx.send(Event::Done {
-                run_id,
-                result,
-                log_path,
-            });
+            let _ = tx.send(Event::Done { run_id, result });
         });
         self.handle = Some(worker);
         Ok(run_id)
@@ -206,10 +162,11 @@ impl Drop for Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn new_hub_is_idle_and_rejects_invalid_ops() {
-        let mut hub = Hub::new(HubOptions::with_log_dir("/tmp/svnwb-hub-test-logs"));
+        let mut hub = Hub::new(HubOptions::default());
         assert!(!hub.is_busy());
         assert!(!hub.respond(Reply::Cancel));
         let err = hub.start(SvnOp::Status { wc: PathBuf::new() }).unwrap_err();

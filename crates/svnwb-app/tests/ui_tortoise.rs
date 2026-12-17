@@ -84,10 +84,9 @@ fn build_app(tmp: &Path, wc: &Path, hub: Hub) -> WorkbenchApp {
     .with_hub(hub)
 }
 
-fn hub_for(tmp: &Path) -> Hub {
+fn hub_for(_tmp: &Path) -> Hub {
     Hub::new(HubOptions {
         trust_server_cert: false,
-        log_dir: tmp.join("logs"),
         svn_bin: "svn".to_owned(),
     })
 }

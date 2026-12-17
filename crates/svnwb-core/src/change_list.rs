@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
-use crate::status::ChangeEntry;
+use crate::status::{ChangeEntry, ItemStatus};
 
 /// 点击时的修饰键。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -236,6 +236,35 @@ impl ChangeListState {
         }
         let all_on = targets.iter().all(|row| self.checked.contains(row));
         self.set_checked(&targets, !all_on);
+    }
+
+    /// 快速勾选：全部勾选（只改勾选，不改高亮选区）。
+    pub fn check_all(&mut self) {
+        self.checked = (0..self.items.len()).collect();
+    }
+
+    /// 快速勾选：取消全部勾选。
+    pub fn uncheck_all(&mut self) {
+        self.checked.clear();
+    }
+
+    /// 快速勾选：反选（未勾选的勾上，已勾选的取消）。
+    pub fn invert_checked(&mut self) {
+        self.checked = (0..self.items.len())
+            .filter(|row| !self.checked.contains(row))
+            .collect();
+    }
+
+    /// 快速勾选：只勾选指定状态的全部条目，替换当前勾选集合；返回命中数量。
+    pub fn check_status(&mut self, status: ItemStatus) -> usize {
+        self.checked = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.status == status)
+            .map(|(row, _)| row)
+            .collect();
+        self.checked.len()
     }
 
     /// Ctrl+A：全选高亮行（只改选区，不动勾选）。当前行与锚点归到首行。
@@ -598,6 +627,31 @@ mod tests {
         assert_eq!(state.current(), Some(0));
         assert_eq!(state.anchor(), Some(0));
         assert_eq!(state.checked_paths(), vec!["b.txt"]);
+    }
+
+    #[test]
+    fn quick_check_all_uncheck_invert_and_by_status() {
+        let mut state = sample();
+        state.check_all();
+        assert_eq!(state.checked_count(), 4);
+        assert!(state.selection().is_empty());
+        state.uncheck_all();
+        assert_eq!(state.checked_count(), 0);
+
+        state.click_checkbox(1);
+        state.invert_checked();
+        assert_eq!(state.checked_paths(), vec!["a.txt", "c.txt", "d.txt"]);
+        state.invert_checked();
+        assert_eq!(state.checked_paths(), vec!["b.txt"]);
+
+        assert_eq!(state.check_status(ItemStatus::Modified), 1);
+        assert_eq!(state.checked_paths(), vec!["a.txt"]);
+        assert_eq!(state.check_status(ItemStatus::Unversioned), 1);
+        assert_eq!(state.checked_paths(), vec!["d.txt"]);
+        assert_eq!(state.check_status(ItemStatus::Conflicted), 0);
+        assert_eq!(state.checked_count(), 0);
+        // 高亮选区不受快速勾选影响
+        assert!(state.selection().is_empty());
     }
 
     #[test]

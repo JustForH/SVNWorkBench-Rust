@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use svnwb_core::paths::{APP_NAME, config_dir, log_dir, subversion_auth_dir, themes_dir};
+use svnwb_core::paths::{APP_NAME, config_dir, subversion_auth_dir, themes_dir};
 use svnwb_core::theme::{THEME_DEFAULT, migrate_legacy_theme_name};
 use svnwb_core::urlutil::{
     RECENT_URL_LIMIT, clean_excludes, decode_svn_url, normalize_recent_urls, push_recent_url,
@@ -334,17 +334,15 @@ impl ConfigStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
-    pub log_dir: PathBuf,
     pub themes_dir: PathBuf,
     pub auth_dir: PathBuf,
     pub app_name: &'static str,
 }
 
-/// 当前环境下的配置/日志/主题/凭据路径。
+/// 当前环境下的配置/主题/凭据路径。
 pub fn app_paths() -> AppPaths {
     AppPaths {
         config_dir: config_dir(),
-        log_dir: log_dir(),
         themes_dir: themes_dir(),
         auth_dir: subversion_auth_dir(),
         app_name: APP_NAME,

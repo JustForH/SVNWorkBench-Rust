@@ -37,7 +37,6 @@ pub enum Event {
     Done {
         run_id: u64,
         result: Result<TaskResult, TaskError>,
-        log_path: PathBuf,
     },
 }
 
