@@ -2,7 +2,7 @@
 Type=Application
 Name=SVNWorkBench
 Name[zh_CN]=SVNWorkBench
-Comment=Subversion working copy workbench and repository browser
+Comment=Winc-style Subversion workbench: changes, repository browser, history and TortoiseSVN workflows
 Comment[zh_CN]=Subversion 工作副本工作台与仓库浏览器
 Exec=svnworkbench %f
 Icon=svnworkbench

@@ -1,0 +1,187 @@
+//! 重构后的 Winc 风格界面：侧栏导航、图标、命令面板与工作流弹窗（无窗口 UI）。
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use cpui::Color;
+use cpui_test::{Harness, Role, Setup};
+use svnwb_app::WorkbenchApp;
+use svnwb_app::theme_registry::ThemeRegistry;
+
+fn preview_app(wc: Option<String>) -> WorkbenchApp {
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    WorkbenchApp::with_registry(Instant::now(), wc, registry, String::new())
+}
+
+fn harness(app: WorkbenchApp) -> Harness<WorkbenchApp> {
+    let setup = Setup::new().size(1120, 780).theme(app.initial_theme());
+    Harness::with(setup, app)
+}
+
+fn settle_ms(harness: &mut Harness<WorkbenchApp>, ms: u64) {
+    harness.advance(Duration::from_millis(ms));
+}
+
+#[test]
+fn winc_shell_exposes_sidebar_icons_and_winc_tokens() {
+    let mut h = harness(preview_app(None));
+    h.frame();
+    // Winc 晴昼 CPUI 主题令牌
+    let theme = h.ctx.theme();
+    assert_eq!(theme.background, Color::hex(0xe9ebef));
+    assert_eq!(theme.surface, Color::hex(0xffffff));
+    assert_eq!(theme.accent, Color::hex(0x2b66d2));
+    assert_eq!(theme.radius_lg, 12.0);
+    assert!(h.app.initial_theme().motion > 0.0);
+
+    for name in [
+        "工作副本",
+        "仓库浏览",
+        "显示日志",
+        "更新",
+        "添加",
+        "还原",
+        "删除",
+        "刷新",
+        "命令面板",
+        "主题 · 晴昼",
+        "账号管理",
+        "更多操作",
+        "工作副本设置",
+    ] {
+        assert!(
+            h.find(Role::Button, name).is_some(),
+            "缺少侧栏/顶栏入口: {name}"
+        );
+    }
+    assert!(h.find(Role::CheckBox, "信任自签名证书").is_some());
+    assert!(h.find(Role::Button, "提交").is_some());
+    assert!(h.find(Role::TextInput, "提交说明").is_some());
+}
+
+#[test]
+fn command_palette_filters_and_opens_workspace_settings() {
+    let mut h = harness(preview_app(None));
+    h.frame();
+    h.click(Role::Button, "命令面板");
+    settle_ms(&mut h, 160);
+    assert!(h.app.command_palette_open());
+    assert!(h.find(Role::Dialog, "命令面板").is_some());
+    let input = h.get(Role::TextInput, "搜索命令").center();
+    h.click_at(input);
+    h.type_text("工作副本");
+    settle_ms(&mut h, 80);
+    assert!(h.find(Role::Label, "工作副本与仓库设置…").is_some());
+    let row = h.get(Role::Label, "工作副本与仓库设置…").center();
+    h.click_at(row);
+    settle_ms(&mut h, 160);
+    assert!(!h.app.command_palette_open());
+    assert_eq!(h.app.workflow_dialog_open(), Some("workspace"));
+    assert!(h.find(Role::Dialog, "工作副本与仓库").is_some());
+    assert!(h.find(Role::TextInput, "工作副本").is_some());
+    assert!(h.find(Role::TextInput, "SVN 地址").is_some());
+
+    // 不存在的目录：保持弹窗并给出警告
+    let f = h.get(Role::TextInput, "工作副本").center();
+    h.click_at(f);
+    h.type_text("/definitely/not/here/svnwb");
+    h.click(Role::Button, "保存并刷新");
+    h.frame();
+    assert_eq!(h.app.workflow_dialog_open(), Some("workspace"));
+    assert_eq!(
+        h.app.toast_text(),
+        Some("工作副本目录不存在: /definitely/not/here/svnwb")
+    );
+    h.click(Role::Button, "取消");
+    settle_ms(&mut h, 120);
+    assert_eq!(h.app.workflow_dialog_open(), None);
+}
+
+#[test]
+fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = harness(preview_app(Some(tmp.path().display().to_string())));
+    h.frame();
+
+    // 顶栏“更多操作”菜单
+    h.click(Role::Button, "更多操作");
+    settle_ms(&mut h, 160);
+    for item in [
+        "更新到版本…",
+        "切换 / 重定位…",
+        "创建分支 / 标签…",
+        "清理工作副本…",
+        "解决冲突…",
+        "工作副本与仓库设置…",
+    ] {
+        assert!(h.find(Role::MenuItem, item).is_some(), "缺少菜单项: {item}");
+    }
+    h.click(Role::MenuItem, "更新到版本…");
+    settle_ms(&mut h, 160);
+    assert_eq!(h.app.workflow_dialog_open(), Some("update_to_rev"));
+    assert!(h.find(Role::Dialog, "更新到版本").is_some());
+    h.click(Role::Button, "取消");
+    settle_ms(&mut h, 120);
+    assert_eq!(h.app.workflow_dialog_open(), None);
+
+    // 命令面板打开“清理工作副本”
+    h.click(Role::Button, "命令面板");
+    settle_ms(&mut h, 160);
+    let input = h.get(Role::TextInput, "搜索命令").center();
+    h.click_at(input);
+    h.type_text("清理");
+    settle_ms(&mut h, 60);
+    let row = h.get(Role::Label, "清理工作副本…").center();
+    h.click_at(row);
+    settle_ms(&mut h, 160);
+    assert_eq!(h.app.workflow_dialog_open(), Some("cleanup"));
+    assert!(h.find(Role::Dialog, "清理工作副本").is_some());
+    assert!(
+        h.find(Role::CheckBox, "同时压缩原始副本（--vacuum-pristines）")
+            .is_some()
+    );
+    h.click(Role::Button, "取消");
+    settle_ms(&mut h, 120);
+
+    // 切换 / 重定位弹窗：切换模式与重定位模式字段
+    h.click(Role::Button, "更多操作");
+    settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, "切换 / 重定位…");
+    settle_ms(&mut h, 160);
+    assert_eq!(h.app.workflow_dialog_open(), Some("wc_change"));
+    assert!(h.find(Role::TextInput, "目标地址").is_some());
+    assert!(h.find(Role::Button, "执行切换").is_some());
+    h.click(Role::Button, "取消");
+    settle_ms(&mut h, 120);
+
+    assert_eq!(h.app.workflow_dialog_open(), None);
+}
+
+#[test]
+fn dark_winc_theme_switches_tokens() {
+    let mut h = harness(preview_app(None));
+    h.frame();
+    h.click(Role::Button, "主题 · 晴昼");
+    settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, "夜航");
+    h.settle();
+    assert_eq!(h.app.theme_name(), "夜航");
+    let theme = h.ctx.theme();
+    assert!(theme.is_dark());
+    assert_eq!(theme.background, Color::hex(0x15171c));
+    assert_eq!(theme.surface, Color::hex(0x23272e));
+    assert_eq!(theme.accent, Color::hex(0x3d6fc4));
+}
+
+#[test]
+fn file_icons_are_used_and_testable() {
+    // 确保示例中的多类型文件不会让界面缺少图标映射
+    let names = ["a.rs", "b.png", "c.tar.gz", "d.md", "e.json", "f.txt"];
+    for name in names {
+        let _ = svnwb_app::icons::file_icon(name, false);
+    }
+    assert_eq!(
+        svnwb_app::icons::file_icon("folder", true),
+        cpui::IconName::Folder
+    );
+}

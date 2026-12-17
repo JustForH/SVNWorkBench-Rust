@@ -1057,6 +1057,96 @@ impl Runner {
                 excludes,
                 restore,
             } => self.download(url, dst, excludes, restore),
+            SvnOp::UpdateToRevision { wc, rev, depth } => {
+                self.log(
+                    LogKind::Phase,
+                    format!(
+                        "更新到版本: r{}（{}） {}",
+                        rev.trim(),
+                        depth.label(),
+                        wc.display()
+                    ),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                Ok(TaskResult::Updated)
+            }
+            SvnOp::Cleanup {
+                wc,
+                vacuum_pristines,
+            } => {
+                self.log(
+                    LogKind::Phase,
+                    format!(
+                        "清理工作副本{}: {}",
+                        if *vacuum_pristines {
+                            "（压缩原始副本）"
+                        } else {
+                            ""
+                        },
+                        wc.display()
+                    ),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 清理完成 ========");
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Resolve { wc, paths, accept } => {
+                self.log(
+                    LogKind::Phase,
+                    format!("解决冲突（{}）: {} 项", accept.arg(), paths.len()),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 冲突已标记为已解决 ========");
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Switch { wc, url } => {
+                self.log(
+                    LogKind::Phase,
+                    format!("切换工作副本到: {url}  {}", wc.display()),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 切换完成 ========");
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Relocate { wc, from, to } => {
+                self.log(LogKind::Phase, format!("重定位工作副本: {from} -> {to}"));
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 重定位完成 ========");
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::BranchTag { from, to, .. } => {
+                self.log(LogKind::Phase, format!("创建分支/标签: {from} -> {to}"));
+                let args = op.base_args();
+                let out = self.run_command(&args, None, Sink::Log)?;
+                let revision = find_commit_revision(&out.lines);
+                if let Some(rev) = &revision {
+                    self.log(
+                        LogKind::Ok,
+                        format!("======== 创建完成，新版本 r{rev} ========"),
+                    );
+                } else {
+                    self.log(LogKind::Ok, "======== 创建完成 ========");
+                }
+                Ok(TaskResult::Committed { revision })
+            }
+            SvnOp::ReverseMerge { wc, url, rev } => {
+                self.log(
+                    LogKind::Phase,
+                    format!("反向合并 r{rev} 的改动: {url} -> {}", wc.display()),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(
+                    LogKind::Ok,
+                    format!("======== 已撤销 r{rev} 的改动（本地修改，检查后提交）========"),
+                );
+                Ok(TaskResult::Completed)
+            }
             SvnOp::Export { url, dst, .. } => {
                 self.log(LogKind::Phase, "============ SVN 导出 ============");
                 self.log(LogKind::Info, format!("地址: {url}"));

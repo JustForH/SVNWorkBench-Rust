@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Align, App, Color, FileDialog, FileDialogOutcome, IconName, Key, Locale, Options, Response,
-    Shortcut, Style, Theme, Ui,
+    Align, App, Color, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key, Locale,
+    Options, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, accesskit::Role,
 };
 use svnwb_config::ConfigStore;
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
@@ -23,7 +23,7 @@ use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
 use svnwb_core::urlutil::{decode_svn_url, is_excluded, join_url, repo_path_to_url, topmost_paths};
 use svnwb_core::xml::LogEntry;
-use svnwb_svn::command::LogDiffTarget;
+use svnwb_svn::command::{ConflictChoice, LogDiffTarget, UpdateDepth};
 use svnwb_svn::local::{read_local_kind, read_status_have};
 use svnwb_svn::{
     Event as SvnEvent, Hub, HubOptions, LogKind as SvnLogKind, Reply, SvnOp, TaskError,
@@ -31,6 +31,7 @@ use svnwb_svn::{
 };
 
 use crate::browser::{BrowserItem, BrowserReply, BrowserService, Listing};
+use crate::icons::{file_icon, theme_icon};
 
 use crate::sample::sample_changes;
 use crate::theme::{color, cpui_theme};
@@ -39,7 +40,6 @@ use crate::widgets::change_list::{self, ChangeListFrame, RowClick};
 
 const WINDOW_WIDTH: f32 = 1120.0;
 const WINDOW_HEIGHT: f32 = 780.0;
-const LABEL_WIDTH: f32 = 64.0;
 const WINDOW_TITLE: &str = "SVNWorkBench";
 
 /// 结果提示的语义类型（对应状态栏右下角常驻结果）。
@@ -159,6 +159,104 @@ struct DiffViewState {
 }
 
 #[derive(Debug, Clone)]
+struct WorkspaceDialogState {
+    wc: String,
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+struct UpdateToRevState {
+    rev: String,
+    depth: UpdateDepth,
+}
+
+#[derive(Debug, Clone)]
+struct CleanupState {
+    vacuum_pristines: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ResolveState {
+    choice: ConflictChoice,
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WcChangeMode {
+    Switch,
+    Relocate,
+}
+
+#[derive(Debug, Clone)]
+struct WcChangeState {
+    mode: WcChangeMode,
+    url: String,
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Clone)]
+struct BranchTagState {
+    from: String,
+    to: String,
+    message: String,
+    switch_after: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CommandPaletteState {
+    query: String,
+    selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteCommand {
+    Workspace,
+    Repository,
+    Refresh,
+    Update,
+    ShowLog,
+    UpdateToRevision,
+    Cleanup,
+    Resolve,
+    SwitchRelocate,
+    BranchTag,
+    Credentials,
+    WorkspaceSettings,
+    CycleTheme,
+}
+
+impl PaletteCommand {
+    const ALL: [(Self, IconName, &'static str); 13] = [
+        (Self::Workspace, IconName::Files, "转到工作副本"),
+        (Self::Repository, IconName::FolderOpen, "打开仓库浏览器"),
+        (Self::Refresh, IconName::Refresh, "刷新工作副本状态"),
+        (Self::Update, IconName::Sync, "更新工作副本"),
+        (Self::ShowLog, IconName::History, "显示提交历史"),
+        (
+            Self::UpdateToRevision,
+            IconName::DownloadLine,
+            "更新到版本…",
+        ),
+        (Self::Cleanup, IconName::Eraser, "清理工作副本…"),
+        (Self::Resolve, IconName::Check, "解决冲突…"),
+        (
+            Self::SwitchRelocate,
+            IconName::ArrowLeftRight,
+            "切换 / 重定位…",
+        ),
+        (Self::BranchTag, IconName::GitBranch, "创建分支 / 标签…"),
+        (Self::Credentials, IconName::User, "管理登录凭据"),
+        (
+            Self::WorkspaceSettings,
+            IconName::Wrench,
+            "工作副本与仓库设置…",
+        ),
+        (Self::CycleTheme, IconName::Palette, "切换下一套主题"),
+    ];
+}
+
+#[derive(Debug, Clone)]
 enum DiffAskAction {
     WorkCopy(String),
     LogFile {
@@ -214,6 +312,26 @@ enum PendingKind {
     MeldPair {
         title: String,
     },
+    UpdateToRevision {
+        rev: String,
+    },
+    Cleanup,
+    Resolve {
+        count: usize,
+    },
+    Switch {
+        url: String,
+    },
+    Relocate {
+        scope: String,
+    },
+    BranchTag {
+        url: String,
+        switch_after: bool,
+    },
+    ReverseMerge {
+        rev: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +361,11 @@ enum ConfirmAction {
     },
     DeleteCredentials {
         paths: Vec<PathBuf>,
+    },
+    ReverseMerge {
+        wc: PathBuf,
+        url: String,
+        rev: String,
     },
 }
 
@@ -367,7 +490,6 @@ pub struct WorkbenchApp {
     wc_path: String,
     svn_url: String,
     commit_message: String,
-    auto_refresh: bool,
     trust_cert: bool,
 
     changes: ChangeListState,
@@ -405,6 +527,13 @@ pub struct WorkbenchApp {
     temp_counter: u64,
     credentials: Option<CredentialsState>,
     auth_dir: PathBuf,
+    update_to_rev: Option<UpdateToRevState>,
+    cleanup_dialog: Option<CleanupState>,
+    resolve_dialog: Option<ResolveState>,
+    wc_change: Option<WcChangeState>,
+    branch_tag: Option<BranchTagState>,
+    command_palette: Option<CommandPaletteState>,
+    workspace_dialog: Option<WorkspaceDialogState>,
 
     log_expanded: bool,
     log_lines: Vec<LogLine>,
@@ -531,7 +660,6 @@ impl WorkbenchApp {
             wc_path,
             svn_url,
             commit_message: String::new(),
-            auto_refresh: true,
             trust_cert,
             changes: ChangeListState::new(),
             last_list_response: None,
@@ -567,6 +695,13 @@ impl WorkbenchApp {
             temp_counter: 0,
             credentials: None,
             auth_dir: default_auth_dir(),
+            update_to_rev: None,
+            cleanup_dialog: None,
+            resolve_dialog: None,
+            wc_change: None,
+            branch_tag: None,
+            command_palette: None,
+            workspace_dialog: None,
             log_expanded: false,
             log_lines: initial_log_lines(),
             status_text: "就绪".into(),
@@ -803,6 +938,30 @@ impl WorkbenchApp {
         self.credentials.as_ref().map(|state| state.notice.as_str())
     }
 
+    /// 命令面板是否打开。
+    pub fn command_palette_open(&self) -> bool {
+        self.command_palette.is_some()
+    }
+
+    /// 新工作流弹窗当前是否打开（测试/检查）。
+    pub fn workflow_dialog_open(&self) -> Option<&'static str> {
+        if self.update_to_rev.is_some() {
+            Some("update_to_rev")
+        } else if self.cleanup_dialog.is_some() {
+            Some("cleanup")
+        } else if self.resolve_dialog.is_some() {
+            Some("resolve")
+        } else if self.wc_change.is_some() {
+            Some("wc_change")
+        } else if self.branch_tag.is_some() {
+            Some("branch_tag")
+        } else if self.workspace_dialog.is_some() {
+            Some("workspace")
+        } else {
+            None
+        }
+    }
+
     fn current_wc(&self) -> Option<PathBuf> {
         let trimmed = self.wc_path.trim();
         if trimmed.is_empty() {
@@ -840,20 +999,6 @@ impl WorkbenchApp {
                 self.append_log(LogKind::Warn, format!("保存配置失败: {err}"));
                 self.toast = Some((format!("保存配置失败：{err}"), NoticeKind::Warn));
             }
-        }
-    }
-
-    fn save_form_if_verified(&mut self) {
-        if self.preview_data {
-            return;
-        }
-        if self.wc_path.trim().is_empty() {
-            self.svn_url.clear();
-            self.url_auto = None;
-            self.wc_ok_path = None;
-            self.save_wc_fields();
-        } else if self.wc_ok_path.as_deref() == Some(self.wc_abs_string().as_str()) {
-            self.save_wc_fields();
         }
     }
 
@@ -1182,6 +1327,17 @@ impl WorkbenchApp {
             self.status_text = format!("就绪 · {notice}");
             return;
         }
+        if let ConfirmAction::ReverseMerge { wc, url, rev } = action {
+            self.start_op(
+                SvnOp::ReverseMerge {
+                    wc,
+                    url,
+                    rev: rev.clone(),
+                },
+                PendingKind::ReverseMerge { rev },
+            );
+            return;
+        }
         let Some(wc) = self.current_wc() else {
             self.notify(NoticeKind::Warn, "请先填写工作副本路径");
             return;
@@ -1206,7 +1362,9 @@ impl WorkbenchApp {
             ConfirmAction::Export { url, dst, force } => {
                 self.start_export(url, dst, force);
             }
-            ConfirmAction::DeleteCredentials { .. } => unreachable!(),
+            ConfirmAction::DeleteCredentials { .. } | ConfirmAction::ReverseMerge { .. } => {
+                unreachable!()
+            }
         }
     }
 
@@ -1423,6 +1581,65 @@ impl WorkbenchApp {
                     } else {
                         "下载完成"
                     },
+                );
+                self.start_status(true);
+            }
+            (Some(PendingKind::UpdateToRevision { rev }), TaskResult::Updated) => {
+                self.update_to_rev = None;
+                self.notify(NoticeKind::Ok, format!("已更新到版本 r{rev}"));
+                self.start_status(true);
+            }
+            (Some(PendingKind::Cleanup), TaskResult::Completed) => {
+                self.cleanup_dialog = None;
+                self.notify(NoticeKind::Ok, "清理工作副本完成");
+                self.start_status(true);
+            }
+            (Some(PendingKind::Resolve { count }), TaskResult::Completed) => {
+                self.resolve_dialog = None;
+                self.notify(NoticeKind::Ok, format!("已解决 {count} 项冲突（待提交）"));
+                self.start_status(true);
+            }
+            (Some(PendingKind::Switch { url }), TaskResult::Completed) => {
+                self.wc_change = None;
+                self.svn_url = url.clone();
+                self.url_auto = Some(url.clone());
+                self.wc_ok_path = None;
+                self.notify(NoticeKind::Ok, format!("已切换到 {}", short_url(&url)));
+                self.record_recent(&url);
+                self.start_probe(ProbeOrigin::Manual);
+            }
+            (Some(PendingKind::Relocate { scope }), TaskResult::Completed) => {
+                self.wc_change = None;
+                self.svn_url.clear();
+                self.url_auto = None;
+                self.wc_ok_path = None;
+                self.notify(NoticeKind::Ok, format!("已重定位到 {scope}"));
+                self.start_probe(ProbeOrigin::Manual);
+            }
+            (
+                Some(PendingKind::BranchTag { url, switch_after }),
+                TaskResult::Committed { revision },
+            ) => {
+                self.branch_tag = None;
+                let rev = revision.map(|r| format!(" r{r}")).unwrap_or_default();
+                if switch_after {
+                    self.notify(NoticeKind::Ok, format!("已创建分支/标签{rev}，正在切换…"));
+                    let wc = self.current_wc().unwrap_or_default();
+                    let _ = self.start_op(
+                        SvnOp::Switch {
+                            wc,
+                            url: url.clone(),
+                        },
+                        PendingKind::Switch { url },
+                    );
+                } else {
+                    self.notify(NoticeKind::Ok, format!("已创建分支/标签{rev}"));
+                }
+            }
+            (Some(PendingKind::ReverseMerge { rev }), TaskResult::Completed) => {
+                self.notify(
+                    NoticeKind::Ok,
+                    format!("已撤销 r{rev} 的改动（本地待提交）"),
                 );
                 self.start_status(true);
             }
@@ -2085,6 +2302,163 @@ impl WorkbenchApp {
         });
     }
 
+    fn open_command_palette(&mut self) {
+        self.command_palette = Some(CommandPaletteState {
+            query: String::new(),
+            selected: 0,
+        });
+    }
+
+    fn execute_palette_command(&mut self, ui: &mut Ui<'_>, cmd: PaletteCommand) {
+        match cmd {
+            PaletteCommand::Workspace => self.browser_open = false,
+            PaletteCommand::Repository => self.open_browser(),
+            PaletteCommand::Refresh => self.on_refresh_clicked(),
+            PaletteCommand::Update => self.on_update_clicked(),
+            PaletteCommand::ShowLog => self.open_log_for_wc(),
+            PaletteCommand::UpdateToRevision => self.open_update_to_revision_dialog(None),
+            PaletteCommand::Cleanup => self.open_cleanup_dialog(),
+            PaletteCommand::Resolve => self.open_resolve_dialog(),
+            PaletteCommand::SwitchRelocate => self.open_wc_change_dialog(),
+            PaletteCommand::BranchTag => self.open_branch_tag_dialog(),
+            PaletteCommand::Credentials => self.open_credentials(),
+            PaletteCommand::WorkspaceSettings => self.open_workspace_dialog(),
+            PaletteCommand::CycleTheme => {
+                let infos: Vec<String> =
+                    self.registry.infos().into_iter().map(|i| i.name).collect();
+                if !infos.is_empty() {
+                    let idx = infos
+                        .iter()
+                        .position(|name| name == &self.theme_name)
+                        .unwrap_or(0);
+                    let next = infos[(idx + 1) % infos.len()].clone();
+                    self.queue_theme_action(ui, ThemeAction::Select(next));
+                }
+            }
+        }
+    }
+
+    fn open_workspace_dialog(&mut self) {
+        self.workspace_dialog = Some(WorkspaceDialogState {
+            wc: self.wc_path.clone(),
+            url: self.svn_url.clone(),
+        });
+    }
+
+    fn open_update_to_revision_dialog(&mut self, rev: Option<String>) {
+        if self.busy_block() {
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        self.update_to_rev = Some(UpdateToRevState {
+            rev: rev.unwrap_or_else(|| "HEAD".into()),
+            depth: UpdateDepth::Infinity,
+        });
+    }
+
+    fn open_cleanup_dialog(&mut self) {
+        if self.busy_block() {
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        self.cleanup_dialog = Some(CleanupState {
+            vacuum_pristines: false,
+        });
+    }
+
+    fn open_resolve_dialog(&mut self) {
+        if self.busy_block() {
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        let paths: Vec<String> = self
+            .changes
+            .items()
+            .iter()
+            .filter(|item| item.status == svnwb_core::status::ItemStatus::Conflicted)
+            .map(|item| item.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.notify(NoticeKind::Info, "当前列表没有冲突条目");
+            return;
+        }
+        self.resolve_dialog = Some(ResolveState {
+            choice: ConflictChoice::Working,
+            paths,
+        });
+    }
+
+    fn open_wc_change_dialog(&mut self) {
+        if self.busy_block() {
+            return;
+        }
+        if self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        self.wc_change = Some(WcChangeState {
+            mode: WcChangeMode::Switch,
+            url: self.svn_url.clone(),
+            from: self.svn_url.clone(),
+            to: String::new(),
+        });
+    }
+
+    fn open_branch_tag_dialog(&mut self) {
+        if self.busy_block() {
+            return;
+        }
+        let from = if !self.svn_url.trim().is_empty() {
+            self.svn_url.trim().to_owned()
+        } else {
+            self.browser_url.trim().to_owned()
+        };
+        if from.is_empty() {
+            self.notify(NoticeKind::Warn, "请先填写或读取 SVN 地址");
+            return;
+        }
+        let to = if from.ends_with("/trunk") {
+            format!("{}/branches/", from.trim_end_matches("/trunk"))
+        } else {
+            format!("{}-branch", from.trim_end_matches('/'))
+        };
+        self.branch_tag = Some(BranchTagState {
+            from,
+            to,
+            message: String::new(),
+            switch_after: false,
+        });
+    }
+
+    fn request_reverse_merge(&mut self, url: String, rev: String) {
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        };
+        if self.busy_block() {
+            return;
+        }
+        let body = format!(
+            "将把 r{rev} 的改动反向合并到本地工作副本：\n{url}\n\n\n此操作只修改本地文件，不会直接提交。\n合并完成后请检查改动并提交，或使用“还原”放弃。"
+        );
+        self.confirm = Some(ConfirmDialog {
+            action: ConfirmAction::ReverseMerge { wc, url, rev },
+            title: "撤销版本改动".into(),
+            body,
+            ok_text: "确认撤销".into(),
+            danger: true,
+        });
+    }
+
     fn open_diff_view(&mut self, title: String, lines: Vec<String>, stats: DiffStats) {
         self.diff_view = Some(DiffViewState {
             title,
@@ -2456,7 +2830,9 @@ impl WorkbenchApp {
             Some(FileDialogOutcome::Chosen(paths)) => {
                 if let Some(path) = paths.first() {
                     self.wc_path = path.display().to_string();
-                    if self.preview_data {
+                    if let Some(state) = &mut self.workspace_dialog {
+                        state.wc = self.wc_path.clone();
+                    } else if self.preview_data {
                         self.status_text =
                             "已选择工作副本目录（预览模式；真实模式会自动反查地址）".into();
                         self.append_log(LogKind::Info, format!("选择目录: {}", path.display()));
@@ -2519,34 +2895,105 @@ impl WorkbenchApp {
 
     fn draw_top_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) -> Option<ThemeAction> {
         let mut action = None;
+        let mut toggle_trust = false;
+        let mut more_action: Option<&'static str> = None;
         ui.row()
             .w_fill()
-            .h(52.0)
-            .px(16.0)
-            .gap(10.0)
+            .h(42.0)
+            .px(12.0)
+            .gap(6.0)
             .items_center()
-            .bg(color(palette.app_bg))
+            .bg(color(palette.frame_bg))
             .children(|ui| {
+                // 品牌标识：Winc 风格圆角小块 + 分支图标
+                let p_brand = palette.clone();
+                ui.canvas(26.0, 26.0).paint(move |p| {
+                    p.rounded(
+                        Rect::new(0.0, 0.0, 26.0, 26.0),
+                        7.0,
+                        color(p_brand.accent_fill),
+                    );
+                    p.icon(
+                        IconName::Worktree,
+                        Rect::new(5.5, 5.5, 15.0, 15.0),
+                        color(p_brand.on_accent),
+                    );
+                });
                 ui.text(WINDOW_TITLE)
                     .font_bold()
-                    .text_size(18.0)
+                    .text_size(14.0)
                     .text_color(color(palette.text));
-                ui.text(format!("v{} · SVN 工作台", env!("CARGO_PKG_VERSION")))
-                    .text_sm()
-                    .text_color(color(palette.muted));
+                ui.text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .text_size(11.0)
+                    .text_color(color(palette.dim));
                 ui.spacer();
 
-                ui.checkbox(&mut self.auto_refresh, "自动刷新");
+                // 当前仓库/工作副本摘要 pill
+                let summary = if !self.svn_url.trim().is_empty() {
+                    short_url(&self.svn_url)
+                } else if !self.wc_path.trim().is_empty() {
+                    PathBuf::from(self.wc_path.trim())
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| self.wc_path.clone())
+                } else {
+                    String::new()
+                };
+                if !summary.is_empty() {
+                    let pill_palette = palette.clone();
+                    ui.row()
+                        .h(24.0)
+                        .px(9.0)
+                        .gap(5.0)
+                        .items_center()
+                        .bg(color(palette.head_bg))
+                        .rounded(6.0)
+                        .children(|ui| {
+                            ui.icon(IconName::FolderOpen)
+                                .size(13.0)
+                                .text_color(color(pill_palette.muted));
+                            ui.text(summary.as_str())
+                                .text_size(11.5)
+                                .text_color(color(pill_palette.muted));
+                        });
+                }
+
                 if ui
-                    .checkbox(&mut self.trust_cert, "信任自签名证书")
-                    .changed()
+                    .button("刷新")
+                    .icon(IconName::Refresh)
+                    .ghost()
+                    .icon_only()
+                    .tooltip(if self.browser_open {
+                        "刷新当前仓库目录"
+                    } else {
+                        "刷新工作副本（svn info + status）"
+                    })
+                    .clicked()
                 {
-                    self.persist_trust();
+                    if self.browser_open && !self.browser_url.trim().is_empty() {
+                        let url = self.browser_url.clone();
+                        self.browser_refresh_url(&url);
+                    } else {
+                        self.on_refresh_clicked();
+                    }
+                }
+                if ui
+                    .button("命令面板")
+                    .icon(IconName::Search)
+                    .ghost()
+                    .icon_only()
+                    .tooltip("命令面板 (Ctrl+K)")
+                    .clicked()
+                {
+                    self.open_command_palette();
                 }
 
                 let theme_button = ui
                     .button(format!("主题 · {}", self.theme_name))
-                    .outline()
+                    .icon(theme_icon(palette.dark))
+                    .ghost()
+                    .icon_only()
+                    .tooltip("切换主题")
                     .response();
                 let _ = ui
                     .dropdown_menu(&theme_button)
@@ -2559,20 +3006,21 @@ impl WorkbenchApp {
                             } else {
                                 info.name.clone()
                             };
-                            // 单选菜单用图标勾选，不用 `.checked()`（后者表示可连续切换的开关项，
-                            // 点击后菜单会保持打开）。
-                            let item = ui.menu_item(label);
-                            let item = if self.theme_name == info.name {
-                                item.icon(IconName::Check)
+                            let item = ui.menu_item(label).icon(if self.theme_name == info.name {
+                                IconName::Check
                             } else {
-                                item
-                            };
+                                theme_icon(info.dark)
+                            });
                             if item.clicked() {
                                 action = Some(ThemeAction::Select(info.name.clone()));
                             }
                         }
                         ui.menu_separator();
-                        if ui.menu_item("重新加载自定义主题").clicked() {
+                        if ui
+                            .menu_item("重新加载自定义主题")
+                            .icon(IconName::RotateCcw)
+                            .clicked()
+                        {
                             action = Some(ThemeAction::ReloadCustom);
                         }
                         let errors = self.registry.errors().len();
@@ -2587,100 +3035,549 @@ impl WorkbenchApp {
                         .disabled(true);
                     });
 
-                if ui.button("账号管理").outline().clicked() {
+                if ui
+                    .button("账号管理")
+                    .icon(IconName::User)
+                    .ghost()
+                    .icon_only()
+                    .tooltip("SVN 登录凭据管理")
+                    .clicked()
+                {
                     self.open_credentials();
                 }
+
+                let more_btn = ui
+                    .button("更多操作")
+                    .icon(IconName::More)
+                    .ghost()
+                    .icon_only()
+                    .tooltip("更多操作")
+                    .response();
+                let trust = self.trust_cert;
+                let _ = ui
+                    .dropdown_menu(&more_btn)
+                    .align(Align::End)
+                    .children(|ui| {
+                        if ui
+                            .menu_item("更新到版本…")
+                            .icon(IconName::DownloadLine)
+                            .clicked()
+                        {
+                            more_action = Some("update_rev");
+                        }
+                        if ui
+                            .menu_item("切换 / 重定位…")
+                            .icon(IconName::ArrowLeftRight)
+                            .clicked()
+                        {
+                            more_action = Some("switch");
+                        }
+                        if ui
+                            .menu_item("创建分支 / 标签…")
+                            .icon(IconName::GitBranch)
+                            .clicked()
+                        {
+                            more_action = Some("branch");
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("工作副本与仓库设置…")
+                            .icon(IconName::Wrench)
+                            .clicked()
+                        {
+                            more_action = Some("workspace_settings");
+                        }
+                        if ui
+                            .menu_item("清理工作副本…")
+                            .icon(IconName::Eraser)
+                            .clicked()
+                        {
+                            more_action = Some("cleanup");
+                        }
+                        if ui.menu_item("解决冲突…").icon(IconName::Check).clicked() {
+                            more_action = Some("resolve");
+                        }
+                        ui.menu_separator();
+                        let trust_label = if trust {
+                            "已信任自签名证书（点击取消）"
+                        } else {
+                            "信任自签名证书"
+                        };
+                        if ui
+                            .menu_item(trust_label)
+                            .icon(if trust {
+                                IconName::ShieldCheck
+                            } else {
+                                IconName::Shield
+                            })
+                            .clicked()
+                        {
+                            toggle_trust = true;
+                        }
+                        if ui
+                            .menu_item(if self.log_expanded {
+                                "收起运行日志"
+                            } else {
+                                "展开运行日志"
+                            })
+                            .icon(IconName::PanelBottom)
+                            .clicked()
+                        {
+                            more_action = Some("toggle_log");
+                        }
+                        if ui
+                            .menu_item("日志文件位置")
+                            .icon(IconName::FileText)
+                            .clicked()
+                        {
+                            more_action = Some("log_file");
+                        }
+                    });
             });
+        if toggle_trust {
+            self.trust_cert = !self.trust_cert;
+            self.hub.set_trust_server_cert(self.trust_cert);
+            self.persist_trust();
+        }
+        match more_action {
+            Some("update_rev") => self.open_update_to_revision_dialog(None),
+            Some("switch") => self.open_wc_change_dialog(),
+            Some("branch") => self.open_branch_tag_dialog(),
+            Some("cleanup") => self.open_cleanup_dialog(),
+            Some("resolve") => self.open_resolve_dialog(),
+            Some("toggle_log") => self.log_expanded = !self.log_expanded,
+            Some("log_file") => self.on_log_files_clicked(),
+            Some("workspace_settings") => self.open_workspace_dialog(),
+            _ => {}
+        }
         action
     }
 
-    fn draw_form_card(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+    /// 侧栏自绘项（图标 + 文字 + 可选计数），左侧对齐，整体注册为按钮。
+    fn sidebar_item(
+        ui: &mut Ui<'_>,
+        palette: &Palette,
+        icon: IconName,
+        label: &str,
+        badge: Option<usize>,
+        active: bool,
+    ) -> bool {
+        let palette = palette.clone();
+        let label = label.to_owned();
+        let response = ui
+            .canvas(Sizing::FILL, 30.0)
+            .aria_role(Role::Button)
+            .aria_label(label.as_str())
+            .paint(move |p| {
+                let (w, h) = p.size();
+                let hovered = p.response().hovered();
+                if active || hovered {
+                    let bg = if active {
+                        palette.up_cur_bg
+                    } else {
+                        palette.hover_bg
+                    };
+                    p.rounded(Rect::new(0.0, 0.0, w, h), 7.0, color(bg));
+                }
+                let icon_color = if active {
+                    palette.accent
+                } else if hovered {
+                    palette.text
+                } else {
+                    palette.muted.mix(palette.text, 0.30)
+                };
+                p.icon(
+                    icon,
+                    Rect::new(10.0, (h - 15.0) / 2.0, 15.0, 15.0),
+                    color(icon_color),
+                );
+                let font = Font::ui(13.0).weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                });
+                p.text(font, (33.0, (h - 17.0) / 2.0), &label, color(palette.text));
+                if let Some(count) = badge {
+                    let text = count.to_string();
+                    let f = Font::ui(11.0);
+                    let tw = p.measure(f, &text);
+                    let bw = (tw + 12.0).max(20.0);
+                    let bx = w - bw - 8.0;
+                    p.rounded(
+                        Rect::new(bx, (h - 18.0) / 2.0, bw, 18.0),
+                        9.0,
+                        color(palette.head_bg),
+                    );
+                    p.text(
+                        f,
+                        (bx + (bw - tw) / 2.0, (h - 15.0) / 2.0),
+                        text,
+                        color(palette.muted),
+                    );
+                }
+            });
+        response.clicked()
+    }
+
+    fn section_label(ui: &mut Ui<'_>, palette: &Palette, text: &str) {
+        ui.text(text).text_size(11.0).text_color(color(palette.dim));
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let wc_name = if self.wc_path.trim().is_empty() {
+            "尚未设置工作副本".to_owned()
+        } else {
+            let path = PathBuf::from(self.wc_path.trim());
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.wc_path.trim().to_owned())
+        };
+        let repo_title = if self.svn_url.trim().is_empty() {
+            "未读取 SVN 地址".to_owned()
+        } else {
+            short_url(&self.svn_url)
+        };
+        let change_count = self.changes.len();
+        let browser_open = self.browser_open;
+        let mut open_log = false;
+        let mut toggle_trust = false;
+        let mut open_settings = false;
+
         ui.column()
-            .w_fill()
-            .bg(color(palette.surface))
+            .w(220.0)
+            .h_fill()
+            .bg(color(palette.card_bg))
             .border(1.0, color(palette.border))
-            .rounded(4.0)
-            .p(12.0)
-            .gap(8.0)
+            .rounded(12.0)
+            .p(10.0)
+            .gap(3.0)
             .children(|ui| {
-                let mut wc_blurred = false;
-                let mut url_blurred = false;
-                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                    ui.text("工作副本")
-                        .w(LABEL_WIDTH)
-                        .text_color(color(palette.text));
-                    let wc_input = ui
-                        .text_input(&mut self.wc_path)
-                        .w_fill()
-                        .aria_label("工作副本")
-                        .placeholder("/path/to/working-copy");
-                    wc_blurred = wc_input.response().lost_focus();
-                    if ui.button("浏览").outline().clicked() {
-                        ui.show_file_dialog("wc_folder", FileDialog::open_folder());
-                    }
-                    if ui.button("刷新").outline().clicked() {
-                        self.on_refresh_clicked();
-                    }
-                });
-
-                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                    ui.text("SVN 地址")
-                        .w(LABEL_WIDTH)
-                        .text_color(color(palette.text));
-                    let url_input = ui
-                        .text_input(&mut self.svn_url)
-                        .w_fill()
-                        .aria_label("SVN 地址")
-                        .placeholder("https://svn.example.com/repos/project/trunk");
-                    url_blurred = url_input.response().lost_focus();
-                    if ui.button("仓库浏览").outline().clicked() {
-                        self.open_browser();
-                    }
-                    if ui.button("显示日志").outline().clicked() {
-                        if self.preview_data {
-                            self.notify(NoticeKind::Info, "阶段 1 预览：提交历史窗口");
-                        } else {
-                            self.open_log_for_wc();
+                // 仓库标识
+                ui.row()
+                    .w_fill()
+                    .gap(8.0)
+                    .items_center()
+                    .pb(6.0)
+                    .children(|ui| {
+                        let p_icon = palette.clone();
+                        ui.canvas(34.0, 34.0).paint(move |p| {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, 34.0, 34.0),
+                                9.0,
+                                color(p_icon.accent_fill),
+                            );
+                            p.icon(
+                                IconName::FolderOpen,
+                                Rect::new(8.0, 8.0, 18.0, 18.0),
+                                color(p_icon.on_accent),
+                            );
+                        });
+                        ui.column().w_fill().gap(1.0).children(|ui| {
+                            ui.text(repo_title.as_str())
+                                .font_bold()
+                                .text_size(13.0)
+                                .text_color(color(palette.text))
+                                .truncate();
+                            ui.text(wc_name.as_str())
+                                .text_size(11.5)
+                                .text_color(color(palette.muted))
+                                .truncate();
+                        });
+                        if ui
+                            .button("工作副本设置")
+                            .icon(IconName::Edit)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("更改工作副本或 SVN 地址")
+                            .clicked()
+                        {
+                            open_settings = true;
                         }
+                    });
+                ui.separator();
+                Self::section_label(ui, palette, "导航");
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    IconName::Files,
+                    "工作副本",
+                    Some(change_count),
+                    !browser_open,
+                ) {
+                    self.browser_open = false;
+                }
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    IconName::FolderOpen,
+                    "仓库浏览",
+                    None,
+                    browser_open,
+                ) {
+                    self.open_browser();
+                }
+                if Self::sidebar_item(ui, palette, IconName::History, "显示日志", None, false) {
+                    open_log = true;
+                }
+                ui.container(Style::column().h(4.0)).children(|_| {});
+                Self::section_label(ui, palette, "快速操作");
+                if Self::sidebar_item(ui, palette, IconName::Sync, "更新", None, false) {
+                    self.on_update_clicked();
+                }
+                if Self::sidebar_item(ui, palette, IconName::FilePlus, "添加", None, false) {
+                    self.on_add_clicked();
+                }
+                if Self::sidebar_item(ui, palette, IconName::Rollback, "还原", None, false) {
+                    self.on_revert_clicked();
+                }
+                if Self::sidebar_item(ui, palette, IconName::Trash, "删除", None, false) {
+                    self.on_delete_clicked();
+                }
+                ui.spacer();
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.trust_cert, "信任自签名证书")
+                    .changed()
+                {
+                    toggle_trust = true;
+                }
+                ui.text("Winc 主题 · 简洁工作台")
+                    .text_size(10.5)
+                    .text_color(color(palette.dim));
+            });
+        if toggle_trust {
+            self.hub.set_trust_server_cert(self.trust_cert);
+            self.persist_trust();
+        }
+        if open_log {
+            if self.preview_data {
+                self.notify(NoticeKind::Info, "阶段 1 预览：提交历史窗口");
+            } else {
+                self.open_log_for_wc();
+            }
+        }
+        if open_settings {
+            self.open_workspace_dialog();
+        }
+    }
+
+    fn draw_list_header(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let checked = self.changes.checked_count();
+        let total = self.changes.len();
+        ui.row()
+            .w_fill()
+            .h(26.0)
+            .px(6.0)
+            .gap(0.0)
+            .items_center()
+            .children(|ui| {
+                ui.text("勾选")
+                    .w(change_list::STATUS_X)
+                    .text_size(11.5)
+                    .text_color(color(palette.dim));
+                ui.text("状态 · 修订")
+                    .w(change_list::STATUS_WIDTH + change_list::REV_WIDTH)
+                    .text_size(11.5)
+                    .text_color(color(palette.dim));
+                ui.text(format!("路径 · 已勾选 {checked} / {total}"))
+                    .text_size(11.5)
+                    .text_color(color(palette.dim));
+            });
+    }
+
+    fn draw_log_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        ui.column().w_fill().gap(4.0).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(26.0)
+                .gap(6.0)
+                .items_center()
+                .children(|ui| {
+                    let arrow = if self.log_expanded { "▾" } else { "▸" };
+                    if ui
+                        .button(format!("{arrow} 运行日志 · {} 行", self.log_lines.len()))
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        self.log_expanded = !self.log_expanded;
+                    }
+                    ui.text("默认折叠，任务启动时不自动展开")
+                        .text_size(11.5)
+                        .text_color(color(palette.dim));
+                    ui.spacer();
+                    if ui
+                        .button("清空显示")
+                        .icon(IconName::Eraser)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        self.log_lines.clear();
+                        self.status_text = "已清空日志显示（任务日志文件不受影响）".into();
+                    }
+                    if ui
+                        .button("日志文件")
+                        .icon(IconName::FileText)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        self.on_log_files_clicked();
                     }
                 });
 
-                if !self.preview_data {
-                    if wc_blurred && self.wc_path.trim().is_empty() {
-                        // 清空工作副本：地址一并清空，避免留下无归属的地址。
-                        self.save_form_if_verified();
-                    }
-                    if url_blurred {
-                        self.save_form_if_verified();
+            if self.log_expanded {
+                let palette_snapshot = palette.clone();
+                ui.column()
+                    .w_fill()
+                    .bg(color(palette.head_bg))
+                    .rounded(8.0)
+                    .p(8.0)
+                    .gap(2.0)
+                    .children(|ui| {
+                        let start = self.log_lines.len().saturating_sub(8);
+                        if self.log_lines[start..].is_empty() {
+                            ui.text("（暂无日志）")
+                                .mono()
+                                .text_size(11.5)
+                                .text_color(color(palette_snapshot.muted));
+                        }
+                        for line in &self.log_lines[start..] {
+                            let c = log_color(line.kind, &palette_snapshot);
+                            ui.text(&line.text)
+                                .mono()
+                                .text_size(11.5)
+                                .text_color(c)
+                                .truncate();
+                        }
+                    });
+            }
+        });
+    }
+
+    fn draw_commit_composer(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let checked = self.changes.checked_count();
+        let total = self.changes.len();
+        ui.row()
+            .w_fill()
+            .bg(color(palette.head_bg))
+            .rounded(10.0)
+            .p(10.0)
+            .gap(10.0)
+            .items_center()
+            .children(|ui| {
+                ui.column().w_fill().gap(2.0).children(|ui| {
+                    ui.text("提交说明")
+                        .text_size(11.0)
+                        .text_color(color(palette.muted));
+                    let _ = ui
+                        .text_input(&mut self.commit_message)
+                        .w_fill()
+                        .aria_label("提交说明")
+                        .placeholder("描述本次提交（必填）…");
+                });
+                ui.text(format!("已勾选 {checked} / {total}"))
+                    .text_size(11.5)
+                    .text_color(color(palette.muted));
+                if ui
+                    .button("提交")
+                    .icon(IconName::Commit)
+                    .primary()
+                    .w(94.0)
+                    .clicked()
+                {
+                    if self.preview_data {
+                        if checked == 0 {
+                            self.notify(
+                                NoticeKind::Warn,
+                                "请先勾选要提交的条目（默认一条都不勾选）",
+                            );
+                        } else if self.commit_message.trim().is_empty() {
+                            self.notify(NoticeKind::Error, "请填写提交说明");
+                        } else {
+                            self.commit_dialog_open = true;
+                            ui.open_dialog("commit_confirm");
+                        }
+                    } else {
+                        self.on_commit_clicked();
                     }
                 }
+            });
+    }
 
-                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                    if ui.button("全选").outline().clicked() {
-                        self.changes.select_all();
-                        self.status_text =
-                            format!("已全选 {} 行（只改高亮，不改勾选）", self.changes.len());
-                    }
-                    if ui.button("全不选").outline().clicked() {
-                        self.changes.click_blank();
-                        self.status_text = "已清空高亮选区（勾选保留）".into();
-                    }
-                    ui.container(Style::row().w(8.0)).children(|_| {});
-                    if ui.button("添加").clicked() {
-                        self.on_add_clicked();
-                    }
-                    if ui.button("还原").clicked() {
-                        self.on_revert_clicked();
-                    }
-                    if ui.button("删除").clicked() {
-                        self.on_delete_clicked();
-                    }
-                    ui.spacer();
-                    if ui.button("更新").clicked() {
-                        self.on_update_clicked();
-                    }
+    fn draw_workspace(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        ui.column().w_fill().h_fill().gap(10.0).children(|ui| {
+            // 页头
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.column().w_fill().gap(2.0).children(|ui| {
+                    ui.text("本地改动")
+                        .font_bold()
+                        .text_size(17.0)
+                        .text_color(color(palette.text));
+                    let subtitle = if self.wc_path.trim().is_empty() {
+                        "尚未选择工作副本".to_owned()
+                    } else {
+                        self.wc_path.trim().to_owned()
+                    };
+                    ui.text(subtitle)
+                        .mono()
+                        .text_size(11.5)
+                        .text_color(color(palette.muted))
+                        .truncate();
                 });
             });
+
+            // 改动列表卡片
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .bg(color(palette.popup_bg))
+                .border(1.0, color(palette.border))
+                .rounded(10.0)
+                .pt(6.0)
+                .gap(0.0)
+                .children(|ui| {
+                    self.draw_list_header(ui, palette);
+                    let mut pending_frame: Option<ChangeListFrame> = None;
+                    if self.changes.is_empty() {
+                        ui.container(
+                            Style::column()
+                                .fill()
+                                .items_center()
+                                .justify_center()
+                                .gap(6.0),
+                        )
+                        .children(|ui| {
+                            ui.icon(IconName::Check)
+                                .size(34.0)
+                                .text_color(color(palette.success));
+                            ui.text("工作副本干净")
+                                .font_bold()
+                                .text_size(14.0)
+                                .text_color(color(palette.text));
+                            ui.text("没有本地改动，一切已提交")
+                                .text_size(12.0)
+                                .text_color(color(palette.muted));
+                        });
+                    } else {
+                        pending_frame = Some(change_list::show(
+                            ui,
+                            &self.changes,
+                            palette,
+                            self.context_row,
+                        ));
+                    }
+                    if let Some(frame) = pending_frame {
+                        self.apply_change_list_frame(ui, frame);
+                    }
+                    self.draw_context_menu(ui);
+                });
+
+            self.draw_commit_composer(ui, palette);
+            self.draw_log_panel(ui, palette);
+        });
     }
 
     fn preview_checked_action(&mut self, action: &str) {
@@ -2695,166 +3592,6 @@ impl WorkbenchApp {
                 ),
             );
         }
-    }
-
-    fn draw_list_header(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        let checked = self.changes.checked_count();
-        let total = self.changes.len();
-        ui.row()
-            .w_fill()
-            .h(24.0)
-            .gap(0.0)
-            .items_center()
-            .children(|ui| {
-                ui.container(Style::row().w(change_list::STATUS_X).pl(12.0))
-                    .children(|ui| {
-                        ui.text("勾选").text_sm().text_color(color(palette.muted));
-                    });
-                ui.text("状态")
-                    .w(change_list::STATUS_WIDTH)
-                    .text_sm()
-                    .text_color(color(palette.muted));
-                ui.text("修订")
-                    .w(change_list::REV_WIDTH)
-                    .text_sm()
-                    .text_color(color(palette.muted));
-                ui.text(format!("路径 · 已勾选 {checked} / {total}"))
-                    .text_sm()
-                    .text_color(color(palette.muted));
-            });
-    }
-
-    fn draw_commit_row(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        let checked = self.changes.checked_count();
-        let total = self.changes.len();
-        ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-            ui.text("提交说明")
-                .w(LABEL_WIDTH)
-                .text_color(color(palette.text));
-            ui.text_input(&mut self.commit_message)
-                .w_fill()
-                .aria_label("提交说明")
-                .placeholder("填写本次提交说明");
-            ui.text(format!("已勾选 {checked} / {total}"))
-                .text_sm()
-                .text_color(color(palette.muted));
-            if ui.button("提交").primary().w(88.0).clicked() {
-                if self.preview_data {
-                    self.request_commit(ui);
-                } else {
-                    self.on_commit_clicked();
-                }
-            }
-        });
-    }
-
-    fn request_commit(&mut self, ui: &mut Ui<'_>) {
-        if self.changes.checked_count() == 0 {
-            self.notify(NoticeKind::Warn, "请先勾选要提交的条目（默认一条都不勾选）");
-        } else if self.commit_message.trim().is_empty() {
-            self.notify(NoticeKind::Error, "请填写提交说明");
-        } else {
-            self.commit_dialog_open = true;
-            ui.open_dialog("commit_confirm");
-        }
-    }
-
-    fn draw_log_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        ui.column().w_fill().gap(4.0).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(28.0)
-                .gap(8.0)
-                .items_center()
-                .children(|ui| {
-                    let arrow = if self.log_expanded { "▾" } else { "▸" };
-                    if ui
-                        .button(format!("{arrow} 运行日志 · {} 行", self.log_lines.len()))
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        self.log_expanded = !self.log_expanded;
-                    }
-                    ui.text("默认折叠，任务启动时不自动展开")
-                        .text_sm()
-                        .text_color(color(palette.muted));
-                    ui.spacer();
-                    if ui.button("清空显示").outline().small().clicked() {
-                        self.log_lines.clear();
-                        self.status_text = "已清空日志显示（任务日志文件不受影响）".into();
-                    }
-                    if ui.button("日志文件").outline().small().clicked() {
-                        self.on_log_files_clicked();
-                    }
-                });
-
-            if self.log_expanded {
-                let palette_snapshot = palette.clone();
-                ui.column()
-                    .w_fill()
-                    .bg(color(palette.surface))
-                    .border(1.0, color(palette.border))
-                    .rounded(3.0)
-                    .p(8.0)
-                    .gap(2.0)
-                    .children(|ui| {
-                        let start = self.log_lines.len().saturating_sub(6);
-                        if self.log_lines[start..].is_empty() {
-                            ui.text("（暂无日志）")
-                                .mono()
-                                .text_size(12.0)
-                                .text_color(color(palette_snapshot.muted));
-                        }
-                        for line in &self.log_lines[start..] {
-                            let c = log_color(line.kind, &palette_snapshot);
-                            ui.text(&line.text)
-                                .mono()
-                                .text_size(12.0)
-                                .text_color(c)
-                                .truncate();
-                        }
-                    });
-            }
-        });
-    }
-
-    fn draw_workspace(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        ui.column().w_fill().h_fill().gap(8.0).children(|ui| {
-            self.draw_form_card(ui, palette);
-            self.draw_list_header(ui, palette);
-
-            let mut pending_frame: Option<ChangeListFrame> = None;
-            ui.column()
-                .w_fill()
-                .h_fill()
-                .bg(color(palette.surface))
-                .border(1.0, color(palette.border))
-                .rounded(2.0)
-                .children(|ui| {
-                    if self.changes.is_empty() {
-                        ui.container(Style::column().fill().items_center().justify_center())
-                            .children(|ui| {
-                                ui.text("没有本地改动").text_color(color(palette.muted));
-                            });
-                    } else {
-                        pending_frame = Some(change_list::show(
-                            ui,
-                            &self.changes,
-                            palette,
-                            self.context_row,
-                        ));
-                    }
-                });
-
-            if let Some(frame) = pending_frame {
-                self.apply_change_list_frame(ui, frame);
-            }
-            self.draw_context_menu(ui);
-
-            self.draw_commit_row(ui, palette);
-            self.draw_log_panel(ui, palette);
-        });
     }
 
     fn apply_change_list_frame(&mut self, ui: &mut Ui<'_>, frame: ChangeListFrame) {
@@ -2906,10 +3643,9 @@ impl WorkbenchApp {
         let (Some(row), Some(response)) = (self.context_row, self.context_target) else {
             return;
         };
-        if !self.show_context_menu(ui, row, &response) {
-            self.context_row = None;
-            self.context_target = None;
-        }
+        // 菜单开合有过渡动画：`children` 在首帧/淡出帧可能返回 None，
+        // 不能据此立刻清空目标响应，否则菜单会在下一帧前被撤销。
+        let _ = self.show_context_menu(ui, row, &response);
     }
 
     /// 声明右键菜单；返回菜单是否仍在显示（下一帧继续声明，关闭后清空状态）。
@@ -3010,7 +3746,7 @@ impl WorkbenchApp {
                     .max_h(132.0)
                     .bg(color(palette.surface))
                     .border(1.0, color(palette.border))
-                    .rounded(3.0)
+                    .rounded(8.0)
                     .p(8.0)
                     .gap(2.0)
                     .children(|ui| {
@@ -3070,28 +3806,66 @@ impl WorkbenchApp {
 
     fn draw_repo_browser(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let mismatch_url = self.browser_url.clone();
-        ui.column().w_fill().h_fill().gap(8.0).children(|ui| {
-            // 地址栏 + 操作按钮
-            let mut go = false;
-            let mut go_from_recent: Option<String> = None;
-            let mut clear_recent = false;
+        let current_collection_root = self
+            .browser_collection_roots
+            .contains(self.browser_url.trim_end_matches('/'));
+        ui.column().w_fill().h_fill().gap(10.0).children(|ui| {
+            // 页头
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 ui.text("仓库浏览")
                     .font_bold()
-                    .text_size(16.0)
+                    .text_size(17.0)
                     .text_color(color(palette.text));
+                if !self.browser_url.trim().is_empty() {
+                    ui.text(short_url(&self.browser_url))
+                        .mono()
+                        .text_size(11.5)
+                        .text_color(color(palette.muted))
+                        .truncate();
+                }
+                ui.spacer();
+                if current_collection_root {
+                    ui.row()
+                        .h(22.0)
+                        .px(8.0)
+                        .items_center()
+                        .bg(color(palette.head_bg))
+                        .rounded(6.0)
+                        .children(|ui| {
+                            ui.text("仓库集合根")
+                                .text_size(11.0)
+                                .text_color(color(palette.warning));
+                        });
+                }
+            });
+
+            // 地址栏
+            let mut go = false;
+            let mut go_from_recent: Option<String> = None;
+            let mut clear_recent = false;
+            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
                 let input = ui
                     .text_input(&mut self.browser_url_input)
+                    .icon(IconName::FolderOpen)
                     .w_fill()
                     .aria_label("仓库地址")
                     .placeholder("https://svn.example.com/repos/project/trunk");
                 if input.response().submitted() {
                     go = true;
                 }
-                if ui.button("转到").primary().clicked() {
+                if ui
+                    .button("转到")
+                    .icon(IconName::ArrowRight)
+                    .primary()
+                    .clicked()
+                {
                     go = true;
                 }
-                let recent_btn = ui.button("最近").outline().response();
+                let recent_btn = ui
+                    .button("最近")
+                    .icon(IconName::History)
+                    .outline()
+                    .response();
                 let recent = self.browser_recent.clone();
                 let _ = ui
                     .dropdown_menu(&recent_btn)
@@ -3101,25 +3875,20 @@ impl WorkbenchApp {
                             ui.menu_item("（没有最近记录）").disabled(true);
                         } else {
                             for url in &recent {
-                                if ui.menu_item(url.as_str()).clicked() {
+                                if ui
+                                    .menu_item(url.as_str())
+                                    .icon(IconName::FolderOpen)
+                                    .clicked()
+                                {
                                     go_from_recent = Some(url.clone());
                                 }
                             }
                             ui.menu_separator();
-                            if ui.menu_item("清除最近记录").clicked() {
+                            if ui.menu_item("清除最近记录").icon(IconName::Trash).clicked() {
                                 clear_recent = true;
                             }
                         }
                     });
-                if ui.button("刷新").outline().clicked() {
-                    let url = self.browser_url.clone();
-                    if !url.is_empty() {
-                        self.browser_refresh_url(&url);
-                    }
-                }
-                if ui.button("返回工作台").outline().clicked() {
-                    self.browser_open = false;
-                }
             });
             if go {
                 let url = self.browser_url_input.clone();
@@ -3136,11 +3905,8 @@ impl WorkbenchApp {
                 self.status_text = "已清除最近浏览记录".into();
             }
 
-            // 当前选中项操作条
+            // 选中项操作条
             let selected = self.browser_selected_item();
-            let collection_root = self
-                .browser_collection_roots
-                .contains(self.browser_url.trim_end_matches('/'));
             let selected_is_collection = selected
                 .as_ref()
                 .is_some_and(|item| self.browser_collection_roots.contains(&item.url));
@@ -3151,6 +3917,7 @@ impl WorkbenchApp {
                 let is_file = item.as_ref().is_some_and(|i| !i.is_dir());
                 if ui
                     .button("检出到…")
+                    .icon(IconName::DownloadLine)
                     .outline()
                     .small()
                     .disabled(!is_dir || selected_is_collection)
@@ -3161,6 +3928,7 @@ impl WorkbenchApp {
                 }
                 if ui
                     .button("导出到…")
+                    .icon(IconName::UploadLine)
                     .outline()
                     .small()
                     .disabled(item.is_none() || selected_is_collection)
@@ -3171,6 +3939,7 @@ impl WorkbenchApp {
                 }
                 if ui
                     .button("查看内容")
+                    .icon(IconName::Eye)
                     .outline()
                     .small()
                     .disabled(!is_file || selected_is_collection)
@@ -3179,71 +3948,113 @@ impl WorkbenchApp {
                 {
                     toolbar_action = Some(BrowserMenuAction::ViewCat(item.url.clone()));
                 }
-                if ui
-                    .button("刷新节点")
+                let more_actions = ui
+                    .button("仓库更多操作")
+                    .icon(IconName::More)
                     .outline()
                     .small()
-                    .disabled(item.is_none())
-                    .clicked()
-                    && let Some(item) = &item
-                {
-                    toolbar_action = Some(BrowserMenuAction::Refresh(item.url.clone()));
-                }
-                if ui
-                    .button("复制地址")
-                    .outline()
-                    .small()
-                    .disabled(item.is_none())
-                    .clicked()
-                    && let Some(item) = &item
-                {
-                    toolbar_action = Some(BrowserMenuAction::Copy(item.url.clone()));
-                }
+                    .icon_only()
+                    .tooltip("刷新节点 / 复制地址")
+                    .response();
+                let more_item = item.clone();
+                let _ = ui
+                    .dropdown_menu(&more_actions)
+                    .align(Align::Start)
+                    .children(|ui| {
+                        if ui
+                            .menu_item("刷新节点")
+                            .icon(IconName::Refresh)
+                            .disabled(more_item.is_none())
+                            .clicked()
+                            && let Some(item) = &more_item
+                        {
+                            toolbar_action = Some(BrowserMenuAction::Refresh(item.url.clone()));
+                        }
+                        if ui
+                            .menu_item("复制地址")
+                            .icon(IconName::Copy)
+                            .disabled(more_item.is_none())
+                            .clicked()
+                            && let Some(item) = &more_item
+                        {
+                            toolbar_action = Some(BrowserMenuAction::Copy(item.url.clone()));
+                        }
+                    });
                 ui.spacer();
-                ui.text(if collection_root {
-                    "仓库集合根：右侧列出服务器索引里的仓库，进入仓库后可浏览/检出"
+                let hint = if current_collection_root {
+                    "集合根：右侧列出服务器索引里的仓库，进入后可浏览/检出"
+                } else if item.is_some() {
+                    "已选中 · 右键可用更多操作"
                 } else {
-                    "左键选中 · 双击目录进入 / 文件查看内容 · 右键更多操作"
-                })
-                .text_sm()
-                .text_color(color(palette.muted));
+                    "双击目录进入 · 双击文件查看"
+                };
+                ui.text(hint)
+                    .text_size(11.0)
+                    .text_color(color(palette.dim))
+                    .truncate();
             });
 
             // 左树右列表
             let tree_rows = self.browser_tree_rows();
             let mut tree_actions: Vec<(bool, String)> = Vec::new();
             let items = self.browser_items.clone();
-            let mut list_actions: Vec<(u8, usize)> = Vec::new(); // 0 select, 1 open, 2 context
+            let mut list_actions: Vec<(u8, usize)> = Vec::new();
             let mut row_resp: BTreeMap<String, Response> = BTreeMap::new();
             let selected_url = self.browser_selected.clone();
             let loading = self.browser_loading;
             let error = self.browser_error.clone();
-            ui.row().w_fill().h_fill().gap(8.0).children(|ui| {
-                // 左侧懒加载目录树
+            ui.row().w_fill().h_fill().gap(10.0).children(|ui| {
+                // 左侧目录树
                 ui.column()
-                    .w(270.0)
+                    .w(236.0)
                     .h_fill()
-                    .bg(color(palette.surface))
+                    .bg(color(palette.popup_bg))
                     .border(1.0, color(palette.border))
-                    .rounded(3.0)
+                    .rounded(10.0)
                     .p(6.0)
                     .gap(2.0)
                     .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(24.0)
+                            .px(6.0)
+                            .gap(6.0)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::ListTree)
+                                    .size(13.0)
+                                    .text_color(color(palette.dim));
+                                ui.text("目录")
+                                    .text_size(11.0)
+                                    .text_color(color(palette.dim));
+                            });
                         if self.browser_root_url.is_empty() {
-                            ui.text("填写地址并点“转到”开始浏览")
-                                .text_sm()
-                                .text_color(color(palette.muted));
+                            ui.container(
+                                Style::column()
+                                    .fill()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(6.0),
+                            )
+                            .children(|ui| {
+                                ui.icon(IconName::FolderOpen)
+                                    .size(28.0)
+                                    .text_color(color(palette.dim));
+                                ui.text("输入地址并点“转到”开始浏览")
+                                    .text_size(11.5)
+                                    .text_color(color(palette.muted));
+                            });
                             return;
                         }
                         if tree_rows.is_empty() {
                             ui.text("（暂无目录）")
-                                .text_sm()
+                                .text_size(11.5)
                                 .text_color(color(palette.muted));
                             return;
                         }
                         let _ = ui
                             .list(tree_rows.len())
-                            .row_height(28.0)
+                            .row_height(30.0)
                             .fill()
                             .show(|ui, row| {
                                 let (url, label, depth, expanded, is_loading, collection) =
@@ -3252,176 +4063,236 @@ impl WorkbenchApp {
                                 let bg = if is_current {
                                     palette.up_cur_bg
                                 } else {
-                                    palette.surface
+                                    palette.popup_bg
                                 };
-                                ui.row()
+                                let ((), resp) = ui
+                                    .row()
                                     .w_fill()
-                                    .h(28.0)
-                                    .gap(2.0)
+                                    .h(30.0)
+                                    .gap(3.0)
                                     .items_center()
+                                    .rounded(6.0)
                                     .bg(color(bg))
-                                    .children(|ui| {
-                                        ui.container(Style::row().w(*depth as f32 * 12.0))
+                                    .children_with_response(|ui| {
+                                        ui.container(Style::row().w(*depth as f32 * 13.0))
                                             .children(|_| {});
-                                        let arrow = if *is_loading {
-                                            "…"
+                                        let arrow_icon = if *is_loading {
+                                            IconName::Loader
                                         } else if *expanded {
-                                            "▾"
+                                            IconName::ChevronDown
                                         } else {
-                                            "▸"
+                                            IconName::ChevronRight
                                         };
-                                        if ui.button(arrow).ghost().small().clicked() {
+                                        if ui
+                                            .button(if *expanded { "折叠" } else { "展开" })
+                                            .icon(arrow_icon)
+                                            .ghost()
+                                            .small()
+                                            .icon_only()
+                                            .tooltip(if *expanded {
+                                                "折叠目录"
+                                            } else {
+                                                "展开目录"
+                                            })
+                                            .clicked()
+                                        {
                                             tree_actions.push((true, url.clone()));
                                         }
-                                        let text_color = if *collection {
-                                            palette.tree.added
+                                        ui.icon(if *expanded {
+                                            IconName::FolderOpen
                                         } else {
-                                            palette.text
-                                        };
+                                            IconName::Folder
+                                        })
+                                        .size(15.0)
+                                        .text_color(
+                                            color(if *collection {
+                                                palette.warning
+                                            } else if is_current {
+                                                palette.accent
+                                            } else {
+                                                palette.folder
+                                            }),
+                                        );
                                         let btn =
                                             ui.button(label.as_str()).ghost().small().response();
                                         if btn.clicked() {
                                             tree_actions.push((false, url.clone()));
                                         }
-                                        let _ = text_color;
                                     });
+                                let _ = resp;
                             });
                     });
                 // 右侧条目列表
-                ui.column().w_fill().h_fill().gap(4.0).children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .h(22.0)
-                        .px(8.0)
-                        .gap(0.0)
-                        .items_center()
-                        .children(|ui| {
-                            ui.text("名称")
-                                .w_fill()
-                                .text_sm()
-                                .text_color(color(palette.muted));
-                            ui.text("后缀")
-                                .w(56.0)
-                                .text_sm()
-                                .text_color(color(palette.muted));
-                            ui.text("版本")
-                                .w(48.0)
-                                .text_sm()
-                                .text_color(color(palette.muted));
-                            ui.text("作者")
-                                .w(96.0)
-                                .text_sm()
-                                .text_color(color(palette.muted));
-                            ui.text("大小")
-                                .w(72.0)
-                                .text_sm()
-                                .text_color(color(palette.muted));
-                            ui.text("日期")
-                                .w(104.0)
-                                .text_sm()
-                                .text_color(color(palette.muted));
-                        });
-                    ui.column()
-                        .w_fill()
-                        .h_fill()
-                        .bg(color(palette.surface))
-                        .border(1.0, color(palette.border))
-                        .rounded(2.0)
-                        .children(|ui| {
-                            if let Some(err) = &error {
-                                ui.container(Style::column().fill().p(12.0).gap(4.0))
-                                    .children(|ui| {
-                                        ui.text("读取失败").text_color(color(palette.tree.deleted));
-                                        for line in err.lines() {
-                                            ui.text(line)
-                                                .text_sm()
-                                                .text_color(color(palette.muted));
-                                        }
-                                    });
-                            } else if loading && items.is_empty() {
-                                ui.container(Style::column().fill().p(12.0)).children(|ui| {
-                                    ui.text("（加载中…）").text_color(color(palette.muted));
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .bg(color(palette.popup_bg))
+                    .border(1.0, color(palette.border))
+                    .rounded(10.0)
+                    .gap(0.0)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(30.0)
+                            .px(8.0)
+                            .gap(0.0)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("名称")
+                                    .w_fill()
+                                    .text_size(11.5)
+                                    .text_color(color(palette.dim));
+                                ui.text("后缀")
+                                    .w(46.0)
+                                    .text_size(11.5)
+                                    .text_color(color(palette.dim));
+                                ui.text("版本")
+                                    .w(44.0)
+                                    .text_size(11.5)
+                                    .text_color(color(palette.dim));
+                                ui.text("作者")
+                                    .w(78.0)
+                                    .text_size(11.5)
+                                    .text_color(color(palette.dim));
+                                ui.text("大小")
+                                    .w(60.0)
+                                    .text_size(11.5)
+                                    .text_color(color(palette.dim));
+                                ui.text("日期")
+                                    .w(104.0)
+                                    .text_size(11.5)
+                                    .text_color(color(palette.dim));
+                            });
+                        if let Some(err) = &error {
+                            ui.container(Style::column().fill().p(14.0).gap(6.0))
+                                .children(|ui| {
+                                    ui.icon(IconName::Alert)
+                                        .size(28.0)
+                                        .text_color(color(palette.error));
+                                    ui.text("读取失败")
+                                        .font_bold()
+                                        .text_color(color(palette.error));
+                                    for line in err.lines() {
+                                        ui.text(line)
+                                            .text_size(11.5)
+                                            .text_color(color(palette.muted));
+                                    }
                                 });
-                            } else if items.is_empty() {
-                                ui.container(Style::column().fill().p(12.0)).children(|ui| {
-                                    ui.text("（空目录）").text_color(color(palette.muted));
-                                });
-                            } else {
-                                let _ =
-                                    ui.list(items.len())
-                                        .row_height(30.0)
-                                        .fill()
-                                        .show(|ui, row| {
-                                            let item = &items[row];
-                                            let is_selected =
-                                                selected_url.as_deref() == Some(item.url.as_str());
-                                            let bg = if is_selected {
-                                                palette.up_cur_bg
-                                            } else {
-                                                palette.surface
-                                            };
-                                            let display_name = if item.is_dir() {
-                                                format!("▸ {}", item.name)
-                                            } else {
-                                                format!("  {}", item.name)
-                                            };
-                                            let ((), resp) = ui
-                                                .row()
-                                                .w_fill()
-                                                .h(30.0)
-                                                .px(8.0)
-                                                .gap(0.0)
-                                                .items_center()
-                                                .bg(color(bg))
-                                                .children_with_response(|ui| {
-                                                    ui.text(display_name)
-                                                        .w_fill()
-                                                        .mono()
-                                                        .text_size(12.5)
-                                                        .text_color(color(palette.text))
-                                                        .truncate();
-                                                    ui.text(svnwb_core::xml::file_suffix(
-                                                        &item.name,
-                                                    ))
-                                                    .w(56.0)
-                                                    .text_sm()
-                                                    .text_color(color(palette.muted));
-                                                    ui.text(item.revision.as_str())
-                                                        .w(48.0)
-                                                        .mono()
-                                                        .text_size(12.0)
-                                                        .text_color(color(palette.muted));
-                                                    ui.text(item.author.as_str())
-                                                        .w(96.0)
-                                                        .text_sm()
-                                                        .text_color(color(palette.muted))
-                                                        .truncate();
-                                                    ui.text(svnwb_core::xml::fmt_size(
-                                                        (!item.size.is_empty())
-                                                            .then_some(item.size.as_str()),
-                                                    ))
-                                                    .w(72.0)
-                                                    .text_sm()
-                                                    .text_color(color(palette.muted));
-                                                    ui.text(item.date.as_str())
-                                                        .w(104.0)
-                                                        .text_sm()
-                                                        .text_color(color(palette.muted));
-                                                });
-                                            row_resp.insert(item.url.clone(), resp);
-                                            if resp.secondary_clicked() {
-                                                list_actions.push((2, row));
-                                            } else if resp.clicked() {
-                                                if resp.clicks() >= 2 {
-                                                    list_actions.push((1, row));
+                        } else if loading && items.is_empty() {
+                            ui.container(
+                                Style::column()
+                                    .fill()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(6.0),
+                            )
+                            .children(|ui| {
+                                ui.icon(IconName::Loader)
+                                    .size(28.0)
+                                    .text_color(color(palette.muted));
+                                ui.text("正在加载目录…")
+                                    .text_size(12.0)
+                                    .text_color(color(palette.muted));
+                            });
+                        } else if items.is_empty() {
+                            ui.container(
+                                Style::column()
+                                    .fill()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(6.0),
+                            )
+                            .children(|ui| {
+                                ui.icon(IconName::Inbox)
+                                    .size(30.0)
+                                    .text_color(color(palette.dim));
+                                ui.text("空目录")
+                                    .text_size(12.0)
+                                    .text_color(color(palette.muted));
+                            });
+                        } else {
+                            let _ = ui
+                                .list(items.len())
+                                .row_height(32.0)
+                                .fill()
+                                .show(|ui, row| {
+                                    let item = &items[row];
+                                    let is_selected =
+                                        selected_url.as_deref() == Some(item.url.as_str());
+                                    let bg = if is_selected {
+                                        palette.up_cur_bg
+                                    } else {
+                                        palette.popup_bg
+                                    };
+                                    let aria_name = if item.is_dir() {
+                                        format!("▸ {}", item.name)
+                                    } else {
+                                        format!("  {}", item.name)
+                                    };
+                                    let ((), resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(32.0)
+                                        .px(8.0)
+                                        .gap(0.0)
+                                        .items_center()
+                                        .rounded(6.0)
+                                        .bg(color(bg))
+                                        .children_with_response(|ui| {
+                                            ui.icon(file_icon(&item.name, item.is_dir()))
+                                                .size(15.0)
+                                                .text_color(color(if item.is_dir() {
+                                                    palette.folder
                                                 } else {
-                                                    list_actions.push((0, row));
-                                                }
-                                            }
+                                                    palette.muted
+                                                }));
+                                            ui.container(Style::row().w(6.0)).children(|_| {});
+                                            ui.text(item.name.as_str())
+                                                .aria_label(aria_name)
+                                                .w_fill()
+                                                .text_size(13.0)
+                                                .text_color(color(palette.text))
+                                                .truncate();
+                                            ui.text(svnwb_core::xml::file_suffix(&item.name))
+                                                .w(46.0)
+                                                .text_size(11.5)
+                                                .text_color(color(palette.dim));
+                                            ui.text(item.revision.as_str())
+                                                .w(44.0)
+                                                .mono()
+                                                .text_size(11.5)
+                                                .text_color(color(palette.muted));
+                                            ui.text(item.author.as_str())
+                                                .w(78.0)
+                                                .text_size(11.5)
+                                                .text_color(color(palette.muted))
+                                                .truncate();
+                                            ui.text(svnwb_core::xml::fmt_size(
+                                                (!item.size.is_empty())
+                                                    .then_some(item.size.as_str()),
+                                            ))
+                                            .w(60.0)
+                                            .text_size(11.5)
+                                            .text_color(color(palette.muted));
+                                            ui.text(svnwb_core::xml::fmt_date(&item.date))
+                                                .w(104.0)
+                                                .text_size(11.5)
+                                                .text_color(color(palette.muted))
+                                                .truncate();
                                         });
-                            }
-                        });
-                });
+                                    row_resp.insert(item.url.clone(), resp);
+                                    if resp.secondary_clicked() {
+                                        list_actions.push((2, row));
+                                    } else if resp.clicked() {
+                                        if resp.clicks() >= 2 {
+                                            list_actions.push((1, row));
+                                        } else {
+                                            list_actions.push((0, row));
+                                        }
+                                    }
+                                });
+                        }
+                    });
             });
             self.browser_row_resp = row_resp;
             // 应用树操作
@@ -3477,35 +4348,48 @@ impl WorkbenchApp {
                         .unwrap_or(true);
                     let mut menu_action: Option<BrowserMenuAction> = None;
                     let menu = ui.context_menu(&resp).children(|ui| {
-                        if is_dir && !is_collection && ui.menu_item("检出到…").clicked() {
+                        if is_dir
+                            && !is_collection
+                            && ui
+                                .menu_item("检出到…")
+                                .icon(IconName::DownloadLine)
+                                .clicked()
+                        {
                             menu_action = Some(BrowserMenuAction::Checkout(ctx_url.clone()));
                         }
-                        if !is_collection && ui.menu_item("导出到…").clicked() {
+                        if !is_collection
+                            && ui.menu_item("导出到…").icon(IconName::UploadLine).clicked()
+                        {
                             menu_action = Some(BrowserMenuAction::Export(ctx_url.clone()));
                         }
-                        if !is_dir && !is_collection && ui.menu_item("查看内容").clicked() {
+                        if !is_dir
+                            && !is_collection
+                            && ui.menu_item("查看内容").icon(IconName::Eye).clicked()
+                        {
                             menu_action = Some(BrowserMenuAction::ViewCat(ctx_url.clone()));
-                        }
-                        if is_dir && ui.menu_item("刷新此节点").clicked() {
-                            menu_action = Some(BrowserMenuAction::Refresh(ctx_url.clone()));
                         }
                         if ui
                             .menu_item("查看提交记录")
+                            .icon(IconName::History)
                             .disabled(is_collection)
                             .clicked()
                         {
                             menu_action = Some(BrowserMenuAction::ViewLog(ctx_url.clone()));
                         }
                         ui.menu_separator();
-                        if ui.menu_item("复制地址").clicked() {
+                        if is_dir && ui.menu_item("刷新此节点").icon(IconName::Refresh).clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::Refresh(ctx_url.clone()));
+                        }
+                        if ui.menu_item("复制地址").icon(IconName::Copy).clicked() {
                             menu_action = Some(BrowserMenuAction::Copy(ctx_url.clone()));
                         }
                     });
                     if let Some(action) = menu_action {
                         self.browser_ctx_url = None;
                         self.on_browser_action(ui, action);
-                    } else if menu.is_none() {
-                        self.browser_ctx_url = None;
+                    } else {
+                        let _ = menu;
                     }
                 } else {
                     self.browser_ctx_url = None;
@@ -3577,7 +4461,7 @@ impl WorkbenchApp {
                 .h(230.0)
                 .bg(color(palette.surface))
                 .border(1.0, color(palette.border))
-                .rounded(3.0)
+                .rounded(8.0)
                 .children(|ui| {
                     if state.loading_root && rows.is_empty() {
                         ui.container(Style::column().fill().p(10.0)).children(|ui| {
@@ -3864,54 +4748,127 @@ impl WorkbenchApp {
         let mut copy = false;
         let title = format!("差异对比 · {}", diff.title);
         let _ = ui.dialog(key).title(title).children(|ui| {
-            ui.text(format!(
-                "新增 {} 行 · 删除 {} 行 · {} 个变更块",
-                diff.stats.added, diff.stats.removed, diff.stats.hunks
-            ))
-            .text_sm()
-            .text_color(color(palette.muted));
+            ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+                ui.row()
+                    .h(22.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .items_center()
+                    .bg(color(palette.tree_bg.added))
+                    .rounded(5.0)
+                    .children(|ui| {
+                        ui.icon(IconName::Plus)
+                            .size(12.0)
+                            .text_color(color(palette.diff.added_fg));
+                        ui.text(format!("+{}", diff.stats.added))
+                            .mono()
+                            .text_size(11.5)
+                            .text_color(color(palette.diff.added_fg));
+                    });
+                ui.row()
+                    .h(22.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .items_center()
+                    .bg(color(palette.tree_bg.deleted))
+                    .rounded(5.0)
+                    .children(|ui| {
+                        ui.icon(IconName::Minus)
+                            .size(12.0)
+                            .text_color(color(palette.tree.deleted));
+                        ui.text(format!("-{}", diff.stats.removed))
+                            .mono()
+                            .text_size(11.5)
+                            .text_color(color(palette.tree.deleted));
+                    });
+                ui.text(format!("{} 个变更块", diff.stats.hunks))
+                    .text_size(11.5)
+                    .text_color(color(palette.muted));
+                ui.spacer();
+                ui.text(format!("共 {} 行", total))
+                    .text_size(11.0)
+                    .text_color(color(palette.dim));
+            });
             if shown.is_empty() {
-                ui.text("（没有差异）").text_color(color(palette.muted));
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .h(180.0)
+                        .items_center()
+                        .justify_center(),
+                )
+                .children(|ui| {
+                    ui.icon(IconName::Check)
+                        .size(28.0)
+                        .text_color(color(palette.success));
+                    ui.text("（没有差异）")
+                        .text_size(12.5)
+                        .text_color(color(palette.muted));
+                });
             } else {
                 let shown_for = shown.clone();
-                let _ = ui
-                    .list(shown_for.len())
-                    .row_height(20.0)
-                    .h(320.0)
-                    .show(|ui, row| {
-                        let line = &shown_for[row];
-                        let line_color = if line.starts_with("+++")
-                            || line.starts_with("---")
-                            || line.starts_with("Index:")
-                            || line.starts_with("====")
-                        {
-                            palette.muted
-                        } else if line.starts_with("@@") {
-                            palette.log.cmd
-                        } else if line.starts_with('+') {
-                            palette.tree.added
-                        } else if line.starts_with('-') {
-                            palette.tree.deleted
-                        } else {
-                            palette.text
-                        };
-                        ui.text(line.as_str())
-                            .mono()
-                            .text_size(12.0)
-                            .text_color(color(line_color))
-                            .truncate();
+                let palette_rows = palette.clone();
+                ui.column()
+                    .w_fill()
+                    .bg(color(palette.head_bg))
+                    .border(1.0, color(palette.border))
+                    .rounded(8.0)
+                    .children(|ui| {
+                        let _ = ui.list(shown_for.len()).row_height(20.0).h(330.0).show(
+                            move |ui, row| {
+                                let line = &shown_for[row];
+                                let is_meta = line.starts_with("+++")
+                                    || line.starts_with("---")
+                                    || line.starts_with("Index:")
+                                    || line.starts_with("====")
+                                    || line.starts_with("Property changes");
+                                let (bg, fg) = if is_meta {
+                                    (palette_rows.head_bg, palette_rows.diff.meta_fg)
+                                } else if line.starts_with("@@") {
+                                    (palette_rows.head_bg, palette_rows.diff.hunk_fg)
+                                } else if line.starts_with('+') {
+                                    (palette_rows.diff.added_bg, palette_rows.diff.added_fg)
+                                } else if line.starts_with('-') {
+                                    (palette_rows.diff.deleted_bg, palette_rows.diff.deleted_fg)
+                                } else {
+                                    (palette_rows.head_bg, palette_rows.text)
+                                };
+                                ui.row()
+                                    .w_fill()
+                                    .h(20.0)
+                                    .px(8.0)
+                                    .items_center()
+                                    .bg(color(bg))
+                                    .children(|ui| {
+                                        ui.text(line.as_str())
+                                            .mono()
+                                            .text_size(11.5)
+                                            .text_color(color(fg))
+                                            .truncate();
+                                    });
+                            },
+                        );
                     });
             }
             if truncated {
                 ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
-                    .text_sm()
+                    .text_size(11.5)
                     .text_color(color(palette.tree.conflicted));
             }
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                if ui.button("复制全部").outline().clicked() {
+            ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                ui.text("差异正文按文件段自动识别编码")
+                    .text_size(11.0)
+                    .text_color(color(palette.dim));
+                ui.spacer();
+                if ui
+                    .button("复制全部")
+                    .icon(IconName::Copy)
+                    .outline()
+                    .clicked()
+                {
                     copy = true;
                 }
-                if ui.button("关闭").primary().clicked() {
+                if ui.button("关闭").icon(IconName::Close).primary().clicked() {
                     close = true;
                 }
             });
@@ -4020,6 +4977,8 @@ impl WorkbenchApp {
         let mut compare_file = false;
         let mut refresh = false;
         let mut close = false;
+        let mut update_selected = false;
+        let mut revert_selected = false;
         let title = format!("提交历史 · {}", log.label);
         let source_url = log.wc_url.clone();
         let _ = ui.dialog(key).title(title).children(|ui| {
@@ -4050,10 +5009,10 @@ impl WorkbenchApp {
             });
             ui.column()
                 .w_fill()
-                .h(150.0)
-                .bg(color(palette.surface))
+                .h(154.0)
+                .bg(color(palette.head_bg))
                 .border(1.0, color(palette.border))
-                .rounded(3.0)
+                .rounded(8.0)
                 .children(|ui| {
                     if entries.is_empty() {
                         ui.container(Style::column().fill().p(8.0)).children(|ui| {
@@ -4064,29 +5023,41 @@ impl WorkbenchApp {
                     let entries_for = entries.clone();
                     let _ = ui
                         .list(entries_for.len())
-                        .row_height(26.0)
+                        .row_height(28.0)
                         .fill()
                         .show(|ui, row| {
                             let entry = &entries_for[row];
                             let bg = if selected == Some(row) {
                                 palette.up_cur_bg
                             } else {
-                                palette.surface
+                                palette.head_bg
                             };
                             let first = entry.message.lines().next().unwrap_or("");
-                            let date = entry.date.get(0..16).unwrap_or(&entry.date);
+                            let date = svnwb_core::xml::fmt_date(&entry.date);
                             let line = format!(
                                 "r{}  {}  {}  {}",
-                                entry.revision, entry.author, date, first
+                                entry.revision,
+                                entry.author,
+                                date,
+                                first
                             );
                             let ((), resp) = ui
                                 .row()
                                 .w_fill()
-                                .h(26.0)
+                                .h(28.0)
                                 .px(8.0)
+                                .gap(6.0)
                                 .items_center()
+                                .rounded(6.0)
                                 .bg(color(bg))
                                 .children_with_response(|ui| {
+                                    ui.icon(IconName::Commit)
+                                        .size(14.0)
+                                        .text_color(color(if selected == Some(row) {
+                                            palette.accent
+                                        } else {
+                                            palette.muted
+                                        }));
                                     ui.text(line)
                                         .mono()
                                         .text_size(12.0)
@@ -4125,10 +5096,10 @@ impl WorkbenchApp {
                 .text_color(color(palette.muted));
             ui.column()
                 .w_fill()
-                .h(90.0)
-                .bg(color(palette.surface))
+                .h(92.0)
+                .bg(color(palette.head_bg))
                 .border(1.0, color(palette.border))
-                .rounded(3.0)
+                .rounded(8.0)
                 .children(|ui| {
                     let paths = current
                         .and_then(|idx| entries.get(idx))
@@ -4151,7 +5122,7 @@ impl WorkbenchApp {
                             let bg = if sel_path == Some(row) {
                                 palette.up_cur_bg
                             } else {
-                                palette.surface
+                                palette.head_bg
                             };
                             let ((), resp) = ui
                                 .row()
@@ -4159,6 +5130,7 @@ impl WorkbenchApp {
                                 .h(24.0)
                                 .px(8.0)
                                 .items_center()
+                                .rounded(5.0)
                                 .bg(color(bg))
                                 .children_with_response(|ui| {
                                     ui.text(format!("{} {}", path.action, path.path))
@@ -4175,7 +5147,29 @@ impl WorkbenchApp {
                             }
                         });
                 });
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                let has_wc = self.current_wc().is_some();
+                if ui
+                    .button("更新到该版本")
+                    .icon(IconName::DownloadLine)
+                    .outline()
+                    .small()
+                    .disabled(selected.is_none() || !has_wc)
+                    .clicked()
+                {
+                    update_selected = true;
+                }
+                if ui
+                    .button("撤销此版本改动")
+                    .icon(IconName::Rollback)
+                    .outline()
+                    .small()
+                    .disabled(selected.is_none() || !has_wc)
+                    .clicked()
+                {
+                    revert_selected = true;
+                }
+                ui.spacer();
                 if ui.button("关闭").outline().clicked() {
                     close = true;
                 }
@@ -4189,9 +5183,9 @@ impl WorkbenchApp {
                 }
             });
             ui.text(
-                "双击版本对比整版本（始终内置）；选中文件行双击或点“对比改动”按对比方式比较单文件",
+                "双击版本对比上一版本；选中文件行双击或点“对比改动”按对比方式比较单文件；也可更新到该版本或撤销该版本改动",
             )
-            .text_sm()
+            .text_size(11.0)
             .text_color(color(palette.muted))
             .truncate();
         });
@@ -4202,6 +5196,28 @@ impl WorkbenchApp {
         }
         if let Some(idx) = select_path {
             log.selected_path = Some(idx);
+        }
+        if update_selected || revert_selected {
+            let rev = log
+                .selected
+                .and_then(|idx| log.entries.get(idx))
+                .map(|entry| entry.revision.clone())
+                .unwrap_or_default();
+            let target_url = match &log.target {
+                LogRequestTarget::Url(url) => url.clone(),
+                LogRequestTarget::WorkCopy(_) => log.wc_url.clone(),
+            };
+            ui.close_dialog(key);
+            self.log_view = None;
+            if rev.is_empty() {
+                self.notify(NoticeKind::Warn, "请先选中一个版本");
+            } else if update_selected {
+                self.open_update_to_revision_dialog(Some(rev));
+            } else {
+                self.request_reverse_merge(target_url, rev);
+            }
+            ui.request_repaint();
+            return;
         }
         if close || dismissed {
             ui.close_dialog(key);
@@ -4238,6 +5254,674 @@ impl WorkbenchApp {
         if select_entry.is_some() || select_path.is_some() {
             ui.request_repaint();
         }
+    }
+
+    fn draw_command_palette(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut state) = self.command_palette.take() else {
+            return;
+        };
+        let key = "command_palette";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let palette = self.current_palette();
+        let mut chosen: Option<PaletteCommand> = None;
+        let close = false;
+        let mut move_down = false;
+        let mut move_up = false;
+        let mut submitted = false;
+        let _ = ui.dialog(key).title("命令面板").children(|ui| {
+            let input = ui
+                .text_input(&mut state.query)
+                .w_fill()
+                .aria_label("搜索命令")
+                .placeholder("搜索命令或操作（例如：更新、日志、分支）…")
+                .autofocus();
+            let input_resp = input.response();
+            if input_resp.submitted() {
+                submitted = true;
+            }
+            if input_resp.changed() {
+                state.selected = 0;
+            }
+            if ui.key_pressed(Key::Down) {
+                move_down = true;
+            }
+            if ui.key_pressed(Key::Up) {
+                move_up = true;
+            }
+            let query = state.query.trim().to_lowercase();
+            let filtered: Vec<(PaletteCommand, IconName, &'static str)> = PaletteCommand::ALL
+                .iter()
+                .filter(|(_, _, title)| query.is_empty() || title.to_lowercase().contains(&query))
+                .map(|(cmd, icon, title)| (*cmd, *icon, *title))
+                .collect();
+            if filtered.is_empty() {
+                ui.container(Style::column().w_fill().p(12.0).items_center())
+                    .children(|ui| {
+                        ui.text("没有匹配的命令")
+                            .text_size(12.5)
+                            .text_color(color(palette.muted));
+                    });
+                return;
+            }
+            if move_down {
+                state.selected = (state.selected + 1) % filtered.len();
+            }
+            if move_up {
+                state.selected = (state.selected + filtered.len() - 1) % filtered.len();
+            }
+            state.selected = state.selected.min(filtered.len() - 1);
+            if submitted {
+                chosen = Some(filtered[state.selected].0);
+            }
+            let selected_idx = state.selected;
+            let palette_rows = palette.clone();
+            let _ = ui
+                .list(filtered.len())
+                .row_height(32.0)
+                .h(260.0)
+                .show(|ui, row| {
+                    let (cmd, icon, title) = filtered[row];
+                    let selected = row == selected_idx;
+                    let bg = if selected {
+                        palette_rows.up_cur_bg
+                    } else {
+                        palette_rows.popup_bg
+                    };
+                    let ((), resp) = ui
+                        .row()
+                        .w_fill()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(9.0)
+                        .items_center()
+                        .rounded(6.0)
+                        .bg(color(bg))
+                        .children_with_response(|ui| {
+                            ui.icon(icon).size(16.0).text_color(color(if selected {
+                                palette_rows.accent
+                            } else {
+                                palette_rows.muted
+                            }));
+                            ui.text(title)
+                                .text_size(13.0)
+                                .text_color(color(palette_rows.text));
+                        });
+                    if resp.clicked() {
+                        chosen = Some(cmd);
+                    }
+                });
+            ui.text("↑↓ 选择 · Enter 执行 · Esc 关闭")
+                .text_size(11.0)
+                .text_color(color(palette.dim));
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if dismissed || close {
+            ui.close_dialog(key);
+            self.command_palette = None;
+            ui.request_repaint();
+            return;
+        }
+        if let Some(cmd) = chosen {
+            ui.close_dialog(key);
+            self.command_palette = None;
+            self.execute_palette_command(ui, cmd);
+            ui.request_repaint();
+            return;
+        }
+        self.command_palette = Some(state);
+        if move_down || move_up || submitted {
+            ui.request_repaint();
+        }
+    }
+
+    fn draw_workspace_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.workspace_dialog.take() else {
+            return;
+        };
+        let key = "workspace_dialog";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let mut browse = false;
+        let _ = ui.dialog(key).title("工作副本与仓库").children(|ui| {
+            ui.text("选择本地工作副本目录，保存后会自动执行 svn info 反查地址并刷新状态。")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            ui.text("工作副本路径")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                let _ = ui
+                    .text_input(&mut state.wc)
+                    .w_fill()
+                    .aria_label("工作副本")
+                    .placeholder("/path/to/working-copy")
+                    .autofocus();
+                if ui
+                    .button("浏览")
+                    .icon(IconName::FolderOpen)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    browse = true;
+                }
+            });
+            ui.text("SVN 地址（留空则由工作副本自动读取）")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            let _ = ui
+                .text_input(&mut state.url)
+                .w_fill()
+                .aria_label("SVN 地址")
+                .placeholder("https://svn.example.com/repos/project/trunk");
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("保存并刷新").primary().clicked() {
+                    submit = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if browse {
+            ui.show_file_dialog(
+                "wc_folder",
+                FileDialog::open_folder().title("选择工作副本目录"),
+            );
+            self.workspace_dialog = Some(state);
+            ui.request_repaint();
+            return;
+        }
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.workspace_dialog = None;
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            let wc = state.wc.trim().to_owned();
+            let url = state.url.trim().to_owned();
+            if !wc.is_empty() && !resolve_wc_path(&wc).is_dir() {
+                self.notify(NoticeKind::Warn, format!("工作副本目录不存在: {wc}"));
+                self.workspace_dialog = Some(state);
+                return;
+            }
+            self.wc_path = wc;
+            self.svn_url = url;
+            self.url_auto = None;
+            self.wc_ok_path = None;
+            self.save_wc_fields();
+            ui.close_dialog(key);
+            self.workspace_dialog = None;
+            if self.preview_data {
+                self.status_text = "已保存工作副本设置".into();
+            } else if self.wc_path.trim().is_empty() {
+                self.status_text = "就绪".into();
+            } else {
+                self.start_probe(ProbeOrigin::Manual);
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.workspace_dialog = Some(state);
+    }
+
+    fn draw_update_to_revision_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.update_to_rev.take() else {
+            return;
+        };
+        let key = "update_to_rev";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui.dialog(key).title("更新到版本").children(|ui| {
+            ui.text("将工作副本更新到指定版本（HEAD 或具体版本号），并限制递归深度。")
+                .text_size(12.0)
+                .text_color(color(palette.muted));
+            ui.text("版本（HEAD 或版本号）")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            let _ = ui
+                .text_input(&mut state.rev)
+                .w_fill()
+                .aria_label("版本")
+                .placeholder("HEAD 或 1234")
+                .autofocus();
+            let depth_btn = ui
+                .button(format!("更新深度 · {}", state.depth.label()))
+                .icon(IconName::ChevronUpDown)
+                .outline()
+                .w_fill()
+                .response();
+            let _ = ui.dropdown_menu(&depth_btn).children(|ui| {
+                for (depth, _) in UpdateDepth::ALL {
+                    let item = ui.menu_item(depth.label());
+                    let item = if state.depth == depth {
+                        item.icon(IconName::Check)
+                    } else {
+                        item
+                    };
+                    if item.clicked() {
+                        state.depth = depth;
+                    }
+                }
+            });
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .button("更新到版本")
+                    .primary()
+                    .disabled(state.rev.trim().is_empty())
+                    .clicked()
+                {
+                    submit = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.update_to_rev = None;
+            self.status_text = "已取消更新到版本".into();
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            let wc = self.current_wc().unwrap_or_default();
+            let rev = state.rev.trim().to_uppercase();
+            let op = SvnOp::UpdateToRevision {
+                wc,
+                rev: rev.clone(),
+                depth: state.depth,
+            };
+            if let Err(err) = op.validate() {
+                self.notify(NoticeKind::Warn, err);
+                self.update_to_rev = Some(state);
+                return;
+            }
+            if self.preview_data {
+                self.notify(NoticeKind::Info, format!("预览：更新到版本 r{rev}"));
+                self.update_to_rev = None;
+            } else {
+                ui.close_dialog(key);
+                self.update_to_rev = Some(state);
+                if self.start_op(op, PendingKind::UpdateToRevision { rev }) {
+                    self.update_to_rev = None;
+                }
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.update_to_rev = Some(state);
+    }
+
+    fn draw_cleanup_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.cleanup_dialog.take() else {
+            return;
+        };
+        let key = "cleanup";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui.dialog(key).title("清理工作副本").children(|ui| {
+            ui.text("清理会移除工作副本中的锁、未完成的临时操作并恢复中断的事务。")
+                .text_size(12.0)
+                .text_color(color(palette.muted));
+            ui.checkbox(
+                &mut state.vacuum_pristines,
+                "同时压缩原始副本（--vacuum-pristines）",
+            );
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("开始清理").primary().clicked() {
+                    submit = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.cleanup_dialog = None;
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            if self.preview_data {
+                self.notify(NoticeKind::Info, "预览：清理工作副本");
+                self.cleanup_dialog = None;
+            } else {
+                ui.close_dialog(key);
+                let wc = self.current_wc().unwrap_or_default();
+                self.cleanup_dialog = Some(state.clone());
+                if self.start_op(
+                    SvnOp::Cleanup {
+                        wc,
+                        vacuum_pristines: state.vacuum_pristines,
+                    },
+                    PendingKind::Cleanup,
+                ) {
+                    self.cleanup_dialog = None;
+                }
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.cleanup_dialog = Some(state);
+    }
+
+    fn draw_resolve_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.resolve_dialog.take() else {
+            return;
+        };
+        let key = "resolve";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui.dialog(key).title("解决冲突").children(|ui| {
+            ui.text(format!("发现 {} 个冲突条目：", state.paths.len()))
+                .text_size(12.0)
+                .text_color(color(palette.muted));
+            ui.column()
+                .w_fill()
+                .max_h(96.0)
+                .bg(color(palette.head_bg))
+                .rounded(8.0)
+                .p(8.0)
+                .gap(2.0)
+                .children(|ui| {
+                    for path in &state.paths {
+                        ui.text(path.as_str())
+                            .mono()
+                            .text_size(11.5)
+                            .text_color(color(palette.text))
+                            .truncate();
+                    }
+                });
+            ui.text("选择处理方式")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            for (choice, label) in ConflictChoice::ALL {
+                ui.radio(
+                    &mut state.choice,
+                    choice,
+                    format!("{} · {}", choice.arg(), label),
+                );
+            }
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("标记为已解决").primary().clicked() {
+                    submit = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.resolve_dialog = None;
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            if self.preview_data {
+                self.notify(NoticeKind::Info, "预览：解决冲突");
+                self.resolve_dialog = None;
+            } else {
+                ui.close_dialog(key);
+                let wc = self.current_wc().unwrap_or_default();
+                let count = state.paths.len();
+                let op = SvnOp::Resolve {
+                    wc,
+                    paths: state.paths.clone(),
+                    accept: state.choice,
+                };
+                self.resolve_dialog = Some(state);
+                if self.start_op(op, PendingKind::Resolve { count }) {
+                    self.resolve_dialog = None;
+                }
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.resolve_dialog = Some(state);
+    }
+
+    fn draw_wc_change_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.wc_change.take() else {
+            return;
+        };
+        let key = "wc_change";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui
+            .dialog(key)
+            .title("切换 / 重定位工作副本")
+            .children(|ui| {
+                ui.row().w_fill().gap(8.0).children(|ui| {
+                    ui.radio(&mut state.mode, WcChangeMode::Switch, "切换（Switch）");
+                    ui.radio(
+                        &mut state.mode,
+                        WcChangeMode::Relocate,
+                        "重定位（Relocate）",
+                    );
+                });
+                match state.mode {
+                    WcChangeMode::Switch => {
+                        ui.text(
+                            "把工作副本切换到同一仓库中的另一个分支或标签（保留本地未提交修改）。",
+                        )
+                        .text_size(11.5)
+                        .text_color(color(palette.muted));
+                        ui.text("目标地址")
+                            .text_size(11.5)
+                            .text_color(color(palette.muted));
+                        let _ = ui
+                            .text_input(&mut state.url)
+                            .w_fill()
+                            .aria_label("目标地址")
+                            .placeholder("https://svn.example.com/repos/project/branches/feature")
+                            .autofocus();
+                    }
+                    WcChangeMode::Relocate => {
+                        ui.text("仓库整体搬迁后，只修改工作副本记录的仓库根地址，不下载新内容。")
+                            .text_size(11.5)
+                            .text_color(color(palette.muted));
+                        ui.text("原地址")
+                            .text_size(11.5)
+                            .text_color(color(palette.muted));
+                        let _ = ui
+                            .text_input(&mut state.from)
+                            .w_fill()
+                            .aria_label("原地址")
+                            .placeholder("https://old.example.com/repos");
+                        ui.text("新地址")
+                            .text_size(11.5)
+                            .text_color(color(palette.muted));
+                        let _ = ui
+                            .text_input(&mut state.to)
+                            .w_fill()
+                            .aria_label("新地址")
+                            .placeholder("https://new.example.com/repos");
+                    }
+                }
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    let label = match state.mode {
+                        WcChangeMode::Switch => "执行切换",
+                        WcChangeMode::Relocate => "执行重定位",
+                    };
+                    if ui.button(label).primary().clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.wc_change = None;
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            let wc = self.current_wc().unwrap_or_default();
+            let result = match state.mode {
+                WcChangeMode::Switch => {
+                    let url = state.url.trim().to_owned();
+                    let op = SvnOp::Switch {
+                        wc: wc.clone(),
+                        url: url.clone(),
+                    };
+                    op.validate().map(|_| (op, PendingKind::Switch { url }))
+                }
+                WcChangeMode::Relocate => {
+                    let from = state.from.trim().to_owned();
+                    let to = state.to.trim().to_owned();
+                    let op = SvnOp::Relocate {
+                        wc,
+                        from,
+                        to: to.clone(),
+                    };
+                    op.validate()
+                        .map(|_| (op, PendingKind::Relocate { scope: to }))
+                }
+            };
+            match result {
+                Err(err) => {
+                    self.notify(NoticeKind::Warn, err);
+                    self.wc_change = Some(state);
+                    return;
+                }
+                Ok((op, _pending)) if self.preview_data => {
+                    self.notify(NoticeKind::Info, format!("预览：{}", op.mode_label()));
+                    self.wc_change = None;
+                }
+                Ok((op, pending)) => {
+                    ui.close_dialog(key);
+                    self.wc_change = Some(state);
+                    if self.start_op(op, pending) {
+                        self.wc_change = None;
+                    }
+                }
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.wc_change = Some(state);
+    }
+
+    fn draw_branch_tag_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.branch_tag.take() else {
+            return;
+        };
+        let key = "branch_tag";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui.dialog(key).title("创建分支 / 标签").children(|ui| {
+            ui.text("在仓库内由源地址直接复制出新分支或标签（服务器端创建提交）。")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            ui.text("源地址")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            let _ = ui
+                .text_input(&mut state.from)
+                .w_fill()
+                .aria_label("源地址")
+                .placeholder("https://svn.example.com/repos/project/trunk");
+            ui.text("目标地址")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            let _ = ui
+                .text_input(&mut state.to)
+                .w_fill()
+                .aria_label("目标地址")
+                .placeholder("https://svn.example.com/repos/project/branches/feature")
+                .autofocus();
+            ui.text("提交说明")
+                .text_size(11.5)
+                .text_color(color(palette.muted));
+            let _ = ui
+                .text_input(&mut state.message)
+                .w_fill()
+                .aria_label("分支提交说明")
+                .placeholder("创建分支/标签的说明");
+            ui.checkbox(&mut state.switch_after, "创建后切换工作副本到新地址");
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("创建").primary().clicked() {
+                    submit = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.branch_tag = None;
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            let from = state.from.trim().to_owned();
+            let to = state.to.trim().to_owned();
+            let message = state.message.trim().to_owned();
+            let op = SvnOp::BranchTag {
+                from,
+                to: to.clone(),
+                message,
+            };
+            if let Err(err) = op.validate() {
+                self.notify(NoticeKind::Warn, err);
+                self.branch_tag = Some(state);
+                return;
+            }
+            if self.preview_data {
+                self.notify(NoticeKind::Info, "预览：创建分支/标签");
+                self.branch_tag = None;
+            } else {
+                ui.close_dialog(key);
+                let switch_after = state.switch_after;
+                self.branch_tag = Some(state);
+                if self.start_op(
+                    op,
+                    PendingKind::BranchTag {
+                        url: to,
+                        switch_after,
+                    },
+                ) {
+                    self.branch_tag = None;
+                }
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.branch_tag = Some(state);
     }
 
     fn draw_credentials_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
@@ -4287,7 +5971,7 @@ impl WorkbenchApp {
                 .h(220.0)
                 .bg(color(palette.surface))
                 .border(1.0, color(palette.border))
-                .rounded(3.0)
+                .rounded(8.0)
                 .children(|ui| {
                     if state.items.is_empty() {
                         ui.container(Style::column().fill().p(10.0)).children(|ui| {
@@ -4437,7 +6121,7 @@ impl WorkbenchApp {
                 .max_h(220.0)
                 .bg(color(palette.surface))
                 .border(1.0, color(palette.border))
-                .rounded(3.0)
+                .rounded(8.0)
                 .p(8.0)
                 .gap(2.0)
                 .children(|ui| {
@@ -4506,7 +6190,7 @@ impl WorkbenchApp {
                         .max_h(110.0)
                         .bg(color(palette.surface))
                         .border(1.0, color(palette.border))
-                        .rounded(3.0)
+                        .rounded(8.0)
                         .p(8.0)
                         .gap(2.0)
                         .children(|ui| {
@@ -4555,7 +6239,7 @@ impl WorkbenchApp {
                         .max_h(110.0)
                         .bg(color(palette.surface))
                         .border(1.0, color(palette.border))
-                        .rounded(3.0)
+                        .rounded(8.0)
                         .p(8.0)
                         .gap(2.0)
                         .children(|ui| {
@@ -4629,6 +6313,14 @@ impl WorkbenchApp {
             || self.diff_view.is_some()
             || self.diff_ask.is_some()
             || self.credentials.is_some()
+            || self.update_to_rev.is_some()
+            || self.cleanup_dialog.is_some()
+            || self.resolve_dialog.is_some()
+            || self.wc_change.is_some()
+            || self.branch_tag.is_some()
+            || self.workspace_dialog.is_some()
+            || self.command_palette.is_some()
+            || self.browser_open
             || self.changes.is_empty()
         {
             return;
@@ -4669,32 +6361,53 @@ impl WorkbenchApp {
         let toast = self.toast.clone();
         ui.row()
             .w_fill()
-            .h(42.0)
-            .px(16.0)
+            .h(32.0)
+            .px(12.0)
             .gap(8.0)
             .items_center()
-            .bg(color(palette.app_bg))
+            .bg(color(palette.frame_bg))
             .children(|ui| {
                 let dot_color = toast
                     .as_ref()
                     .map_or(palette.muted, |(_, kind)| notice_color(*kind, palette));
-                ui.canvas(10.0, 10.0).paint(move |p| {
-                    p.rounded(cpui::Rect::new(0.0, 1.0, 8.0, 8.0), 4.0, color(dot_color));
+                ui.canvas(8.0, 8.0).paint(move |p| {
+                    p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, color(dot_color));
                 });
                 ui.text(&self.status_text)
-                    .text_sm()
-                    .text_color(color(palette.text))
+                    .text_size(11.5)
+                    .text_color(color(palette.muted))
                     .truncate();
                 ui.spacer();
                 if let Some((message, kind)) = &toast {
-                    ui.text(format!("● {message}"))
-                        .text_sm()
-                        .text_color(color(notice_color(*kind, palette)))
-                        .truncate();
+                    let notice_rgb = notice_color(*kind, palette);
+                    let palette_bg = palette.head_bg;
+                    ui.row()
+                        .h(22.0)
+                        .px(8.0)
+                        .gap(5.0)
+                        .items_center()
+                        .bg(color(palette_bg))
+                        .rounded(6.0)
+                        .children(|ui| {
+                            ui.icon(match kind {
+                                NoticeKind::Ok => IconName::Check,
+                                NoticeKind::Warn => IconName::Warning,
+                                NoticeKind::Error => IconName::Error,
+                                NoticeKind::Info => IconName::Info,
+                            })
+                            .size(12.0)
+                            .text_color(color(notice_rgb));
+                            ui.text(message.as_str())
+                                .text_size(11.5)
+                                .text_color(color(notice_rgb))
+                                .truncate();
+                        });
                 }
                 if ui
                     .button("取消任务")
+                    .icon(IconName::Close)
                     .outline()
+                    .small()
                     .disabled(!self.busy_hint())
                     .clicked()
                 {
@@ -4749,29 +6462,63 @@ impl App for WorkbenchApp {
         }
 
         let initial_palette = self.current_palette();
+        let any_modal = self.commit_dialog_open
+            || self.confirm.is_some()
+            || self.ask.is_some()
+            || self.checkout.is_some()
+            || self.cat.is_some()
+            || self.log_view.is_some()
+            || self.diff_view.is_some()
+            || self.diff_ask.is_some()
+            || self.credentials.is_some()
+            || self.update_to_rev.is_some()
+            || self.cleanup_dialog.is_some()
+            || self.resolve_dialog.is_some()
+            || self.wc_change.is_some()
+            || self.branch_tag.is_some()
+            || self.workspace_dialog.is_some();
+        if !any_modal
+            && self.command_palette.is_none()
+            && ui.shortcut_pressed(Shortcut::command('k'))
+        {
+            self.open_command_palette();
+        }
         ui.column()
             .fill()
-            .bg(color(initial_palette.app_bg))
+            .bg(color(initial_palette.frame_bg))
             .children(|ui| {
                 let palette = self.current_palette();
                 if let Some(action) = self.draw_top_bar(ui, &palette) {
                     self.queue_theme_action(ui, action);
                 }
-                ui.separator();
-                let browser_open = self.browser_open;
-                ui.column()
+                ui.row()
                     .w_fill()
                     .h_fill()
-                    .px(14.0)
-                    .pt(10.0)
+                    .px(10.0)
                     .pb(6.0)
-                    .gap(8.0)
+                    .gap(10.0)
                     .children(|ui| {
-                        if browser_open {
-                            self.draw_repo_browser(ui, &palette);
-                        } else {
-                            self.draw_workspace(ui, &palette);
-                        }
+                        self.draw_sidebar(ui, &palette);
+                        ui.column()
+                            .w_fill()
+                            .h_fill()
+                            .bg(color(palette.card_bg))
+                            .border(1.0, color(palette.border))
+                            .rounded(12.0)
+                            .children(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .h_fill()
+                                    .p(14.0)
+                                    .gap(10.0)
+                                    .children(|ui| {
+                                        if self.browser_open {
+                                            self.draw_repo_browser(ui, &palette);
+                                        } else {
+                                            self.draw_workspace(ui, &palette);
+                                        }
+                                    });
+                            });
                     });
                 self.draw_ask_dialog(ui);
                 self.draw_checkout_dialog(ui, &palette);
@@ -4780,6 +6527,13 @@ impl App for WorkbenchApp {
                 self.draw_log_dialog(ui);
                 self.draw_diff_dialog(ui);
                 self.draw_credentials_dialog(ui, &palette);
+                self.draw_update_to_revision_dialog(ui, &palette);
+                self.draw_cleanup_dialog(ui, &palette);
+                self.draw_resolve_dialog(ui, &palette);
+                self.draw_wc_change_dialog(ui, &palette);
+                self.draw_branch_tag_dialog(ui, &palette);
+                self.draw_workspace_dialog(ui, &palette);
+                self.draw_command_palette(ui);
                 self.draw_real_confirm_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
@@ -4927,17 +6681,17 @@ mod tests {
 
     #[test]
     fn notice_color_keeps_semantics_across_themes() {
-        let light = svnwb_core::theme::palette_for("晴空");
+        let light = svnwb_core::theme::palette_for("晴昼");
         assert_eq!(notice_color(NoticeKind::Ok, &light), light.tree.added);
         assert_eq!(notice_color(NoticeKind::Error, &light), light.tree.deleted);
-        let dark = svnwb_core::theme::palette_for("深空");
+        let dark = svnwb_core::theme::palette_for("夜航");
         assert_ne!(notice_color(NoticeKind::Ok, &dark), light.tree.added);
         assert_ne!(notice_color(NoticeKind::Error, &dark), light.tree.deleted);
     }
 
     #[test]
     fn log_colors_follow_palette() {
-        let p = svnwb_core::theme::palette_for("晴空");
+        let p = svnwb_core::theme::palette_for("晴昼");
         assert_eq!(log_color(LogKind::Cmd, &p), color(p.log.cmd));
         assert_eq!(log_color(LogKind::Warn, &p), color(p.log.warn));
     }
@@ -4959,7 +6713,7 @@ mod tests {
     #[test]
     fn font_stack_prefers_cjk_mono_then_fallbacks() {
         // options() 在无显示环境下也能构造；这里只验证配置值不依赖图形初始化。
-        let p = svnwb_core::theme::palette_for("晴空");
+        let p = svnwb_core::theme::palette_for("晴昼");
         let opts = options(cpui_theme(&p));
         assert_eq!(opts.title, "SVNWorkBench");
         assert_eq!(opts.app_id.as_deref(), Some("SVNWorkBench"));

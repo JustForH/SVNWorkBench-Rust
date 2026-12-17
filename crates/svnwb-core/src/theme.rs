@@ -1,7 +1,8 @@
-//! 主题库、派生色板与对比度计算。
+//! Winc 风格主题库与语义色板。
 //!
-//! 10 套内置皮肤与原 SVNWorkBench 保持同一份色值和同一套派生算法；JSON 自定义主题
-//! 使用同样的 8 个基础键，经 [`palette_for_spec`] 得到一整套语义色。
+//! 内置主题直接采用 Winc 的四套配色（晴昼 / 宣纸 / 夜航 / 远山）的原始令牌：
+//! 窗框（frame）与卡片（card）分层、弹层（popup）、细分割线、克制的强调色与
+//! 语义状态色。JSON 自定义主题仍使用 8 个基础色键，经同一套派生规则生成完整色板。
 
 use std::fmt;
 
@@ -136,17 +137,7 @@ pub fn ensure_contrast(color: Rgb, bg: Rgb, minimum: f64) -> Rgb {
     target
 }
 
-fn tint_for_text(panel: Rgb, accent: Rgb, text: Rgb, amount: f64, minimum: f64) -> Rgb {
-    for step in (1..=10).rev() {
-        let candidate = panel.mix(accent, amount * f64::from(step) / 10.0);
-        if contrast_ratio(candidate, text) >= minimum {
-            return candidate;
-        }
-    }
-    panel
-}
-
-/// 一套主题的 8 个基础键（内置皮肤与 JSON 自定义主题共用）。
+/// 一套主题的 8 个基础键（内置皮肤摘要与 JSON 自定义主题共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeSpec {
     pub name: String,
@@ -160,7 +151,7 @@ pub struct ThemeSpec {
     pub border: Rgb,
 }
 
-/// 内置皮肤（8 个基础键的原始文本）。
+/// 内置主题摘要（完整 Winc 令牌见 [`WincTokens`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinTheme {
     pub name: &'static str,
@@ -195,147 +186,202 @@ impl BuiltinTheme {
     }
 }
 
-/// 默认皮肤名。
-pub const THEME_DEFAULT: &str = "晴空";
+/// 默认皮肤名（Winc 晴昼）。
+pub const THEME_DEFAULT: &str = "晴昼";
 
-/// 固定顺序（菜单与测试依赖它，不随 HashMap 顺序变化）。
-pub const THEME_ORDER: [&str; 10] = [
-    "青野", "晴空", "深空", "暖阳", "素纸", "极光", "原木", "青竹", "雾灰", "暗金",
-];
+/// 固定顺序：两浅（晴昼、宣纸）两深（夜航、远山）。
+pub const THEME_ORDER: [&str; 4] = ["晴昼", "宣纸", "夜航", "远山"];
 
-/// 10 套内置皮肤，色值与原 SVNWorkBench 完全一致。
-pub const BUILTIN_THEMES: [BuiltinTheme; 10] = [
+/// 4 套 Winc 内置主题摘要。
+pub const BUILTIN_THEMES: [BuiltinTheme; 4] = [
     BuiltinTheme {
-        name: "青野",
-        bg: "#EDEDED",
-        panel: "#F7F7F7",
-        primary: "#07C160",
-        primary_active: "#06AD56",
-        accent: "#10AEFF",
-        text: "#191919",
-        text_dim: "#888888",
-        border: "#D6D6D6",
+        name: "晴昼",
+        bg: "#E9EBEF",
+        panel: "#FBFBFC",
+        primary: "#2B66D2",
+        primary_active: "#2354B0",
+        accent: "#2B66D2",
+        text: "#24272E",
+        text_dim: "#5C6370",
+        border: "#DFE2E7",
     },
     BuiltinTheme {
-        name: "晴空",
-        bg: "#F2F6FA",
-        panel: "#FFFFFF",
-        primary: "#0099FF",
-        primary_active: "#0088E6",
-        accent: "#12B7F5",
-        text: "#000000",
-        text_dim: "#666666",
-        border: "#D6E4F0",
+        name: "宣纸",
+        bg: "#EAE6DE",
+        panel: "#F7F4EE",
+        primary: "#2A62C8",
+        primary_active: "#2250A4",
+        accent: "#2A62C8",
+        text: "#2A2824",
+        text_dim: "#5F5A52",
+        border: "#E0DCD3",
     },
     BuiltinTheme {
-        name: "深空",
-        bg: "#1C1C1E",
-        panel: "#2C2C2E",
-        primary: "#5E5CE6",
-        primary_active: "#4B49CC",
-        accent: "#32D74B",
-        text: "#F2F2F7",
-        text_dim: "#8E8E93",
-        border: "#38383A",
+        name: "夜航",
+        bg: "#15171C",
+        panel: "#1B1E24",
+        primary: "#3D6FC4",
+        primary_active: "#3360AE",
+        accent: "#78AEF2",
+        text: "#D4D8DF",
+        text_dim: "#959CA8",
+        border: "#2A2E36",
     },
     BuiltinTheme {
-        name: "暖阳",
-        bg: "#FDF6E3",
-        panel: "#EEE8D5",
-        primary: "#268BD2",
-        primary_active: "#1E6EA8",
-        accent: "#2AA198",
-        text: "#657B83",
-        text_dim: "#93A1A1",
-        border: "#E4D8B0",
-    },
-    BuiltinTheme {
-        name: "素纸",
-        bg: "#FFFFFF",
-        panel: "#F7F7F5",
-        primary: "#2383E2",
-        primary_active: "#1B6DBF",
-        accent: "#0F7B6C",
-        text: "#37352F",
-        text_dim: "#9B9A97",
-        border: "#E9E9E7",
-    },
-    BuiltinTheme {
-        name: "极光",
-        bg: "#0F172A",
-        panel: "#1E293B",
-        primary: "#38BDF8",
-        primary_active: "#0EA5E9",
-        accent: "#818CF8",
-        text: "#F8FAFC",
-        text_dim: "#94A3B8",
-        border: "#334155",
-    },
-    BuiltinTheme {
-        name: "原木",
-        bg: "#FDFCF8",
-        panel: "#FFFFFF",
-        primary: "#D97757",
-        primary_active: "#C4643F",
-        accent: "#5F7A61",
-        text: "#333333",
-        text_dim: "#777777",
-        border: "#E8E4D9",
-    },
-    BuiltinTheme {
-        name: "青竹",
-        bg: "#C7EDCC",
-        panel: "#E5F4E8",
-        primary: "#3F8F51",
-        primary_active: "#327342",
-        accent: "#256B3A",
-        text: "#1A331E",
-        text_dim: "#4A6A52",
-        border: "#A8D8B0",
-    },
-    BuiltinTheme {
-        name: "雾灰",
-        bg: "#F0F4F8",
-        panel: "#FFFFFF",
-        primary: "#7F9EB2",
-        primary_active: "#6A8B9E",
-        accent: "#9CA8B8",
-        text: "#2C3A47",
-        text_dim: "#7A8997",
-        border: "#D6E0E8",
-    },
-    BuiltinTheme {
-        name: "暗金",
-        bg: "#121212",
-        panel: "#1E1E1E",
-        primary: "#D4AF37",
-        primary_active: "#B5952F",
-        accent: "#F3E5AB",
-        text: "#E0E0E0",
-        text_dim: "#888888",
-        border: "#2C2C2C",
+        name: "远山",
+        bg: "#1E2127",
+        panel: "#252930",
+        primary: "#4472C2",
+        primary_active: "#3A62AC",
+        accent: "#7DB2F2",
+        text: "#CED3DB",
+        text_dim: "#99A0AC",
+        border: "#313640",
     },
 ];
 
-/// 按名称查内置皮肤。
+/// 按名称查找内置主题。
 pub fn builtin_theme(name: &str) -> Option<&'static BuiltinTheme> {
     BUILTIN_THEMES.iter().find(|theme| theme.name == name)
 }
 
-/// 缺失/未知的内置皮肤名回退“晴空”。
-pub fn normalize_theme(name: Option<&str>) -> &'static str {
-    let trimmed = name.unwrap_or("").trim();
-    builtin_theme(trimmed).map_or(THEME_DEFAULT, |theme| theme.name)
-}
-
-/// 内置皮肤的 [`ThemeSpec`]；未知名称回退“晴空”。
+/// 按名称取内置摘要；未知名称回退默认主题。
 pub fn builtin_spec(name: &str) -> ThemeSpec {
-    builtin_theme(name)
-        .unwrap_or_else(|| builtin_theme(THEME_DEFAULT).expect("default theme exists"))
-        .spec()
+    builtin_theme(name).unwrap_or(&BUILTIN_THEMES[0]).spec()
 }
 
-/// 状态语义色（修改蓝 / 新增绿 / 删除红 / 冲突橙 / 灰）。
+/// 旧版内置主题名到 Winc 主题名的迁移映射（配置升级用）。
+pub fn migrate_legacy_theme_name(name: &str) -> Option<&'static str> {
+    match name {
+        "晴空" | "青野" | "暖阳" | "青竹" => Some("晴昼"),
+        "素纸" | "原木" => Some("宣纸"),
+        "深空" | "极光" => Some("夜航"),
+        "雾灰" | "暗金" => Some("远山"),
+        _ => None,
+    }
+}
+
+/// Winc 主题原始令牌。
+#[derive(Debug, Clone, Copy)]
+struct WincTokens {
+    dark: bool,
+    frame: Rgb,
+    card: Rgb,
+    popup: Rgb,
+    text: Rgb,
+    muted: Rgb,
+    dim: Rgb,
+    accent: Rgb,
+    accent_fill: Rgb,
+    selection: Rgb,
+    error: Rgb,
+    warning: Rgb,
+    /// 修改、新增、删除、冲突、未跟踪/忽略（与 Winc 的 Git 状态色一致）。
+    git: [Rgb; 5],
+}
+
+const fn hex(value: u32) -> Rgb {
+    Rgb::new((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+const WINC_DAY: WincTokens = WincTokens {
+    dark: false,
+    frame: hex(0xE9EBEF),
+    card: hex(0xFBFBFC),
+    popup: hex(0xFFFFFF),
+    text: hex(0x24272E),
+    muted: hex(0x5C6370),
+    dim: hex(0x9AA0AB),
+    accent: hex(0x2B66D2),
+    accent_fill: hex(0x2B66D2),
+    selection: hex(0xC9DCFA),
+    error: hex(0xC2373A),
+    warning: hex(0x9A6200),
+    git: [
+        hex(0x2B66D2),
+        hex(0x16805F),
+        hex(0xC4432F),
+        hex(0xA43F98),
+        hex(0x16805F),
+    ],
+};
+
+const WINC_PAPER: WincTokens = WincTokens {
+    dark: false,
+    frame: hex(0xEAE6DE),
+    card: hex(0xF7F4EE),
+    popup: hex(0xFCFAF6),
+    text: hex(0x2A2824),
+    muted: hex(0x5F5A52),
+    dim: hex(0x9C968C),
+    accent: hex(0x2A62C8),
+    accent_fill: hex(0x2A62C8),
+    selection: hex(0xD6E0EE),
+    error: hex(0xBB3434),
+    warning: hex(0x935C00),
+    git: [
+        hex(0x2A62C8),
+        hex(0x157A5A),
+        hex(0xBC402C),
+        hex(0x9D3B92),
+        hex(0x157A5A),
+    ],
+};
+
+const WINC_NIGHT: WincTokens = WincTokens {
+    dark: true,
+    frame: hex(0x15171C),
+    card: hex(0x1B1E24),
+    popup: hex(0x23272E),
+    text: hex(0xD4D8DF),
+    muted: hex(0x959CA8),
+    dim: hex(0x656C78),
+    accent: hex(0x78AEF2),
+    accent_fill: hex(0x3D6FC4),
+    selection: hex(0x2C4468),
+    error: hex(0xF07F7F),
+    warning: hex(0xE2BA6A),
+    git: [
+        hex(0x72A7EC),
+        hex(0x5FBFA0),
+        hex(0xEB7F6C),
+        hex(0xD898E0),
+        hex(0x5FBFA0),
+    ],
+};
+
+const WINC_SLATE: WincTokens = WincTokens {
+    dark: true,
+    frame: hex(0x1E2127),
+    card: hex(0x252930),
+    popup: hex(0x2C3038),
+    text: hex(0xCED3DB),
+    muted: hex(0x99A0AC),
+    dim: hex(0x6C7380),
+    accent: hex(0x7DB2F2),
+    accent_fill: hex(0x4472C2),
+    selection: hex(0x35496B),
+    error: hex(0xF08585),
+    warning: hex(0xE2BD70),
+    git: [
+        hex(0x78ABEC),
+        hex(0x66C2A5),
+        hex(0xEC8573),
+        hex(0xDA9DE2),
+        hex(0x66C2A5),
+    ],
+};
+
+fn winc_tokens_for(name: &str) -> &'static WincTokens {
+    match name {
+        "宣纸" => &WINC_PAPER,
+        "夜航" => &WINC_NIGHT,
+        "远山" => &WINC_SLATE,
+        _ => &WINC_DAY,
+    }
+}
+
+/// 树/列表行的语义背景（悬停/选中之外的状态底色）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeColors {
     pub modified: Rgb,
@@ -345,7 +391,7 @@ pub struct TreeColors {
     pub gray: Rgb,
 }
 
-/// 状态行浅底色。
+/// 状态语义底色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeBackgrounds {
     pub modified: Rgb,
@@ -355,7 +401,7 @@ pub struct TreeBackgrounds {
     pub gray: Rgb,
 }
 
-/// 运行日志各标签的前景色。
+/// 运行日志语义色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogColors {
     pub cmd: Rgb,
@@ -365,110 +411,263 @@ pub struct LogColors {
     pub info: Rgb,
 }
 
-/// 由 8 个基础键推导出的完整语义色板。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 差异视图配色（Winc 的 DiffShade：新增绿 / 删除中性灰 / hunk 蓝）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffColors {
+    pub added_bg: Rgb,
+    pub deleted_bg: Rgb,
+    pub added_fg: Rgb,
+    pub deleted_fg: Rgb,
+    pub hunk_fg: Rgb,
+    pub meta_fg: Rgb,
+    pub header_fg: Rgb,
+}
+
+/// 一套完整语义色板。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    /// 窗框背景（卡片间隙、顶栏、状态栏）。
+    pub frame_bg: Rgb,
+    /// 卡片/主内容底色。
+    pub card_bg: Rgb,
+    /// 浮层/弹窗/菜单底色。
+    pub popup_bg: Rgb,
+    /// 与 `frame_bg` 同值，兼容旧调用点。
     pub app_bg: Rgb,
+    /// 与 `card_bg` 同值，兼容旧调用点。
     pub surface: Rgb,
     pub border: Rgb,
+    pub border_strong: Rgb,
     pub text: Rgb,
     pub muted: Rgb,
+    pub dim: Rgb,
     pub accent: Rgb,
     pub accent_hover: Rgb,
     pub accent_alt: Rgb,
     pub accent_dim: Rgb,
+    pub accent_fill: Rgb,
+    pub accent_fill_hover: Rgb,
+    pub accent_fill_active: Rgb,
+    pub on_accent: Rgb,
+    pub on_accent_disabled: Rgb,
     pub hover_bg: Rgb,
     pub pressed_bg: Rgb,
+    pub up_hover_bg: Rgb,
+    pub up_cur_bg: Rgb,
+    pub selected_unfocused: Rgb,
     pub head_bg: Rgb,
     pub tab_bg: Rgb,
     pub tab_hover_bg: Rgb,
     pub scroll_bg: Rgb,
     pub scroll_hover_bg: Rgb,
     pub disabled_fg: Rgb,
-    pub up_hover_bg: Rgb,
-    pub up_cur_bg: Rgb,
-    pub on_accent: Rgb,
-    pub on_accent_disabled: Rgb,
+    pub success: Rgb,
+    pub warning: Rgb,
+    pub danger: Rgb,
+    pub error: Rgb,
+    pub folder: Rgb,
+    pub selection: Rgb,
     pub log: LogColors,
     pub tree: TreeColors,
     pub tree_bg: TreeBackgrounds,
+    pub diff: DiffColors,
 }
 
-/// 按 8 个基础键计算整套语义色板。
-pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
-    let (bg, panel) = (spec.bg, spec.panel);
-    let text = spec.text;
-    let muted = spec.text_dim;
-    let accent = spec.primary;
-    let accent_active = spec.primary_active;
-    let accent_alt = spec.accent;
+struct PaletteSeed {
+    dark: bool,
+    frame: Rgb,
+    card: Rgb,
+    popup: Rgb,
+    text: Rgb,
+    muted: Rgb,
+    dim: Rgb,
+    accent: Rgb,
+    accent_fill: Rgb,
+    accent_fill_hover: Rgb,
+    accent_fill_active: Rgb,
+    selection: Rgb,
+    error: Rgb,
+    warning: Rgb,
+    git: [Rgb; 5],
+    border: Rgb,
+    accent_alt: Rgb,
+}
 
-    // 状态色保持语义，只按面板明暗调对比度；深色皮肤下自动提亮。
-    let status_mod = ensure_contrast(Rgb::new(0x1d, 0x4e, 0xd8), panel, 3.5);
-    let status_add = ensure_contrast(Rgb::new(0x15, 0x80, 0x3d), panel, 3.5);
-    let status_del = ensure_contrast(Rgb::new(0xdc, 0x26, 0x26), panel, 3.5);
-    let status_conf = ensure_contrast(Rgb::new(0xb4, 0x53, 0x09), panel, 3.5);
-    let status_gray = ensure_contrast(muted, panel, 3.0);
-
-    let dark = is_dark(panel);
-    let tint = if dark { 0.28 } else { 0.18 };
-    let tree_bg = TreeBackgrounds {
-        modified: panel.mix(status_mod, tint),
-        added: panel.mix(status_add, tint),
-        deleted: panel.mix(status_del, tint),
-        conflicted: panel.mix(status_conf, tint),
-        gray: panel.mix(status_gray, if dark { 0.18 } else { 0.10 }),
-    };
-    // 当前行用固定的“选中蓝”，不跟皮肤主色走，避免与新增（绿）/修改（蓝）撞色。
-    let cur_amount = if dark { 0.55 } else { 0.45 };
-    let accent_dim = accent.mix(bg, 0.55);
-    let on_accent = accent.readable_on();
-
-    Palette {
+fn build_palette(seed: PaletteSeed) -> Palette {
+    let PaletteSeed {
         dark,
-        app_bg: bg,
-        surface: panel,
-        border: spec.border,
+        frame,
+        card,
+        popup,
         text,
         muted,
+        dim,
         accent,
-        accent_hover: accent_active,
+        accent_fill,
+        accent_fill_hover,
+        accent_fill_active,
+        selection,
+        error,
+        warning,
+        git,
+        border,
         accent_alt,
-        accent_dim,
-        hover_bg: panel.mix(text, 0.06),
-        pressed_bg: panel.mix(text, 0.14),
-        head_bg: panel.mix(text, 0.05),
-        tab_bg: bg.mix(spec.border, 0.50),
-        tab_hover_bg: bg.mix(text, 0.08),
-        scroll_bg: spec.border.mix(muted, 0.35),
-        scroll_hover_bg: muted,
-        disabled_fg: muted.mix(bg, 0.45),
-        up_hover_bg: panel.mix(accent, 0.10),
-        up_cur_bg: tint_for_text(panel, Rgb::new(0x3b, 0x82, 0xf6), text, cur_amount, 2.2),
+    } = seed;
+    let ink = if dark { WHITE } else { BLACK };
+    let mix_amt = |light: f64, dark_amt: f64| if dark { dark_amt } else { light };
+    let selected_bg = card.mix(accent_fill, mix_amt(0.16, 0.32));
+    let selected_unfocused = card.mix(accent_fill, mix_amt(0.08, 0.18));
+    let hover_bg = card.mix(ink, mix_amt(0.045, 0.05));
+    let pressed_bg = card.mix(ink, mix_amt(0.10, 0.11));
+    let head_bg = card.mix(ink, mix_amt(0.035, 0.04));
+    let border_strong = card.mix(ink, mix_amt(0.18, 0.20));
+    let on_accent = if contrast_ratio(WHITE, accent_fill) >= 3.0 {
+        WHITE
+    } else {
+        accent_fill.readable_on()
+    };
+    let deleted_diff = if dark { hex(0x9DA1A8) } else { hex(0x70737D) };
+    let added_bg = card.mix(git[1], mix_amt(0.14, 0.20));
+    let deleted_bg = card.mix(ink, mix_amt(0.065, 0.075));
+    let tree_bg = TreeBackgrounds {
+        modified: card.mix(git[0], mix_amt(0.10, 0.16)),
+        added: card.mix(git[1], mix_amt(0.10, 0.16)),
+        deleted: card.mix(git[2], mix_amt(0.10, 0.16)),
+        conflicted: card.mix(git[3], mix_amt(0.10, 0.16)),
+        gray: card.mix(ink, mix_amt(0.035, 0.04)),
+    };
+    Palette {
+        dark,
+        frame_bg: frame,
+        card_bg: card,
+        popup_bg: popup,
+        app_bg: frame,
+        surface: card,
+        border,
+        border_strong,
+        text,
+        muted,
+        dim,
+        accent,
+        accent_hover: accent_fill_hover,
+        accent_alt,
+        accent_dim: accent.mix(card, 0.55),
+        accent_fill,
+        accent_fill_hover,
+        accent_fill_active,
         on_accent,
-        on_accent_disabled: on_accent.mix(accent_dim, 0.35),
+        on_accent_disabled: on_accent.mix(accent_fill.mix(card, 0.35), 0.35),
+        hover_bg,
+        pressed_bg,
+        up_hover_bg: hover_bg,
+        up_cur_bg: selected_bg,
+        selected_unfocused,
+        head_bg,
+        tab_bg: card.mix(frame, 0.55),
+        tab_hover_bg: card.mix(text, 0.06),
+        scroll_bg: card.mix(ink, 0.16),
+        scroll_hover_bg: card.mix(ink, 0.32),
+        disabled_fg: card.mix(muted, 0.55),
+        success: git[1],
+        warning,
+        danger: error,
+        error,
+        folder: muted.mix(accent, 0.12),
+        selection,
         log: LogColors {
-            cmd: ensure_contrast(accent, panel, 3.5),
-            ok: status_add,
-            err: status_del,
-            warn: status_conf,
-            info: ensure_contrast(accent_alt, panel, 3.0),
+            cmd: accent,
+            ok: git[1],
+            err: error,
+            warn: warning,
+            info: accent_alt,
         },
         tree: TreeColors {
-            modified: status_mod,
-            added: status_add,
-            deleted: status_del,
-            conflicted: status_conf,
-            gray: status_gray,
+            modified: git[0],
+            added: git[1],
+            deleted: git[2],
+            conflicted: git[3],
+            gray: muted,
         },
         tree_bg,
+        diff: DiffColors {
+            added_bg,
+            deleted_bg,
+            added_fg: ensure_contrast(git[1], added_bg, 4.0),
+            deleted_fg: ensure_contrast(deleted_diff, deleted_bg, 4.0),
+            hunk_fg: ensure_contrast(accent, card, 3.5),
+            meta_fg: muted,
+            header_fg: muted,
+        },
     }
 }
 
-/// 按名称计算内置皮肤的色板；未知名称回退“晴空”。
+fn palette_for_winc(name: &str) -> Palette {
+    let t = winc_tokens_for(name);
+    let ink = if t.dark { WHITE } else { BLACK };
+    let border = t.card.mix(ink, if t.dark { 0.07 } else { 0.09 });
+    let hover = t.accent_fill.mix(WHITE, 0.10);
+    let active = t.accent_fill.mix(BLACK, 0.12);
+    build_palette(PaletteSeed {
+        dark: t.dark,
+        frame: t.frame,
+        card: t.card,
+        popup: t.popup,
+        text: t.text,
+        muted: t.muted,
+        dim: t.dim,
+        accent: t.accent,
+        accent_fill: t.accent_fill,
+        accent_fill_hover: hover,
+        accent_fill_active: active,
+        selection: t.selection,
+        error: t.error,
+        warning: t.warning,
+        git: t.git,
+        border,
+        accent_alt: t.accent,
+    })
+}
+
+/// 按名称计算内置 Winc 主题色板；未知名称回退默认“晴昼”。
 pub fn palette_for(name: &str) -> Palette {
-    palette_for_spec(&builtin_spec(name))
+    let canonical = builtin_theme(name)
+        .map(|theme| theme.name)
+        .unwrap_or(THEME_DEFAULT);
+    palette_for_winc(canonical)
+}
+
+/// 按 8 个基础键为 JSON 自定义主题派生完整 Winc 风格色板。
+pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
+    let dark = is_dark(spec.panel);
+    let panel = spec.panel;
+    let frame = spec.bg;
+    let status_mod = ensure_contrast(Rgb::new(0x2b, 0x66, 0xd2), panel, 3.5);
+    let status_add = ensure_contrast(Rgb::new(0x16, 0x80, 0x5f), panel, 3.5);
+    let status_del = ensure_contrast(Rgb::new(0xc4, 0x43, 0x2f), panel, 3.5);
+    let status_conf = ensure_contrast(Rgb::new(0xa4, 0x3f, 0x98), panel, 3.5);
+    let warning = ensure_contrast(Rgb::new(0x9a, 0x62, 0x00), panel, 3.0);
+    let error = ensure_contrast(spec.primary, panel, 3.0);
+    let dim = spec.text_dim.mix(panel, 0.25);
+    build_palette(PaletteSeed {
+        dark,
+        frame,
+        card: panel,
+        popup: panel,
+        text: spec.text,
+        muted: spec.text_dim,
+        dim,
+        accent: spec.primary,
+        accent_fill: spec.primary,
+        accent_fill_hover: spec.primary_active,
+        accent_fill_active: spec.primary_active.mix(BLACK, 0.08),
+        selection: panel.mix(spec.primary, if dark { 0.32 } else { 0.18 }),
+        error,
+        warning,
+        git: [status_mod, status_add, status_del, status_conf, status_add],
+        border: spec.border,
+        accent_alt: spec.accent,
+    })
 }
 
 #[cfg(test)]
@@ -476,11 +675,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_library_has_ten_themes_in_fixed_order() {
-        assert_eq!(BUILTIN_THEMES.len(), 10);
+    fn theme_library_is_winc_four_themes_in_fixed_order() {
+        assert_eq!(BUILTIN_THEMES.len(), 4);
         let names: Vec<&str> = BUILTIN_THEMES.iter().map(|t| t.name).collect();
         assert_eq!(names, THEME_ORDER);
-        assert_eq!(THEME_DEFAULT, "晴空");
+        assert_eq!(THEME_DEFAULT, "晴昼");
+        assert_eq!(THEME_ORDER, ["晴昼", "宣纸", "夜航", "远山"]);
     }
 
     #[test]
@@ -504,105 +704,125 @@ mod tests {
     }
 
     #[test]
-    fn builtin_spot_colors_match_original() {
-        let expected = [
-            ("青野", "#EDEDED", "#07C160"),
-            ("晴空", "#F2F6FA", "#0099FF"),
-            ("深空", "#1C1C1E", "#5E5CE6"),
-            ("暖阳", "#FDF6E3", "#268BD2"),
-            ("素纸", "#FFFFFF", "#2383E2"),
-            ("极光", "#0F172A", "#38BDF8"),
-            ("原木", "#FDFCF8", "#D97757"),
-            ("青竹", "#C7EDCC", "#3F8F51"),
-            ("雾灰", "#F0F4F8", "#7F9EB2"),
-            ("暗金", "#121212", "#D4AF37"),
-        ];
-        for (name, bg, primary) in expected {
-            let theme = builtin_theme(name).expect(name);
-            assert_eq!(theme.bg, bg, "{name}");
-            assert_eq!(theme.primary, primary, "{name}");
-        }
+    fn winc_token_colors_match_reference() {
+        let day = palette_for("晴昼");
+        assert_eq!(day.frame_bg.to_hex(), "#e9ebef");
+        assert_eq!(day.card_bg.to_hex(), "#fbfbfc");
+        assert_eq!(day.popup_bg.to_hex(), "#ffffff");
+        assert_eq!(day.accent.to_hex(), "#2b66d2");
+        assert_eq!(day.selection.to_hex(), "#c9dcfa");
+        assert!(!day.dark);
+
+        let paper = palette_for("宣纸");
+        assert_eq!(paper.frame_bg.to_hex(), "#eae6de");
+        assert_eq!(paper.card_bg.to_hex(), "#f7f4ee");
+        assert_eq!(paper.accent.to_hex(), "#2a62c8");
+        assert!(!paper.dark);
+
+        let night = palette_for("夜航");
+        assert_eq!(night.frame_bg.to_hex(), "#15171c");
+        assert_eq!(night.card_bg.to_hex(), "#1b1e24");
+        assert_eq!(night.popup_bg.to_hex(), "#23272e");
+        assert_eq!(night.accent.to_hex(), "#78aef2");
+        assert!(night.dark);
+
+        let slate = palette_for("远山");
+        assert_eq!(slate.frame_bg.to_hex(), "#1e2127");
+        assert_eq!(slate.card_bg.to_hex(), "#252930");
+        assert_eq!(slate.accent.to_hex(), "#7db2f2");
+        assert!(slate.dark);
     }
 
     #[test]
-    fn normalize_theme_falls_back_to_default() {
-        assert_eq!(normalize_theme(None), "晴空");
-        assert_eq!(normalize_theme(Some("")), "晴空");
-        assert_eq!(normalize_theme(Some("火星")), "晴空");
-        assert_eq!(normalize_theme(Some(" 深空 ")), "深空");
+    fn unknown_theme_and_legacy_names_are_migrated_or_fallback() {
+        assert_eq!(palette_for("不存在"), palette_for("晴昼"));
+        assert_eq!(migrate_legacy_theme_name("晴空"), Some("晴昼"));
+        assert_eq!(migrate_legacy_theme_name("深空"), Some("夜航"));
+        assert_eq!(migrate_legacy_theme_name("素纸"), Some("宣纸"));
+        assert_eq!(migrate_legacy_theme_name("暗金"), Some("远山"));
+        assert_eq!(migrate_legacy_theme_name("樱雾"), None);
+        assert_eq!(builtin_spec("不存在").name, "晴昼");
     }
 
     #[test]
-    fn clear_sky_palette_matches_original() {
-        let p = palette_for("晴空");
-        assert!(!p.dark);
-        assert_eq!(p.app_bg.to_hex(), "#f2f6fa");
-        assert_eq!(p.surface.to_hex(), "#ffffff");
-        assert_eq!(p.accent.to_hex(), "#0099ff");
-        assert_eq!(p.accent_hover.to_hex(), "#0088e6");
-        assert_eq!(p.accent_alt.to_hex(), "#12b7f5");
-        assert_eq!(p.border.to_hex(), "#d6e4f0");
-        assert_eq!(p.text.to_hex(), "#000000");
-        assert_eq!(p.muted.to_hex(), "#666666");
-        assert_eq!(p.on_accent.to_hex(), "#ffffff");
-        assert_eq!(p.tree.modified.to_hex(), "#1d4ed8");
-        assert_eq!(p.tree.added.to_hex(), "#15803d");
-        assert_eq!(p.tree.deleted.to_hex(), "#dc2626");
-        assert_eq!(p.tree.conflicted.to_hex(), "#b45309");
-        assert_eq!(p.tree.gray.to_hex(), "#666666");
-    }
-
-    #[test]
-    fn all_builtin_palettes_meet_contrast_contracts() {
+    fn all_winc_palettes_meet_contrast_contracts() {
         for name in THEME_ORDER {
             let p = palette_for(name);
             assert!(
-                contrast_ratio(p.text, p.surface) >= 3.5,
-                "{name}: text/surface"
+                contrast_ratio(p.text, p.card_bg) >= 7.0,
+                "{name} 正文对比度不足"
             );
             assert!(
-                contrast_ratio(p.on_accent, p.accent) >= 2.8,
-                "{name}: on_accent/accent"
+                contrast_ratio(p.muted, p.card_bg) >= 4.0,
+                "{name} 次要文字对比度不足"
             );
             assert!(
-                contrast_ratio(p.up_cur_bg, p.text) >= 2.2,
-                "{name}: up_cur_bg/text"
+                contrast_ratio(p.on_accent, p.accent_fill) >= 3.5,
+                "{name} 主按钮文字对比度不足"
             );
-            for (key, color) in [
+            assert!(
+                contrast_ratio(p.up_cur_bg, p.text) >= 4.0,
+                "{name} 选中行正文对比度不足"
+            );
+            for (label, color) in [
                 ("modified", p.tree.modified),
                 ("added", p.tree.added),
                 ("deleted", p.tree.deleted),
                 ("conflicted", p.tree.conflicted),
             ] {
                 assert!(
-                    contrast_ratio(color, p.surface) >= 3.49,
-                    "{name}: {key} on surface"
+                    contrast_ratio(color, p.card_bg) >= 3.5,
+                    "{name} {label} 对比度不足"
                 );
             }
         }
     }
 
     #[test]
-    fn deep_space_lifts_status_colors_for_dark_panel() {
-        let p = palette_for("深空");
-        assert!(p.dark);
-        assert_ne!(p.tree.modified.to_hex(), "#1d4ed8");
-        assert_ne!(p.tree.added.to_hex(), "#15803d");
-        assert!(contrast_ratio(p.tree.added, p.surface) >= 3.49);
+    fn dark_themes_use_separate_frame_and_card() {
+        for name in ["夜航", "远山"] {
+            let p = palette_for(name);
+            assert!(p.dark);
+            assert_ne!(p.frame_bg, p.card_bg);
+            assert_ne!(p.popup_bg, p.card_bg);
+        }
+        let day = palette_for("晴昼");
+        assert_ne!(day.frame_bg, day.card_bg);
     }
 
     #[test]
-    fn color_mix_and_contrast_follow_python_reference() {
+    fn color_mix_and_contrast_helpers_work() {
+        assert_eq!(Rgb::from_hex("#fff"), Some(Rgb::new(255, 255, 255)));
+        assert_eq!(Rgb::from_hex("123456").unwrap().to_hex(), "#123456");
         assert_eq!(
-            Rgb::from_hex("#000000")
-                .unwrap()
-                .mix(Rgb::from_hex("#ffffff").unwrap(), 0.5)
-                .to_hex(),
-            "#808080"
+            Rgb::new(0, 0, 0).mix(Rgb::new(255, 255, 255), 0.5),
+            Rgb::new(128, 128, 128)
         );
-        assert!((contrast_ratio(Rgb::new(0, 0, 0), Rgb::new(255, 255, 255)) - 21.0).abs() < 1e-6);
-        assert_eq!(Rgb::new(0x12, 0x34, 0x56).to_hex(), "#123456");
-        assert_eq!(Rgb::from_hex("#ABC").unwrap().to_hex(), "#aabbcc");
-        assert_eq!(Rgb::from_hex("nope"), None);
+        assert!(contrast_ratio(WHITE, BLACK) > 20.0);
+        assert!(contrast_ratio(ensure_contrast(BLACK, BLACK, 4.5), BLACK) >= 4.5);
+    }
+
+    #[test]
+    fn custom_spec_palette_derives_accent_and_status() {
+        let spec = ThemeSpec {
+            name: "樱雾".into(),
+            bg: Rgb::from_hex("#FBF4F6").unwrap(),
+            panel: Rgb::from_hex("#FFFFFF").unwrap(),
+            primary: Rgb::from_hex("#D6557A").unwrap(),
+            primary_active: Rgb::from_hex("#B94466").unwrap(),
+            accent: Rgb::from_hex("#7C6FD6").unwrap(),
+            text: Rgb::from_hex("#2B1B22").unwrap(),
+            text_dim: Rgb::from_hex("#8A7079").unwrap(),
+            border: Rgb::from_hex("#EAD5DC").unwrap(),
+        };
+        let p = palette_for_spec(&spec);
+        assert!(!p.dark);
+        assert_eq!(p.accent, spec.primary);
+        assert_eq!(p.accent_alt, spec.accent);
+        assert_eq!(p.accent_fill, spec.primary);
+        assert_eq!(p.accent_fill_hover, spec.primary_active);
+        assert_eq!(p.popup_bg, spec.panel);
+        assert_eq!(p.app_bg, spec.bg);
+        assert!(contrast_ratio(p.tree.added, p.surface) >= 3.49);
     }
 }

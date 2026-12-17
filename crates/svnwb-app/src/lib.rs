@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod browser;
+pub mod icons;
 pub mod sample;
 pub mod theme;
 pub mod theme_registry;

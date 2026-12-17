@@ -3,6 +3,7 @@
 //! 状态机在 `svnwb_core::change_list`；这里只负责绘制和把一次点击/悬停/右键翻译成
 //! [`ChangeListFrame`]，由应用层应用到状态机。
 
+use crate::icons::status_icon;
 use cpui::accesskit::Role;
 use cpui::{Font, FontWeight, Rect, Response, Sizing, Ui};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
@@ -75,25 +76,24 @@ fn fit_text(p: &cpui::Painter<'_>, font: Font, text: &str, max_width: f32) -> St
     out
 }
 
-fn draw_checkbox(p: &mut cpui::Painter<'_>, checked: bool, color: Rgb, row_bg: Rgb) {
+fn draw_checkbox(p: &mut cpui::Painter<'_>, checked: bool, palette: &Palette, row_bg: Rgb) {
     let x = CHECK_X;
     let y = (ROW_HEIGHT - CHECK_BOX) / 2.0;
-    let fg = cpui::Color::hex(color.hex_u32());
-    let bg = cpui::Color::hex(row_bg.hex_u32());
     let box_rect = Rect::new(x, y, CHECK_BOX, CHECK_BOX);
+    let bg = cpui::Color::hex(row_bg.hex_u32());
 
     if checked {
-        p.rounded(box_rect, 3.0, fg);
-        let tick = cpui::Color::hex(color.readable_on().hex_u32());
-        p.line((x + 3.6, y + 8.2), (x + 6.8, y + 11.4), 2.0, tick);
-        p.line((x + 6.8, y + 11.4), (x + 12.4, y + 4.8), 2.0, tick);
+        let fg = cpui::Color::hex(palette.accent_fill.hex_u32());
+        p.rounded(box_rect, 4.0, fg);
+        let tick = cpui::Color::hex(palette.on_accent.hex_u32());
+        p.line((x + 3.8, y + 8.2), (x + 6.8, y + 11.2), 2.0, tick);
+        p.line((x + 6.8, y + 11.2), (x + 12.2, y + 4.8), 2.0, tick);
     } else {
-        // 1px 细边框：先画外框色，再用行底色盖出内部。
-        let border = fg.mix(bg, 0.45);
-        p.rounded(box_rect, 3.0, border);
+        let border = cpui::Color::hex(palette.border_strong.hex_u32());
+        p.rounded(box_rect, 4.0, border);
         p.rounded(
             Rect::new(x + 1.2, y + 1.2, CHECK_BOX - 2.4, CHECK_BOX - 2.4),
-            2.0,
+            3.0,
             bg,
         );
     }
@@ -104,43 +104,67 @@ fn draw_row(
     palette: &Palette,
     entry: &ChangeEntry,
     selected: bool,
+    hovered: bool,
     checked: bool,
 ) {
     let (w, h) = p.size();
     let visual = status_visual(entry.status, palette);
-    let hovered = p.response().hovered();
     let row_bg = if selected {
         palette.up_cur_bg
     } else if hovered {
-        palette.up_hover_bg
+        palette.hover_bg
     } else {
-        visual.background
+        palette.card_bg
     };
-    let bg = cpui::Color::hex(row_bg.hex_u32());
-    p.rect(Rect::new(0.0, 0.0, w, h), bg);
+    if selected || hovered {
+        let bg = cpui::Color::hex(row_bg.hex_u32());
+        p.rounded(Rect::new(4.0, 2.0, w - 8.0, h - 4.0), 6.0, bg);
+    }
 
-    draw_checkbox(p, checked, visual.foreground, row_bg);
+    draw_checkbox(p, checked, palette, row_bg);
 
     let status_font = Font::ui(13.0).weight(FontWeight::MEDIUM);
     let rev_font = Font::mono(12.0);
-    let path_font = Font::mono(13.0);
+    let path_font = Font::mono(12.5);
     let fg = cpui::Color::hex(visual.foreground.hex_u32());
     let muted = cpui::Color::hex(palette.muted.hex_u32());
     let text = cpui::Color::hex(palette.text.hex_u32());
+    let dim = cpui::Color::hex(palette.dim.hex_u32());
 
-    p.text(status_font, (STATUS_X, TEXT_Y), entry.status.label(), fg);
+    // 状态图标（Winc 线性图标）+ 短标签
+    let icon_rect = Rect::new(STATUS_X + 2.0, (h - 14.0) / 2.0, 14.0, 14.0);
+    p.icon(status_icon(entry.status), icon_rect, fg);
+    let short = entry
+        .status
+        .label()
+        .split_once(' ')
+        .map_or(entry.status.label(), |(_, label)| label);
+    p.text(status_font, (STATUS_X + 21.0, TEXT_Y), short, fg);
+
     p.text(
         rev_font,
         (REV_X, REV_Y),
         entry.revision_label(),
-        if selected { text } else { muted },
+        if selected { text } else { dim },
     );
 
-    if w > PATH_X + 24.0 {
-        let label = fit_text(p, path_font, &entry.path, w - PATH_X - 14.0);
-        p.text(path_font, (PATH_X, TEXT_Y - 0.5), label, text);
+    if w > PATH_X + 40.0 {
+        let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+        let icon_name = crate::icons::file_icon(name, false);
+        let icon_color = muted;
+        p.icon(
+            icon_name,
+            Rect::new(PATH_X, (h - 14.0) / 2.0, 14.0, 14.0),
+            icon_color,
+        );
+        let label = fit_text(p, path_font, &entry.path, w - PATH_X - 32.0);
+        let path_color = if matches!(entry.status, svnwb_core::status::ItemStatus::Ignored) {
+            muted
+        } else {
+            text
+        };
+        p.text(path_font, (PATH_X + 20.0, TEXT_Y - 0.5), label, path_color);
     }
-    let _ = h;
 }
 
 /// 绘制改动列表；调用方在返回后把交互结果应用到 [`ChangeListState`]。
@@ -183,7 +207,10 @@ pub fn show(
                     entry.path
                 ))
                 .aria_description(if is_checked { "已勾选" } else { "未勾选" })
-                .paint(|p| draw_row(p, palette, entry, selected, is_checked));
+                .paint(|p| {
+                    let hovered = p.response().hovered();
+                    draw_row(p, palette, entry, selected, hovered, is_checked)
+                });
 
             if context_row == Some(row) {
                 context_response = Some(response);

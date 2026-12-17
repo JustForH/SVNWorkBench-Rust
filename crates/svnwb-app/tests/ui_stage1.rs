@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpui::Color;
 use cpui_test::{Harness, Role, Setup};
@@ -59,7 +59,7 @@ fn click_row_checkbox(harness: &mut Harness<WorkbenchApp>, name: &str) {
 
 #[test]
 fn list_items_are_exposed_with_status_and_sorted_order() {
-    let harness = harness(builtin_app("晴空"));
+    let harness = harness(builtin_app("晴昼"));
     let listed = names(&harness);
     assert_eq!(listed.len(), 9);
     assert_eq!(listed[0], MERGE);
@@ -71,7 +71,7 @@ fn list_items_are_exposed_with_status_and_sorted_order() {
 
 #[test]
 fn selection_and_checking_stay_independent_through_real_pointer_events() {
-    let mut harness = harness(builtin_app("晴空"));
+    let mut harness = harness(builtin_app("晴昼"));
 
     click_row_body(&mut harness, APP_RS);
     {
@@ -137,7 +137,7 @@ fn selection_and_checking_stay_independent_through_real_pointer_events() {
 
 #[test]
 fn plain_click_selects_single_row_and_space_toggles_current_checked() {
-    let mut harness = harness(builtin_app("晴空"));
+    let mut harness = harness(builtin_app("晴昼"));
     click_row_body(&mut harness, LIBA);
     {
         let state = harness.app.change_list();
@@ -170,7 +170,7 @@ fn plain_click_selects_single_row_and_space_toggles_current_checked() {
 
 #[test]
 fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() {
-    let mut harness = harness(builtin_app("晴空"));
+    let mut harness = harness(builtin_app("晴昼"));
 
     // 建立一份可以观察的状态：输入文本、勾选、选区。
     click_row_body(&mut harness, APP_RS);
@@ -180,19 +180,19 @@ fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() 
     harness.type_text("修复主题切换");
     assert_eq!(harness.app.commit_message(), "修复主题切换");
 
-    // 打开主题菜单并选择“深空”。菜单项是单选命令，选完应关闭菜单。
-    harness.click(Role::Button, "主题 · 晴空");
-    assert!(harness.find(Role::MenuItem, "深空").is_some());
-    harness.click(Role::MenuItem, "深空");
+    // 打开主题菜单并选择“夜航”。菜单项是单选命令，选完应关闭菜单。
+    harness.click(Role::Button, "主题 · 晴昼");
+    assert!(harness.find(Role::MenuItem, "夜航").is_some());
+    harness.click(Role::MenuItem, "夜航");
     harness.frame();
     // 主题颜色会淡入到新皮肤，等过渡走完。
     harness.settle();
 
-    assert_eq!(harness.app.theme_name(), "深空");
+    assert_eq!(harness.app.theme_name(), "夜航");
     assert!(harness.ctx.theme().is_dark());
-    assert_eq!(harness.ctx.theme().background, Color::hex(0x1c1c1e));
+    assert_eq!(harness.ctx.theme().background, Color::hex(0x15171c));
     assert!(
-        harness.find(Role::MenuItem, "深空").is_none(),
+        harness.find(Role::MenuItem, "夜航").is_none(),
         "选中主题后菜单应关闭"
     );
 
@@ -212,13 +212,15 @@ fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() 
         state.selection().iter().copied().collect::<Vec<_>>(),
         vec![2]
     );
-    assert!(harness.app.status_text().contains("深空"));
+    assert!(harness.app.status_text().contains("夜航"));
 
-    // 再切回浅色皮肤“暖阳”，验证可以连续多次切换。
-    harness.click(Role::Button, "主题 · 深空");
-    harness.click(Role::MenuItem, "暖阳");
+    // 再切回浅色皮肤“宣纸”，验证可以连续多次切换。
+    harness.click(Role::Button, "主题 · 夜航");
+    harness.advance(Duration::from_millis(120));
+    harness.click(Role::MenuItem, "宣纸");
     harness.frame();
-    assert_eq!(harness.app.theme_name(), "暖阳");
+    harness.advance(Duration::from_millis(160));
+    assert_eq!(harness.app.theme_name(), "宣纸");
     assert!(!harness.ctx.theme().is_dark());
     assert_eq!(harness.app.commit_message(), "修复主题切换");
     assert_eq!(
@@ -237,11 +239,11 @@ fn custom_json_theme_loads_and_switches_without_losing_state() {
 
     let registry = ThemeRegistry::load_from_dir(&dir);
     assert_eq!(registry.custom().len(), 1);
-    let app = WorkbenchApp::with_registry(Instant::now(), None, registry, "晴空".to_owned());
+    let app = WorkbenchApp::with_registry(Instant::now(), None, registry, "晴昼".to_owned());
     let mut harness = harness(app);
 
     click_row_checkbox(&mut harness, LOGO);
-    harness.click(Role::Button, "主题 · 晴空");
+    harness.click(Role::Button, "主题 · 晴昼");
     harness.click(Role::MenuItem, "樱雾（自定义）");
     harness.frame();
     harness.settle();
@@ -253,14 +255,14 @@ fn custom_json_theme_loads_and_switches_without_losing_state() {
         harness.app.change_list().checked_paths(),
         vec!["assets/logo.png"]
     );
-    assert!(harness.find(Role::MenuItem, "暖阳").is_none());
+    assert!(harness.find(Role::MenuItem, "宣纸").is_none());
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn log_panel_starts_collapsed_and_toggles_without_blocking() {
-    let mut harness = harness(builtin_app("晴空"));
+    let mut harness = harness(builtin_app("晴昼"));
     assert!(harness.find(Role::Button, "▸ 运行日志 · 4 行").is_some());
     assert!(
         harness
@@ -293,21 +295,21 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     let legacy = dir.join("legacy.json");
     let config_dir = dir.join("cfg");
 
-    // 第一次启动：配置为空 → 默认晴空、未信任证书、ask。
+    // 第一次启动：配置为空 → 默认晴昼、未信任证书、ask。
     let store = ConfigStore::load_from(&config_dir, &legacy).unwrap();
     let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
     let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store))
         .with_preview_data();
     let mut harness = harness(app);
-    assert_eq!(harness.app.theme_name(), "晴空");
+    assert_eq!(harness.app.theme_name(), "晴昼");
     assert_eq!(harness.app.toast_text(), None);
 
     // 切换主题、信任证书、切换对比方式。
-    harness.click(Role::Button, "主题 · 晴空");
-    harness.click(Role::MenuItem, "暖阳");
+    harness.click(Role::Button, "主题 · 晴昼");
+    harness.click(Role::MenuItem, "宣纸");
     harness.frame();
     harness.settle();
-    assert_eq!(harness.app.theme_name(), "暖阳");
+    assert_eq!(harness.app.theme_name(), "宣纸");
 
     harness.click(Role::CheckBox, "信任自签名证书");
     harness.frame();
@@ -317,18 +319,20 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     harness.move_to(row);
     harness.frame();
     harness.secondary_click_at(row);
+    harness.advance(Duration::from_millis(140));
     assert!(
         harness.find(Role::MenuItem, "用内置窗口对比").is_some(),
         "右键应弹出改动列表菜单"
     );
     harness.click(Role::MenuItem, "对比方式");
+    harness.advance(Duration::from_millis(120));
     harness.click(Role::MenuItem, "总是用内置窗口");
     harness.frame();
     assert_eq!(harness.app.diff_tool(), "builtin");
 
     // 重新从磁盘读取配置。
     let saved = ConfigStore::load_from(&config_dir, &legacy).unwrap();
-    assert_eq!(saved.settings().theme, "暖阳");
+    assert_eq!(saved.settings().theme, "宣纸");
     assert!(saved.settings().trust_server_cert);
     assert_eq!(saved.settings().diff_tool, "builtin");
 
@@ -338,7 +342,7 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
         WorkbenchApp::with_config(Instant::now(), None, registry2, String::new(), Some(saved))
             .with_preview_data();
     let harness2 = self::harness(app2);
-    assert_eq!(harness2.app.theme_name(), "暖阳");
+    assert_eq!(harness2.app.theme_name(), "宣纸");
     assert_eq!(harness2.app.diff_tool(), "builtin");
     let trust = harness2.get(Role::CheckBox, "信任自签名证书");
     assert_eq!(trust.node.toggled(), Some(cpui::accesskit::Toggled::True));
@@ -348,7 +352,7 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
 
 #[test]
 fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
-    let mut harness = harness(builtin_app("晴空"));
+    let mut harness = harness(builtin_app("晴昼"));
 
     // 没有勾选：提交被拦截，不打开对话框。
     harness.click(Role::Button, "提交");

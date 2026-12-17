@@ -97,7 +97,7 @@ fn credentials_dialog_lists_confirms_and_deletes_cached_credentials() {
 #[test]
 fn text_input_ctrl_a_selects_all_and_typing_replaces() {
     let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
-    let app = WorkbenchApp::with_registry(Instant::now(), None, registry, "晴空".into());
+    let app = WorkbenchApp::with_registry(Instant::now(), None, registry, "晴昼".into());
     let mut harness = Harness::with(Setup::new().size(1120, 780).theme(Theme::light()), app);
     harness.frame();
     let input = harness.get(Role::TextInput, "提交说明").center();

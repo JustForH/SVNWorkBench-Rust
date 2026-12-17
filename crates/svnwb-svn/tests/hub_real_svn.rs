@@ -815,3 +815,167 @@ fn log_diff_and_meld_pair_diff_a_commit_against_its_parent() {
     assert_eq!(fs::read_to_string(&new_left).unwrap(), "");
     assert_eq!(fs::read_to_string(&new_right).unwrap(), "brand new\n");
 }
+
+#[test]
+fn tortoise_workflows_update_rev_cleanup_switch_relocate_branch_and_reverse_merge() {
+    use svnwb_svn::command::UpdateDepth;
+    let Some(mut fx) = setup_fixture("tortoise") else {
+        return;
+    };
+    fs::write(fx.wc.join("a.txt"), "v1\n").unwrap();
+    run_svn(&fx.wc, &["add", "a.txt"]);
+    run_svn(&fx.wc, &["commit", "-m", "r1"]);
+
+    // 创建分支/标签（URL→URL 服务器端复制）：r2
+    let branch_url = format!("{}/branches/b1", fx.url);
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::BranchTag {
+            from: fx.url.clone(),
+            to: branch_url.clone(),
+            message: "create branch b1".into(),
+        },
+    );
+    match result {
+        TaskResult::Committed { revision } => assert_eq!(revision.as_deref(), Some("2")),
+        other => panic!("unexpected: {other:?}"),
+    }
+    let listing = run_svn(&fx.wc, &["list", &format!("{}/branches", fx.url)]);
+    assert!(listing.contains("b1"), "{listing}");
+
+    // r3 修改 a.txt
+    fs::write(fx.wc.join("a.txt"), "v2\n").unwrap();
+    run_svn(&fx.wc, &["commit", "-m", "r3"]);
+
+    // 更新到旧版本 r1，再更新回 HEAD
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::UpdateToRevision {
+            wc: fx.wc.clone(),
+            rev: "1".into(),
+            depth: UpdateDepth::Infinity,
+        },
+    );
+    assert_eq!(result, TaskResult::Updated);
+    assert_eq!(fs::read_to_string(fx.wc.join("a.txt")).unwrap(), "v1\n");
+    let (result, _) = expect_ok(&mut fx.hub, SvnOp::Update { wc: fx.wc.clone() });
+    assert_eq!(result, TaskResult::Updated);
+    assert_eq!(fs::read_to_string(fx.wc.join("a.txt")).unwrap(), "v2\n");
+
+    // 清理（含 vacuum-pristines）
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Cleanup {
+            wc: fx.wc.clone(),
+            vacuum_pristines: true,
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+
+    // 反向合并 r3：工作副本 a.txt 回到 v1（仅本地修改）
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::ReverseMerge {
+            wc: fx.wc.clone(),
+            url: fx.url.clone(),
+            rev: "3".into(),
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+    assert_eq!(fs::read_to_string(fx.wc.join("a.txt")).unwrap(), "v1\n");
+    run_svn(&fx.wc, &["revert", "-R", "."]);
+
+    // 切换到分支
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Switch {
+            wc: fx.wc.clone(),
+            url: branch_url.clone(),
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+    let url = run_svn(&fx.wc, &["info", "--show-item", "url"]);
+    assert_eq!(url.trim(), branch_url);
+
+    // 仓库目录整体搬迁后重定位
+    let moved_repo = fx._tmp.path().join("repo-moved");
+    fs::rename(fx._tmp.path().join("repo"), &moved_repo).unwrap();
+    let moved_url = format!("file://{}", moved_repo.display());
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Relocate {
+            wc: fx.wc.clone(),
+            from: fx.url.clone(),
+            to: moved_url.clone(),
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+    let url = run_svn(&fx.wc, &["info", "--show-item", "url"]);
+    assert_eq!(url.trim(), format!("{moved_url}/branches/b1"));
+    let (result, _) = expect_ok(&mut fx.hub, SvnOp::Update { wc: fx.wc.clone() });
+    assert_eq!(result, TaskResult::Updated);
+}
+
+#[test]
+fn resolve_conflict_with_theirs_full_marks_clean() {
+    use svnwb_svn::command::ConflictChoice;
+    let Some(mut fx) = setup_fixture("resolve") else {
+        return;
+    };
+    fs::write(fx.wc.join("a.txt"), "base\n").unwrap();
+    run_svn(&fx.wc, &["add", "a.txt"]);
+    run_svn(&fx.wc, &["commit", "-m", "base"]);
+
+    // 另一个工作副本提交冲突修改
+    let wc2 = fx._tmp.path().join("wc2");
+    let out = Command::new("svn")
+        .args(["checkout", &fx.url, wc2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    fs::write(wc2.join("a.txt"), "from repo\n").unwrap();
+    run_svn(&wc2, &["commit", "-m", "theirs"]);
+
+    // 本地修改后更新产生冲突
+    fs::write(fx.wc.join("a.txt"), "local\n").unwrap();
+    let out = Command::new("svn")
+        .args(["update", "--accept", "postpone"])
+        .current_dir(&fx.wc)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() || String::from_utf8_lossy(&out.stdout).contains('C'));
+    let (result, _) = expect_ok(&mut fx.hub, SvnOp::Status { wc: fx.wc.clone() });
+    let TaskResult::Status(items) = result else {
+        panic!()
+    };
+    assert!(
+        items
+            .iter()
+            .any(|item| item.status == ItemStatus::Conflicted),
+        "{items:?}"
+    );
+
+    let (result, _) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Resolve {
+            wc: fx.wc.clone(),
+            paths: vec!["a.txt".into()],
+            accept: ConflictChoice::TheirsFull,
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+    assert_eq!(
+        fs::read_to_string(fx.wc.join("a.txt")).unwrap(),
+        "from repo\n"
+    );
+    let (result, _) = expect_ok(&mut fx.hub, SvnOp::Status { wc: fx.wc.clone() });
+    let TaskResult::Status(items) = result else {
+        panic!()
+    };
+    assert!(
+        !items
+            .iter()
+            .any(|item| item.status == ItemStatus::Conflicted),
+        "{items:?}"
+    );
+}

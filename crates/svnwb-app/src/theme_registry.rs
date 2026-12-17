@@ -121,7 +121,7 @@ impl ThemeRegistry {
         builtin_theme(name).is_some() || self.custom.iter().any(|spec| spec.name == name)
     }
 
-    /// 取主题基础色（未知名称回退“晴空”）。
+    /// 取主题基础色（未知名称回退“晴昼”）。
     pub fn spec(&self, name: &str) -> ThemeSpec {
         if let Some(theme) = builtin_theme(name) {
             return theme.spec();
@@ -132,9 +132,15 @@ impl ThemeRegistry {
         builtin_spec(THEME_DEFAULT)
     }
 
-    /// 取主题的完整语义色板（未知名称回退“晴空”）。
+    /// 取主题的完整语义色板（内置主题走 Winc 原始令牌，自定义走派生规则；未知回退默认）。
     pub fn palette(&self, name: &str) -> Palette {
-        palette_for_spec(&self.spec(name))
+        if builtin_theme(name).is_some() {
+            return svnwb_core::theme::palette_for(name);
+        }
+        match self.custom.iter().find(|spec| spec.name == name) {
+            Some(spec) => palette_for_spec(spec),
+            None => svnwb_core::theme::palette_for(THEME_DEFAULT),
+        }
     }
 }
 
@@ -169,10 +175,10 @@ mod tests {
     }"##;
 
     #[test]
-    fn registry_starts_with_ten_builtin_themes() {
+    fn registry_starts_with_four_winc_builtin_themes() {
         let registry = ThemeRegistry::load_from_dir(Path::new("/definitely/not/here"));
         let infos = registry.infos();
-        assert_eq!(infos.len(), 10);
+        assert_eq!(infos.len(), 4);
         assert!(infos.iter().all(|info| !info.custom));
         assert!(registry.errors().is_empty());
         assert_eq!(registry.spec("不存在").name, THEME_DEFAULT);
@@ -193,7 +199,7 @@ mod tests {
         assert!(registry.errors()[0].contains("broken.json"));
         assert!(registry.contains("樱雾"));
         let infos = registry.infos();
-        assert_eq!(infos.len(), 11);
+        assert_eq!(infos.len(), 5);
         assert!(infos.last().unwrap().custom);
         let palette = registry.palette("樱雾");
         assert_eq!(palette.accent.to_hex(), "#d6557a");

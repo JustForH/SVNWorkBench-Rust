@@ -21,6 +21,81 @@ pub enum LogDiffTarget {
     File(String),
 }
 
+/// “更新到版本”的深度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateDepth {
+    Infinity,
+    Immediates,
+    Files,
+    Empty,
+}
+
+impl UpdateDepth {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Infinity, "infinity"),
+        (Self::Immediates, "immediates"),
+        (Self::Files, "files"),
+        (Self::Empty, "empty"),
+    ];
+
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::Infinity => "infinity",
+            Self::Immediates => "immediates",
+            Self::Files => "files",
+            Self::Empty => "empty",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Infinity => "完整递归（infinity）",
+            Self::Immediates => "仅直接子项（immediates）",
+            Self::Files => "仅文件（files）",
+            Self::Empty => "仅目录本身（empty）",
+        }
+    }
+
+    pub fn from_arg(value: &str) -> Self {
+        match value {
+            "immediates" => Self::Immediates,
+            "files" => Self::Files,
+            "empty" => Self::Empty,
+            _ => Self::Infinity,
+        }
+    }
+}
+
+/// 冲突解决方式（`svn resolve --accept`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Working,
+    Base,
+    MineFull,
+    TheirsFull,
+    Merged,
+}
+
+impl ConflictChoice {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Working, "保留当前工作文件并标记已解决"),
+        (Self::Base, "回退到基线版本"),
+        (Self::MineFull, "采用本地版本（mine-full）"),
+        (Self::TheirsFull, "采用仓库版本（theirs-full）"),
+        (Self::Merged, "按手工合并结果标记已解决"),
+    ];
+
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Base => "base",
+            Self::MineFull => "mine-full",
+            Self::TheirsFull => "theirs-full",
+            Self::Merged => "merged",
+        }
+    }
+}
+
 /// 一次 svn 操作（参数在启动前由 Hub 校验）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SvnOp {
@@ -81,6 +156,40 @@ pub enum SvnOp {
         left: PathBuf,
         right: PathBuf,
     },
+    /// `svn update -r <rev> --depth <depth>`（更新到指定版本）。
+    UpdateToRevision {
+        wc: PathBuf,
+        rev: String,
+        depth: UpdateDepth,
+    },
+    /// `svn cleanup [--vacuum-pristines]`。
+    Cleanup { wc: PathBuf, vacuum_pristines: bool },
+    /// `svn resolve --accept <choice> -- <paths>`。
+    Resolve {
+        wc: PathBuf,
+        paths: Vec<String>,
+        accept: ConflictChoice,
+    },
+    /// `svn switch --accept postpone <url>`。
+    Switch { wc: PathBuf, url: String },
+    /// `svn relocate <from> <to>`。
+    Relocate {
+        wc: PathBuf,
+        from: String,
+        to: String,
+    },
+    /// 仓库内复制（创建分支/标签）：`svn copy --parents <from> <to> -m <message>`。
+    BranchTag {
+        from: String,
+        to: String,
+        message: String,
+    },
+    /// 反向合并某版本：`svn merge --accept postpone -c -<rev> <url>`。
+    ReverseMerge {
+        wc: PathBuf,
+        url: String,
+        rev: String,
+    },
 }
 
 /// `svn log` 默认条数。
@@ -107,6 +216,13 @@ impl SvnOp {
             Self::Download { .. } => "download",
             Self::LogDiff { .. } => "logdiff",
             Self::MeldPair { .. } => "catpair",
+            Self::UpdateToRevision { .. } => "updaterev",
+            Self::Cleanup { .. } => "cleanup",
+            Self::Resolve { .. } => "resolve",
+            Self::Switch { .. } => "switch",
+            Self::Relocate { .. } => "relocate",
+            Self::BranchTag { .. } => "branchtag",
+            Self::ReverseMerge { .. } => "reversemerge",
         }
     }
 
@@ -128,6 +244,13 @@ impl SvnOp {
             Self::Download { .. } => "下载",
             Self::LogDiff { .. } => "生成版本差异",
             Self::MeldPair { .. } => "准备两版内容",
+            Self::UpdateToRevision { .. } => "更新到版本",
+            Self::Cleanup { .. } => "清理工作副本",
+            Self::Resolve { .. } => "解决冲突",
+            Self::Switch { .. } => "切换工作副本",
+            Self::Relocate { .. } => "重定位工作副本",
+            Self::BranchTag { .. } => "创建分支/标签",
+            Self::ReverseMerge { .. } => "撤销版本改动",
         }
     }
 
@@ -170,7 +293,13 @@ impl SvnOp {
             | Self::Delete { wc, .. }
             | Self::Commit { wc, .. }
             | Self::Diff { wc, .. }
-            | Self::Cat { wc, .. } => non_empty(from_path(wc)),
+            | Self::Cat { wc, .. }
+            | Self::UpdateToRevision { wc, .. }
+            | Self::Cleanup { wc, .. }
+            | Self::Resolve { wc, .. }
+            | Self::Switch { wc, .. }
+            | Self::Relocate { wc, .. }
+            | Self::ReverseMerge { wc, .. } => non_empty(from_path(wc)),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => non_empty(from_path(wc)),
                 LogSource::Url(url) => non_empty(from_url(url)),
@@ -185,6 +314,9 @@ impl SvnOp {
                 LogDiffTarget::File(url) => non_empty(from_url(url)),
             },
             Self::MeldPair { url, .. } => non_empty(from_url(url)),
+            Self::BranchTag { to, from, .. } => {
+                non_empty(from_url(if to.trim().is_empty() { from } else { to }))
+            }
         }
     }
 
@@ -297,6 +429,61 @@ impl SvnOp {
                     return Err("缺少临时输出路径".to_owned());
                 }
             }
+            Self::UpdateToRevision { wc, rev, .. } => {
+                check_wc(wc)?;
+                let rev = rev.trim();
+                if rev.is_empty() {
+                    return Err("请填写要更新到的版本（HEAD 或版本号）".to_owned());
+                }
+                if rev != "HEAD" && !rev.chars().all(|c| c.is_ascii_digit()) {
+                    return Err("版本号必须是 HEAD 或非负整数".to_owned());
+                }
+            }
+            Self::Cleanup { wc, .. } => check_wc(wc)?,
+            Self::Resolve { wc, paths, .. } => {
+                check_wc(wc)?;
+                if paths.is_empty() {
+                    return Err("请先勾选要解决冲突的条目".to_owned());
+                }
+            }
+            Self::Switch { wc, url } => {
+                check_wc(wc)?;
+                if url.trim().is_empty() {
+                    return Err("请填写要切换到的 SVN 地址".to_owned());
+                }
+            }
+            Self::Relocate { wc, from, to } => {
+                check_wc(wc)?;
+                if from.trim().is_empty() || to.trim().is_empty() {
+                    return Err("请填写原地址与新地址".to_owned());
+                }
+                if from.trim() == to.trim() {
+                    return Err("原地址与新地址不能相同".to_owned());
+                }
+            }
+            Self::BranchTag { from, to, message } => {
+                if from.trim().is_empty() {
+                    return Err("请填写源 SVN 地址".to_owned());
+                }
+                if to.trim().is_empty() {
+                    return Err("请填写目标分支/标签地址".to_owned());
+                }
+                if from.trim() == to.trim() {
+                    return Err("目标地址不能与源地址相同".to_owned());
+                }
+                if message.trim().is_empty() {
+                    return Err("请填写提交说明".to_owned());
+                }
+            }
+            Self::ReverseMerge { wc, url, rev } => {
+                check_wc(wc)?;
+                if url.trim().is_empty() {
+                    return Err("缺少要撤销改动的仓库地址".to_owned());
+                }
+                if rev.trim().is_empty() || !rev.trim().chars().all(|c| c.is_ascii_digit()) {
+                    return Err("版本号必须是非负整数".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -316,6 +503,41 @@ impl SvnOp {
             | Self::Download { .. }
             | Self::LogDiff { .. }
             | Self::MeldPair { .. } => Vec::new(),
+            Self::UpdateToRevision { rev, depth, .. } => s(&[
+                "update",
+                "--accept",
+                "postpone",
+                "-r",
+                rev.trim(),
+                &format!("--depth={}", depth.arg()),
+            ]),
+            Self::Cleanup {
+                vacuum_pristines, ..
+            } => {
+                let mut args = s(&["cleanup"]);
+                if *vacuum_pristines {
+                    args.push("--vacuum-pristines".to_owned());
+                }
+                args
+            }
+            Self::Resolve { paths, accept, .. } => {
+                let mut args = s(&["resolve", "--accept", accept.arg(), "--"]);
+                args.extend(paths.iter().cloned());
+                args
+            }
+            Self::Switch { url, .. } => s(&["switch", "--accept", "postpone", url.trim()]),
+            Self::Relocate { from, to, .. } => s(&["relocate", from.trim(), to.trim()]),
+            Self::BranchTag { from, to, message } => {
+                s(&["copy", "--parents", from.trim(), to.trim(), "-m", message])
+            }
+            Self::ReverseMerge { url, rev, .. } => s(&[
+                "merge",
+                "--accept",
+                "postpone",
+                "-c",
+                &format!("-{}", rev.trim()),
+                url.trim(),
+            ]),
             Self::Delete { paths, .. } => {
                 let mut args = s(&["delete", "--force"]);
                 args.extend(paths.iter().cloned());
@@ -375,7 +597,8 @@ impl SvnOp {
             | Self::Export { .. }
             | Self::Download { .. }
             | Self::LogDiff { .. }
-            | Self::MeldPair { .. } => None,
+            | Self::MeldPair { .. }
+            | Self::BranchTag { .. } => None,
             Self::Status { wc }
             | Self::Update { wc }
             | Self::Add { wc, .. }
@@ -383,7 +606,13 @@ impl SvnOp {
             | Self::Delete { wc, .. }
             | Self::Commit { wc, .. }
             | Self::Diff { wc, .. }
-            | Self::Cat { wc, .. } => Some(wc.as_path()),
+            | Self::Cat { wc, .. }
+            | Self::UpdateToRevision { wc, .. }
+            | Self::Cleanup { wc, .. }
+            | Self::Resolve { wc, .. }
+            | Self::Switch { wc, .. }
+            | Self::Relocate { wc, .. }
+            | Self::ReverseMerge { wc, .. } => Some(wc.as_path()),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => Some(wc.as_path()),
                 LogSource::Url(_) => None,
@@ -626,6 +855,187 @@ mod tests {
             }
             .target_name(),
             "repo"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tortoise_workflow_tests {
+    use super::*;
+
+    fn wc() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[test]
+    fn update_revision_cleanup_resolve_switch_relocate_arguments() {
+        let wc = wc();
+        let update = SvnOp::UpdateToRevision {
+            wc: wc.clone(),
+            rev: "123".into(),
+            depth: UpdateDepth::Immediates,
+        };
+        assert_eq!(
+            update.base_args(),
+            vec![
+                "update",
+                "--accept",
+                "postpone",
+                "-r",
+                "123",
+                "--depth=immediates"
+            ]
+        );
+        assert!(update.validate().is_ok());
+        assert!(
+            SvnOp::UpdateToRevision {
+                wc: wc.clone(),
+                rev: "HEAD~1".into(),
+                depth: UpdateDepth::Infinity,
+            }
+            .validate()
+            .is_err()
+        );
+        assert_eq!(update.mode_key(), "updaterev");
+
+        let cleanup = SvnOp::Cleanup {
+            wc: wc.clone(),
+            vacuum_pristines: true,
+        };
+        assert_eq!(cleanup.base_args(), vec!["cleanup", "--vacuum-pristines"]);
+        assert_eq!(
+            SvnOp::Cleanup {
+                wc: wc.clone(),
+                vacuum_pristines: false
+            }
+            .base_args(),
+            vec!["cleanup"]
+        );
+
+        let resolve = SvnOp::Resolve {
+            wc: wc.clone(),
+            paths: vec!["a.txt".into(), "b.txt".into()],
+            accept: ConflictChoice::MineFull,
+        };
+        assert_eq!(
+            resolve.base_args(),
+            vec!["resolve", "--accept", "mine-full", "--", "a.txt", "b.txt"]
+        );
+        assert!(
+            SvnOp::Resolve {
+                wc: wc.clone(),
+                paths: vec![],
+                accept: ConflictChoice::Working,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let switch = SvnOp::Switch {
+            wc: wc.clone(),
+            url: "https://example.com/repo/branch".into(),
+        };
+        assert_eq!(
+            switch.base_args(),
+            vec![
+                "switch",
+                "--accept",
+                "postpone",
+                "https://example.com/repo/branch"
+            ]
+        );
+        assert!(switch.validate().is_ok());
+        assert_eq!(switch.cwd(), Some(wc.as_path()));
+
+        let relocate = SvnOp::Relocate {
+            wc: wc.clone(),
+            from: "https://old/repo".into(),
+            to: "https://new/repo".into(),
+        };
+        assert_eq!(
+            relocate.base_args(),
+            vec!["relocate", "https://old/repo", "https://new/repo"]
+        );
+        assert!(relocate.validate().is_ok());
+        assert!(
+            SvnOp::Relocate {
+                wc: wc.clone(),
+                from: "same".into(),
+                to: "same".into(),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn branch_tag_and_reverse_merge_arguments_and_validation() {
+        let wc = wc();
+        let branch = SvnOp::BranchTag {
+            from: "https://example.com/repo/trunk".into(),
+            to: "https://example.com/repo/branches/x".into(),
+            message: "branch x".into(),
+        };
+        assert_eq!(
+            branch.base_args(),
+            vec![
+                "copy",
+                "--parents",
+                "https://example.com/repo/trunk",
+                "https://example.com/repo/branches/x",
+                "-m",
+                "branch x"
+            ]
+        );
+        assert!(branch.validate().is_ok());
+        assert_eq!(branch.cwd(), None);
+        assert_eq!(branch.mode_key(), "branchtag");
+        assert_eq!(branch.target_name(), "x");
+        assert!(
+            SvnOp::BranchTag {
+                from: "https://a".into(),
+                to: "https://a".into(),
+                message: "m".into(),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SvnOp::BranchTag {
+                from: "https://a".into(),
+                to: "https://b".into(),
+                message: " ".into(),
+            }
+            .validate()
+            .is_err()
+        );
+
+        let merge = SvnOp::ReverseMerge {
+            wc: wc.clone(),
+            url: "https://example.com/repo".into(),
+            rev: "42".into(),
+        };
+        assert_eq!(
+            merge.base_args(),
+            vec![
+                "merge",
+                "--accept",
+                "postpone",
+                "-c",
+                "-42",
+                "https://example.com/repo"
+            ]
+        );
+        assert!(merge.validate().is_ok());
+        assert_eq!(merge.cwd(), Some(wc.as_path()));
+        assert!(
+            SvnOp::ReverseMerge {
+                wc,
+                url: "https://example.com/repo".into(),
+                rev: "HEAD".into(),
+            }
+            .validate()
+            .is_err()
         );
     }
 }

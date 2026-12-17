@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn rejects_builtin_name_collision_and_empty_name() {
-        let text = SAMPLE.replace("樱雾", "晴空");
+        let text = SAMPLE.replace("樱雾", "晴昼");
         assert!(matches!(
             parse_theme_json(&text),
             Err(ThemeFileError::Name(_))

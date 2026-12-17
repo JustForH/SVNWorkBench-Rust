@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use svnwb_core::paths::{APP_NAME, config_dir, log_dir, subversion_auth_dir, themes_dir};
-use svnwb_core::theme::THEME_DEFAULT;
+use svnwb_core::theme::{THEME_DEFAULT, migrate_legacy_theme_name};
 use svnwb_core::urlutil::{
     RECENT_URL_LIMIT, clean_excludes, decode_svn_url, normalize_recent_urls, push_recent_url,
 };
@@ -70,6 +70,8 @@ fn normalize_theme_setting(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 32 || trimmed.chars().any(char::is_control) {
         THEME_DEFAULT.to_owned()
+    } else if let Some(mapped) = migrate_legacy_theme_name(trimmed) {
+        mapped.to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -374,7 +376,7 @@ mod tests {
         assert!(settings.excludes.is_empty());
         assert!(!settings.trust_server_cert);
         assert_eq!(settings.diff_tool, "ask");
-        assert_eq!(settings.theme, "晴空");
+        assert_eq!(settings.theme, "晴昼");
         assert!(settings.recent_repo_urls.is_empty());
         assert!(!settings.migrated);
     }
@@ -387,7 +389,7 @@ mod tests {
         assert!(store.settings_path().exists());
         assert!(store.settings().migrated);
         let raw = fs::read_to_string(store.settings_path()).unwrap();
-        assert!(raw.contains("\"theme\": \"晴空\""));
+        assert!(raw.contains("\"theme\": \"晴昼\""));
         assert!(raw.contains("\"diff_tool\": \"ask\""));
         assert!(!dir.join("_settings.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
@@ -405,7 +407,7 @@ mod tests {
                 &[" lib/Win/ ".to_owned(), "lib/Win".to_owned(), "".to_owned()],
             )
             .unwrap();
-        store.set_theme("深空").unwrap();
+        store.set_theme("深空").unwrap(); // 旧内置名迁移为 Winc 夜航
         store.set_diff_tool("meld").unwrap();
         store.set_trust_server_cert(true).unwrap();
         store
@@ -421,7 +423,7 @@ mod tests {
         assert_eq!(s.svn_url, "https://example.com/svn/中文/");
         assert_eq!(s.dst, "/home/u/wc");
         assert_eq!(s.excludes, vec!["lib/Win"]);
-        assert_eq!(s.theme, "深空");
+        assert_eq!(s.theme, "夜航");
         assert_eq!(s.diff_tool, "meld");
         assert!(s.trust_server_cert);
         assert_eq!(
@@ -452,7 +454,7 @@ mod tests {
         assert_eq!(settings.dst, "/w");
         assert_eq!(settings.excludes, vec!["a/b"]);
         assert_eq!(settings.diff_tool, "ask");
-        assert_eq!(settings.theme, "晴空");
+        assert_eq!(settings.theme, "晴昼");
         assert_eq!(settings.recent_repo_urls.len(), 10);
         assert_eq!(settings.recent_repo_urls[0], "https://x/0");
     }
@@ -495,7 +497,7 @@ mod tests {
         assert_eq!(s.dst, "/new/wc");
         assert_eq!(s.excludes, vec!["docs"]);
         assert!(s.trust_server_cert);
-        assert_eq!(s.theme, "晴空");
+        assert_eq!(s.theme, "晴昼");
 
         // 旧文件不被修改。
         assert_eq!(fs::read(&legacy).unwrap(), before);
@@ -513,7 +515,7 @@ mod tests {
         let legacy = dir.join("legacy.json");
         fs::write(dir.join(SETTINGS_FILE), "{ not json").unwrap();
         let store = ConfigStore::load_from(&dir, &legacy).unwrap();
-        assert_eq!(store.settings().theme, "晴空");
+        assert_eq!(store.settings().theme, "晴昼");
         assert!(store.settings().migrated);
 
         fs::write(dir.join(SETTINGS_FILE), "[1,2,3]").unwrap();
@@ -532,8 +534,21 @@ mod tests {
         )
         .unwrap();
         let store = ConfigStore::load_from(&dir, &legacy).unwrap();
-        assert_eq!(store.settings().theme, "暖阳");
+        assert_eq!(store.settings().theme, "晴昼");
         assert_eq!(store.settings().diff_tool, "ask");
+        // 旧版暗色名迁移为 Winc 夜航；新主题名原样保留。
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"theme":"深空","migrated":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ConfigStore::load_from(&dir, &legacy)
+                .unwrap()
+                .settings()
+                .theme,
+            "夜航"
+        );
         assert!(!store.settings().trust_server_cert);
         let _ = fs::remove_dir_all(&dir);
     }

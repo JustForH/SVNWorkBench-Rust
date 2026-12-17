@@ -226,13 +226,16 @@ mod tests {
 
     #[test]
     fn status_visual_uses_semantic_colors() {
-        let p = palette_for("晴空");
+        let p = palette_for("晴昼");
         let modified = status_visual(ItemStatus::Modified, &p);
-        assert_eq!(modified.foreground.to_hex(), "#1d4ed8");
+        assert_eq!(modified.foreground.to_hex(), "#2b66d2");
+        assert_eq!(modified.background, p.tree_bg.modified);
         let deleted = status_visual(ItemStatus::Deleted, &p);
-        assert_eq!(deleted.foreground.to_hex(), "#dc2626");
+        assert_eq!(deleted.foreground.to_hex(), "#c4432f");
+        let conflicted = status_visual(ItemStatus::Conflicted, &p);
+        assert_eq!(conflicted.foreground.to_hex(), "#a43f98");
         let unversioned = status_visual(ItemStatus::Unversioned, &p);
-        assert_eq!(unversioned.foreground.to_hex(), "#666666");
+        assert_eq!(unversioned.foreground.to_hex(), "#5c6370");
     }
 
     #[test]
