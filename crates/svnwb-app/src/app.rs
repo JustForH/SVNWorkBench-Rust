@@ -4537,6 +4537,47 @@ impl WorkbenchApp {
         });
     }
 
+    /// 检出内容树的自绘复选框：20px 方框 + 28px 命中区，避免小字号字符发虚。
+    fn checkout_checkbox(ui: &mut Ui<'_>, checked: bool, palette: &Palette, row_bg: Rgb) -> bool {
+        let palette = palette.clone();
+        let aria = if checked { "☑" } else { "☐" };
+        ui.canvas(28.0, 28.0)
+            .aria_role(Role::Button)
+            .aria_label(aria)
+            .paint(move |p| {
+                let (w, h) = p.size();
+                let hovered = p.response().hovered();
+                let side = 20.0;
+                let x = (w - side) / 2.0;
+                let y = (h - side) / 2.0;
+                let rect = Rect::new(x, y, side, side);
+                if checked {
+                    let fill = if hovered {
+                        palette.accent_fill_hover
+                    } else {
+                        palette.accent_fill
+                    };
+                    p.rounded(rect, 5.0, color(fill));
+                    let tick = color(palette.on_accent);
+                    p.line((x + 4.8, y + 10.2), (x + 8.6, y + 14.0), 2.4, tick);
+                    p.line((x + 8.6, y + 14.0), (x + 15.2, y + 6.0), 2.4, tick);
+                } else {
+                    let border = if hovered {
+                        palette.accent
+                    } else {
+                        palette.border_strong
+                    };
+                    p.rounded(rect, 5.0, color(border));
+                    p.rounded(
+                        Rect::new(x + 1.8, y + 1.8, side - 3.6, side - 3.6),
+                        3.6,
+                        color(row_bg),
+                    );
+                }
+            })
+            .clicked()
+    }
+
     fn draw_checkout_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let Some(mut state) = self.checkout.take() else {
             return;
@@ -4651,12 +4692,7 @@ impl WorkbenchApp {
                                     } else {
                                         ui.container(Style::row().w(22.0)).children(|_| {});
                                     }
-                                    if ui
-                                        .button(if row.checked { "☑" } else { "☐" })
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                    {
+                                    if Self::checkout_checkbox(ui, row.checked, &palette, bg) {
                                         do_toggle = true;
                                     }
                                     ui.icon(checkout_row_icon(&row.name, row.is_dir, row.expanded))
@@ -4744,7 +4780,7 @@ impl WorkbenchApp {
                     }
                 });
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                ui.text("勾选=下载，取消勾选=排除；单击只选中，点 ☑/☐ 或展开箭头")
+                ui.text("勾选=下载，取消勾选=排除；单击只选中，点复选框或展开箭头")
                     .text_sm()
                     .text_color(color(palette.muted))
                     .truncate();

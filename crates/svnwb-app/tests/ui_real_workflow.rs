@@ -566,6 +566,11 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         .filter(|b| b.name() == Some("☑"))
         .collect::<Vec<_>>();
     assert_eq!(checked.len(), 2);
+    assert!(
+        checked[0].rect().w >= 26.0,
+        "检出复选框命中区应放大，实际宽 {}",
+        checked[0].rect().w
+    );
     harness.click_at(checked[0].center());
     harness.advance(Duration::from_millis(30));
     assert_eq!(checked_count(&harness), 1);

@@ -2,11 +2,16 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），**v0.7.0 起采用四套内置明暗主题令牌与圆角卡片式布局**（窗框 + 侧栏卡片 + 主内容卡片），并继续深化 TortoiseSVN 核心工作流。
 
-> **当前版本：v0.9.0。** 在 v0.8.2 基础上：逐一检查并分级放大全部模态弹窗（差异对比 920、查看内容/提交历史 880、检出/凭据 780 等）；检出/更新内容树加入文件夹与文件类型图标；整体字号放大（正文 15px、小号 13px，标题 18px），仓库浏览日期列不再截断。
+> **当前版本：v0.9.1。** 在 v0.9.0 弹窗宽度分级、检出内容图标与整体字号提升基础上：检出/更新内容树的复选框改为 20px 自绘方框（28px 命中区、悬停高亮），不再使用偏小的字符复选框。
 >
 > 文档：[v0.9.0 界面报告](docs/v0.9-report.md) · [v0.8.0 变更](docs/v0.8-report.md) · [界面重构报告](docs/redesign-report.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
 ## 已实现
+
+### v0.9.1：检出窗口复选框放大
+
+- 检出/更新内容树的自绘复选框：20px 圆角方框（勾选为强调色底 + 白色对勾，未勾选为细边框）+ 28px 点击热区，悬停高亮；支持主题明暗与选中行底色，点击逻辑与 `☑/☐` 无障碍名称保持不变。提示文案更新为「点复选框或展开箭头」。
+- 更新截图 `docs/images/v09-checkout-dialog.png`，并在真实仓库 UI 测试中新增复选框命中区宽度断言（≥ 26px）。
 
 ### v0.9.0：弹窗宽度分级、检出内容图标与整体字号提升
 
@@ -56,7 +61,7 @@
 - 检出/更新选择框补齐“全部勾选 / 全部取消 / 反选”与勾选计数。
 - `docs/test-mapping.md`：将原 7 个 Python 回归脚本的 **343 项**断言逐条编号映射（`auto` 180 / `partial` 112 / `manual` 0 / `adapted` 51），每条注明 Rust 测试或实现落点与差异。
 - 打包：`scripts/build-deb.sh`（`.deb`）与 `scripts/build-appimage.sh`（AppImage；无 appimagetool 时下载 AppImageKit continuous 到 `target/tools/`）；`assets/svnworkbench.svg`、`assets/svnworkbench.desktop`、`NOTICE`；CI 新增 x64/ARM64 `package` job 上传产物。
-- 本机已生成并冒烟：`dist/svnworkbench_0.9.0-1_amd64.deb`、`dist/SVNWorkBench-0.9.0-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.9.1-1_amd64.deb`、`dist/SVNWorkBench-0.9.1-x86_64.AppImage`。
 - 截图：`docs/images/stage6-credentials.png`。
 
 ### 阶段 5：提交历史、内置差异视图与 meld 对比
@@ -229,6 +234,7 @@ cargo test --workspace --locked
 - [x] v0.8.1：修复更改工作副本后的侧栏/顶栏/仓库浏览刷新并清理品牌字样
 - [x] v0.8.2：仓库浏览地址栏与弹窗节点地址解码显示
 - [x] v0.9.0：弹窗宽度分级、检出内容图标与整体字号提升（[报告](docs/v0.9-report.md)）
+- [x] v0.9.1：检出/更新窗口复选框放大为 20px 自绘方框
 
 ## 许可证
 
