@@ -21,7 +21,9 @@ use svnwb_core::encoding::{
 use svnwb_core::paths::APP_NAME;
 use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
-use svnwb_core::urlutil::{decode_svn_url, is_excluded, join_url, repo_path_to_url, topmost_paths};
+use svnwb_core::urlutil::{
+    decode_svn_url, is_excluded, join_url, parent_url_within, repo_path_to_url, topmost_paths,
+};
 use svnwb_core::xml::LogEntry;
 use svnwb_svn::command::{ConflictChoice, LogDiffTarget, UpdateDepth};
 use svnwb_svn::local::{read_local_kind, read_status_have};
@@ -401,6 +403,26 @@ enum DirLoad {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserBlankSource {
+    Card,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserTreePart {
+    Row,
+    Label,
+    Arrow,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BrowserTreeResponses {
+    row: Response,
+    label: Response,
+    arrow: Response,
+}
+
 #[derive(Debug, Clone)]
 enum BrowserMenuAction {
     Checkout(String),
@@ -525,6 +547,12 @@ pub struct WorkbenchApp {
     browser_recent: Vec<String>,
     browser_ctx_url: Option<String>,
     browser_row_resp: BTreeMap<String, Response>,
+    browser_tree_ctx_url: Option<String>,
+    browser_tree_ctx_part: BrowserTreePart,
+    browser_tree_resp: BTreeMap<String, BrowserTreeResponses>,
+    browser_blank_ctx: Option<BrowserBlankSource>,
+    browser_card_resp: Option<Response>,
+    browser_list_resp: Option<Response>,
     export_url: Option<String>,
     export_name: String,
     checkout: Option<CheckoutState>,
@@ -692,6 +720,12 @@ impl WorkbenchApp {
             browser_recent,
             browser_ctx_url: None,
             browser_row_resp: BTreeMap::new(),
+            browser_tree_ctx_url: None,
+            browser_tree_ctx_part: BrowserTreePart::Row,
+            browser_tree_resp: BTreeMap::new(),
+            browser_blank_ctx: None,
+            browser_card_resp: None,
+            browser_list_resp: None,
             export_url: None,
             export_name: String::new(),
             checkout: None,
@@ -1748,6 +1782,25 @@ impl WorkbenchApp {
 
     // ---------------- 仓库浏览 / 检出 / 查看内容 ----------------
 
+    fn clear_browser_menus(&mut self) {
+        self.browser_ctx_url = None;
+        self.browser_tree_ctx_url = None;
+        self.browser_tree_ctx_part = BrowserTreePart::Row;
+        self.browser_blank_ctx = None;
+    }
+
+    fn reset_browser_context(&mut self) {
+        self.clear_browser_menus();
+        self.browser_row_resp.clear();
+        self.browser_tree_resp.clear();
+        self.browser_card_resp = None;
+        self.browser_list_resp = None;
+    }
+
+    fn browser_parent_url(&self) -> Option<String> {
+        parent_url_within(&self.browser_url, &self.browser_root_url)
+    }
+
     fn record_recent(&mut self, url: &str) {
         let next = svnwb_core::urlutil::push_recent_url(
             &self.browser_recent,
@@ -1792,7 +1845,7 @@ impl WorkbenchApp {
         self.browser_dirs.clear();
         self.browser_expanded.clear();
         self.browser_collection_roots.clear();
-        self.browser_ctx_url = None;
+        self.reset_browser_context();
         self.browser_selected = None;
         self.browser_items.clear();
         self.browser_error = None;
@@ -1826,7 +1879,7 @@ impl WorkbenchApp {
         self.browser_url = url.to_owned();
         self.browser_url_input = decode_svn_url(url);
         self.browser_selected = Some(url.to_owned());
-        self.browser_ctx_url = None;
+        self.reset_browser_context();
         self.browser_error = None;
         if let Some(DirLoad::Loaded(items)) = self.browser_dirs.get(url) {
             self.browser_items = items.clone();
@@ -2400,8 +2453,7 @@ impl WorkbenchApp {
         self.browser_selected = None;
         self.browser_loading = false;
         self.browser_error = None;
-        self.browser_ctx_url = None;
-        self.browser_row_resp.clear();
+        self.reset_browser_context();
         self.browser_pending_recent = None;
     }
 
@@ -3941,6 +3993,7 @@ impl WorkbenchApp {
 
     fn draw_repo_browser(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let mismatch_url = self.browser_url.clone();
+        let parent_url = self.browser_parent_url();
         let current_collection_root = self
             .browser_collection_roots
             .contains(self.browser_url.trim_end_matches('/'));
@@ -4121,7 +4174,7 @@ impl WorkbenchApp {
                 } else if item.is_some() {
                     "已选中 · 右键可用更多操作"
                 } else {
-                    "双击目录进入 · 双击文件查看"
+                    "双击打开 · 首行返回上一层 · 空白处右键"
                 };
                 ui.text(hint)
                     .text_size(13.0)
@@ -4132,9 +4185,14 @@ impl WorkbenchApp {
             // 左树右列表
             let tree_rows = self.browser_tree_rows();
             let mut tree_actions: Vec<(bool, String)> = Vec::new();
+            let mut tree_resp: BTreeMap<String, BrowserTreeResponses> = BTreeMap::new();
+            let mut tree_ctx_new: Option<(String, BrowserTreePart)> = None;
             let items = self.browser_items.clone();
             let mut list_actions: Vec<(u8, usize)> = Vec::new();
             let mut row_resp: BTreeMap<String, Response> = BTreeMap::new();
+            let mut card_resp: Option<Response> = None;
+            let mut list_resp: Option<Response> = None;
+            let mut parent_go = false;
             let selected_url = self.browser_selected.clone();
             let loading = self.browser_loading;
             let error = self.browser_error.clone();
@@ -4200,7 +4258,7 @@ impl WorkbenchApp {
                                 } else {
                                     palette.popup_bg
                                 };
-                                let ((), resp) = ui
+                                let ((arrow_resp, btn_resp), resp) = ui
                                     .row()
                                     .w_fill()
                                     .h(30.0)
@@ -4218,7 +4276,7 @@ impl WorkbenchApp {
                                         } else {
                                             IconName::ChevronRight
                                         };
-                                        if ui
+                                        let arrow_resp = ui
                                             .button(if *expanded { "折叠" } else { "展开" })
                                             .icon(arrow_icon)
                                             .ghost()
@@ -4229,8 +4287,11 @@ impl WorkbenchApp {
                                             } else {
                                                 "展开目录"
                                             })
-                                            .clicked()
-                                        {
+                                            .response();
+                                        if arrow_resp.secondary_clicked() {
+                                            tree_ctx_new =
+                                                Some((url.clone(), BrowserTreePart::Arrow));
+                                        } else if arrow_resp.clicked() {
                                             tree_actions.push((true, url.clone()));
                                         }
                                         ui.icon(if *expanded {
@@ -4250,22 +4311,47 @@ impl WorkbenchApp {
                                         );
                                         let btn =
                                             ui.button(label.as_str()).ghost().small().response();
-                                        if btn.clicked() {
-                                            tree_actions.push((false, url.clone()));
+                                        if btn.secondary_clicked() {
+                                            tree_ctx_new =
+                                                Some((url.clone(), BrowserTreePart::Label));
+                                        } else if btn.clicked() {
+                                            if btn.clicks() >= 2 {
+                                                tree_actions.push((true, url.clone()));
+                                            } else {
+                                                tree_actions.push((false, url.clone()));
+                                            }
                                         }
+                                        (arrow_resp, btn)
                                     });
-                                let _ = resp;
+                                tree_resp.insert(
+                                    url.clone(),
+                                    BrowserTreeResponses {
+                                        row: resp,
+                                        label: btn_resp,
+                                        arrow: arrow_resp,
+                                    },
+                                );
+                                if resp.secondary_clicked() {
+                                    tree_ctx_new = Some((url.clone(), BrowserTreePart::Row));
+                                } else if resp.clicked() {
+                                    if resp.clicks() >= 2 {
+                                        tree_actions.push((true, url.clone()));
+                                    } else {
+                                        tree_actions.push((false, url.clone()));
+                                    }
+                                }
                             });
                     });
                 // 右侧条目列表
-                ui.column()
+                let ((), right_resp) = ui
+                    .column()
                     .w_fill()
                     .h_fill()
                     .bg(color(palette.popup_bg))
                     .border(1.0, color(palette.border))
                     .rounded(10.0)
                     .gap(0.0)
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         ui.row()
                             .w_fill()
                             .h(30.0)
@@ -4298,6 +4384,46 @@ impl WorkbenchApp {
                                     .text_size(13.5)
                                     .text_color(color(palette.dim));
                             });
+                        let parent_enabled = parent_url.is_some();
+                        let parent_hover = palette.hover_bg;
+                        let ((), parent_resp) = ui
+                            .row()
+                            .w_fill()
+                            .h(34.0)
+                            .px(8.0)
+                            .gap(0.0)
+                            .items_center()
+                            .rounded(6.0)
+                            .bg(color(palette.popup_bg))
+                            .hover(move |style| {
+                                if parent_enabled {
+                                    style.bg(color(parent_hover))
+                                } else {
+                                    style
+                                }
+                            })
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::ArrowUp).size(16.0).text_color(color(
+                                    if parent_enabled {
+                                        palette.folder
+                                    } else {
+                                        palette.dim
+                                    },
+                                ));
+                                ui.container(Style::row().w(6.0)).children(|_| {});
+                                ui.text("返回上一层")
+                                    .aria_label("返回上一层")
+                                    .w_fill()
+                                    .text_size(15.0)
+                                    .text_color(color(if parent_enabled {
+                                        palette.text
+                                    } else {
+                                        palette.dim
+                                    }));
+                            });
+                        if parent_enabled && parent_resp.clicked() && parent_resp.clicks() >= 2 {
+                            parent_go = true;
+                        }
                         if let Some(err) = &error {
                             ui.container(Style::column().fill().p(14.0).gap(6.0))
                                 .children(|ui| {
@@ -4346,93 +4472,99 @@ impl WorkbenchApp {
                                     .text_color(color(palette.muted));
                             });
                         } else {
-                            let _ = ui
-                                .list(items.len())
-                                .row_height(34.0)
-                                .fill()
-                                .show(|ui, row| {
-                                    let item = &items[row];
-                                    let is_selected =
-                                        selected_url.as_deref() == Some(item.url.as_str());
-                                    let bg = if is_selected {
-                                        palette.up_cur_bg
-                                    } else {
-                                        palette.popup_bg
-                                    };
-                                    let aria_name = if item.is_dir() {
-                                        format!("▸ {}", item.name)
-                                    } else {
-                                        format!("  {}", item.name)
-                                    };
-                                    let ((), resp) = ui
-                                        .row()
-                                        .w_fill()
-                                        .h(34.0)
-                                        .px(8.0)
-                                        .gap(0.0)
-                                        .items_center()
-                                        .rounded(6.0)
-                                        .bg(color(bg))
-                                        .children_with_response(|ui| {
-                                            ui.icon(file_icon(&item.name, item.is_dir()))
-                                                .size(16.0)
-                                                .text_color(color(if item.is_dir() {
-                                                    palette.folder
-                                                } else {
-                                                    palette.muted
-                                                }));
-                                            ui.container(Style::row().w(6.0)).children(|_| {});
-                                            ui.text(item.name.as_str())
-                                                .aria_label(aria_name)
-                                                .w_fill()
-                                                .text_size(15.0)
-                                                .text_color(color(palette.text))
-                                                .truncate();
-                                            ui.text(svnwb_core::xml::file_suffix(&item.name))
-                                                .w(52.0)
-                                                .text_size(13.5)
-                                                .text_color(color(palette.dim));
-                                            ui.text(item.revision.as_str())
-                                                .w(48.0)
-                                                .mono()
+                            let resp =
+                                ui.list(items.len())
+                                    .row_height(34.0)
+                                    .fill()
+                                    .show(|ui, row| {
+                                        let item = &items[row];
+                                        let is_selected =
+                                            selected_url.as_deref() == Some(item.url.as_str());
+                                        let bg = if is_selected {
+                                            palette.up_cur_bg
+                                        } else {
+                                            palette.popup_bg
+                                        };
+                                        let aria_name = if item.is_dir() {
+                                            format!("▸ {}", item.name)
+                                        } else {
+                                            format!("  {}", item.name)
+                                        };
+                                        let ((), resp) = ui
+                                            .row()
+                                            .w_fill()
+                                            .h(34.0)
+                                            .px(8.0)
+                                            .gap(0.0)
+                                            .items_center()
+                                            .rounded(6.0)
+                                            .bg(color(bg))
+                                            .children_with_response(|ui| {
+                                                ui.icon(file_icon(&item.name, item.is_dir()))
+                                                    .size(16.0)
+                                                    .text_color(color(if item.is_dir() {
+                                                        palette.folder
+                                                    } else {
+                                                        palette.muted
+                                                    }));
+                                                ui.container(Style::row().w(6.0)).children(|_| {});
+                                                ui.text(item.name.as_str())
+                                                    .aria_label(aria_name)
+                                                    .w_fill()
+                                                    .text_size(15.0)
+                                                    .text_color(color(palette.text))
+                                                    .truncate();
+                                                ui.text(svnwb_core::xml::file_suffix(&item.name))
+                                                    .w(52.0)
+                                                    .text_size(13.5)
+                                                    .text_color(color(palette.dim));
+                                                ui.text(item.revision.as_str())
+                                                    .w(48.0)
+                                                    .mono()
+                                                    .text_size(13.5)
+                                                    .text_color(color(palette.muted));
+                                                ui.text(item.author.as_str())
+                                                    .w(86.0)
+                                                    .text_size(13.5)
+                                                    .text_color(color(palette.muted))
+                                                    .truncate();
+                                                ui.text(svnwb_core::xml::fmt_size(
+                                                    (!item.size.is_empty())
+                                                        .then_some(item.size.as_str()),
+                                                ))
+                                                .w(68.0)
                                                 .text_size(13.5)
                                                 .text_color(color(palette.muted));
-                                            ui.text(item.author.as_str())
-                                                .w(86.0)
-                                                .text_size(13.5)
-                                                .text_color(color(palette.muted))
-                                                .truncate();
-                                            ui.text(svnwb_core::xml::fmt_size(
-                                                (!item.size.is_empty())
-                                                    .then_some(item.size.as_str()),
-                                            ))
-                                            .w(68.0)
-                                            .text_size(13.5)
-                                            .text_color(color(palette.muted));
-                                            ui.text(svnwb_core::xml::fmt_date(&item.date))
-                                                .w(136.0)
-                                                .text_size(13.5)
-                                                .text_color(color(palette.muted))
-                                                .truncate();
-                                        });
-                                    row_resp.insert(item.url.clone(), resp);
-                                    if resp.secondary_clicked() {
-                                        list_actions.push((2, row));
-                                    } else if resp.clicked() {
-                                        if resp.clicks() >= 2 {
-                                            list_actions.push((1, row));
-                                        } else {
-                                            list_actions.push((0, row));
+                                                ui.text(svnwb_core::xml::fmt_date(&item.date))
+                                                    .w(136.0)
+                                                    .text_size(13.5)
+                                                    .text_color(color(palette.muted))
+                                                    .truncate();
+                                            });
+                                        row_resp.insert(item.url.clone(), resp);
+                                        if resp.secondary_clicked() {
+                                            list_actions.push((2, row));
+                                        } else if resp.clicked() {
+                                            if resp.clicks() >= 2 {
+                                                list_actions.push((1, row));
+                                            } else {
+                                                list_actions.push((0, row));
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                            list_resp = Some(resp);
                         }
                     });
+                card_resp = Some(right_resp);
             });
             self.browser_row_resp = row_resp;
+            self.browser_tree_resp = tree_resp;
+            self.browser_card_resp = card_resp;
+            self.browser_list_resp = list_resp;
             // 应用树操作
             for (is_toggle, url) in tree_actions {
                 if is_toggle {
+                    self.clear_browser_menus();
                     if self.browser_expanded.contains(&url) {
                         self.browser_expanded.remove(&url);
                     } else {
@@ -4456,11 +4588,19 @@ impl WorkbenchApp {
                     }
                 }
             }
+            let tree_ctx_opened = tree_ctx_new.is_some();
+            let list_ctx_opened = ctx_new.is_some();
+            if let Some((url, part)) = tree_ctx_new {
+                self.clear_browser_menus();
+                self.browser_tree_ctx_url = Some(url);
+                self.browser_tree_ctx_part = part;
+            }
             if let Some(url) = select_url {
                 self.browser_selected = Some(url);
-                self.browser_ctx_url = None;
+                self.clear_browser_menus();
             }
             if let Some(url) = ctx_new {
+                self.clear_browser_menus();
                 self.browser_selected = Some(url.clone());
                 self.browser_ctx_url = Some(url);
             }
@@ -4471,7 +4611,73 @@ impl WorkbenchApp {
                     self.open_cat(item.url.clone());
                 }
             }
-            // 右键菜单（每帧用该行最新响应继续声明）
+            if parent_go && let Some(parent) = parent_url.as_deref() {
+                self.browser_navigate_dir(parent);
+            }
+            if !tree_ctx_opened && !list_ctx_opened {
+                if list_resp.is_some_and(|resp| resp.secondary_clicked()) {
+                    self.clear_browser_menus();
+                    self.browser_blank_ctx = Some(BrowserBlankSource::List);
+                } else if card_resp.is_some_and(|resp| resp.secondary_clicked()) {
+                    self.clear_browser_menus();
+                    self.browser_blank_ctx = Some(BrowserBlankSource::Card);
+                }
+            }
+            // 左侧目录树右键菜单
+            if let Some(ctx_url) = self.browser_tree_ctx_url.clone() {
+                let part = self.browser_tree_ctx_part;
+                let resp = self
+                    .browser_tree_resp
+                    .get(&ctx_url)
+                    .map(|responses| match part {
+                        BrowserTreePart::Row => responses.row,
+                        BrowserTreePart::Label => responses.label,
+                        BrowserTreePart::Arrow => responses.arrow,
+                    });
+                if let Some(resp) = resp {
+                    let is_collection = self.browser_collection_roots.contains(&ctx_url);
+                    let mut menu_action: Option<BrowserMenuAction> = None;
+                    let menu = ui.context_menu(&resp).children(|ui| {
+                        if !is_collection
+                            && ui
+                                .menu_item("检出到…")
+                                .icon(IconName::DownloadLine)
+                                .clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::Checkout(ctx_url.clone()));
+                        }
+                        if !is_collection
+                            && ui.menu_item("导出到…").icon(IconName::UploadLine).clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::Export(ctx_url.clone()));
+                        }
+                        if ui
+                            .menu_item("查看提交记录")
+                            .icon(IconName::History)
+                            .disabled(is_collection)
+                            .clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::ViewLog(ctx_url.clone()));
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("刷新此节点").icon(IconName::Refresh).clicked() {
+                            menu_action = Some(BrowserMenuAction::Refresh(ctx_url.clone()));
+                        }
+                        if ui.menu_item("复制地址").icon(IconName::Copy).clicked() {
+                            menu_action = Some(BrowserMenuAction::Copy(ctx_url.clone()));
+                        }
+                    });
+                    if let Some(action) = menu_action {
+                        self.clear_browser_menus();
+                        self.on_browser_action(ui, action);
+                    } else {
+                        let _ = menu;
+                    }
+                } else {
+                    self.browser_tree_ctx_url = None;
+                }
+            }
+            // 右侧条目行右键菜单（每帧用该行最新响应继续声明）
             if let Some(ctx_url) = self.browser_ctx_url.clone() {
                 if let Some(resp) = self.browser_row_resp.get(&ctx_url).copied() {
                     let is_collection = self.browser_collection_roots.contains(&ctx_url);
@@ -4521,13 +4727,66 @@ impl WorkbenchApp {
                         }
                     });
                     if let Some(action) = menu_action {
-                        self.browser_ctx_url = None;
+                        self.clear_browser_menus();
                         self.on_browser_action(ui, action);
                     } else {
                         let _ = menu;
                     }
                 } else {
                     self.browser_ctx_url = None;
+                }
+            }
+            // 右侧列表空白区域右键菜单
+            if let Some(source) = self.browser_blank_ctx {
+                let target = match source {
+                    BrowserBlankSource::Card => self.browser_card_resp,
+                    BrowserBlankSource::List => self.browser_list_resp,
+                };
+                if let Some(resp) = target {
+                    let parent = self.browser_parent_url();
+                    let url = self.browser_url.clone();
+                    let mut menu_action: Option<BrowserMenuAction> = None;
+                    let mut go_parent = false;
+                    let menu = ui.context_menu(&resp).children(|ui| {
+                        if ui
+                            .menu_item("返回上一层")
+                            .icon(IconName::ArrowUp)
+                            .disabled(parent.is_none())
+                            .clicked()
+                        {
+                            go_parent = true;
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("刷新当前目录")
+                            .icon(IconName::Refresh)
+                            .disabled(url.is_empty())
+                            .clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::Refresh(url.clone()));
+                        }
+                        if ui
+                            .menu_item("复制当前地址")
+                            .icon(IconName::Copy)
+                            .disabled(url.is_empty())
+                            .clicked()
+                        {
+                            menu_action = Some(BrowserMenuAction::Copy(url.clone()));
+                        }
+                    });
+                    if go_parent {
+                        self.clear_browser_menus();
+                        if let Some(parent) = parent.as_deref() {
+                            self.browser_navigate_dir(parent);
+                        }
+                    } else if let Some(action) = menu_action {
+                        self.clear_browser_menus();
+                        self.on_browser_action(ui, action);
+                    } else {
+                        let _ = menu;
+                    }
+                } else {
+                    self.browser_blank_ctx = None;
                 }
             }
             if let Some(action) = toolbar_action {

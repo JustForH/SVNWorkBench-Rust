@@ -2,7 +2,7 @@
 
 面向 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，支持 X11 与 Wayland）构建。界面提供四套内置明暗主题、圆角卡片布局与图标化工作流；所有 SVN 操作均调用系统 `svn` 命令行。
 
-当前版本 **v0.9.1**：分类弹窗宽度、整体字号提升、检出内容树文件/文件夹图标，以及 20px 自绘复选框（28px 点击热区）。
+当前版本 **v0.9.2**：仓库浏览支持首行「返回上一层」、右侧空白区域右键菜单、左侧目录树右键菜单与双击展开/加载。
 
 ## 功能
 
@@ -17,6 +17,8 @@
 ### 仓库浏览器与检出/更新
 
 - 主窗口内切换仓库浏览页：地址栏（支持 `%XX` 编码地址解码显示与最近地址下拉）、刷新、左侧懒加载目录树与右侧六列条目列表（名称/后缀/版本/作者/大小/日期）。
+- 右侧列表首行为「返回上一层」：双击返回上级目录（不越过当前浏览根，位于根时置灰）；右侧空白区域可右键，提供返回上一层、刷新当前目录、复制当前地址。
+- 左侧目录树支持双击展开/加载子目录（同时切换右侧列表），也支持右键菜单：检出到…、导出到…、查看提交记录、刷新此节点、复制地址。
 - 仓库集合根：`svn list` 识别为集合根时回退 HTTP(S) 网页索引（curl，2 MiB / 30 秒上限，复用同源缓存凭据并支持信任证书）；集合根禁止检出、导出与查看记录。
 - 操作条与右键菜单：检出到…、导出到…（目标已存在时确认 `--force`）、查看内容、刷新节点、复制解码后的地址、查看提交记录。
 - 检出/更新选择框：文件级勾选、文件夹/文件类型图标、20px 自绘复选框（28px 点击热区）、懒加载展开、全部勾选/全部取消/反选、排除/恢复清单、同源工作副本状态初始化勾选、异源/文件占用/非空非工作副本校验；通过逐层 `set-depth`（exclude/immediates/infinity）执行检出与增量更新。
@@ -91,7 +93,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 
 - `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）与 hicolor 图标。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标与许可文档；未内嵌 Subversion 客户端，仍调用系统 `svn`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 本机已生成并冒烟：`dist/svnworkbench_0.9.1-1_amd64.deb`、`dist/SVNWorkBench-0.9.1-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.9.2-1_amd64.deb`、`dist/SVNWorkBench-0.9.2-x86_64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
 ## 配置与自定义主题
@@ -130,7 +132,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前共 **172 项自动化测试**，覆盖核心逻辑、配置读写、SVN 命令参数与真实 `svn` 集成，以及无窗口 UI 和真实仓库工作流。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前共 **174 项自动化测试**，覆盖核心逻辑、配置读写、SVN 命令参数与真实 `svn` 集成，以及无窗口 UI 和真实仓库工作流。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 

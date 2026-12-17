@@ -610,6 +610,127 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     assert_eq!(saved.settings().excludes, vec!["sub"]);
 }
 
+#[test]
+fn repo_browser_parent_row_blank_and_tree_context_actions() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping browser interaction UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::create_dir(wc.join("empty")).unwrap();
+    run_svn(&wc, &["add", "empty"]);
+    run_svn(&wc, &["commit", "-m", "add empty dir"]);
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    h.click(Role::Button, "仓库浏览");
+    pump_browser(&mut h, "root", |app| {
+        app.browser_open() && app.browser_item_names().len() == 3
+    });
+    assert!(h.find(Role::Label, "返回上一层").is_some());
+    // 浏览根处双击“返回上一层”不应越出当前浏览根。
+    h.double_click(Role::Label, "返回上一层");
+    h.advance(Duration::from_millis(80));
+    assert_eq!(h.app.browser_item_names().len(), 3);
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(url.as_str())
+    );
+
+    // 非空列表的空白区域同样可以右键刷新当前目录（而不是只在文件/文件夹行上）。
+    let parent_rect = h.get(Role::Label, "返回上一层").rect();
+    let blank_below_rows = (parent_rect.x + parent_rect.w - 24.0, parent_rect.y + 220.0);
+    h.secondary_click_at(blank_below_rows);
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "刷新当前目录").is_some());
+    assert!(
+        h.get(Role::MenuItem, "返回上一层").node.is_disabled(),
+        "浏览根处“返回上一层”应禁用"
+    );
+    h.click(Role::MenuItem, "刷新当前目录");
+    pump_browser(&mut h, "blank refresh root", |app| {
+        app.browser_open() && app.browser_item_names().len() == 3
+    });
+
+    // 右侧列表双击目录进入 → 双击首行返回上一层。
+    h.double_click(Role::Label, "▸ sub");
+    pump_browser(&mut h, "sub listing", |app| {
+        app.browser_item_names() == vec![("b.txt".to_owned(), false)]
+    });
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(format!("{url}/sub").as_str())
+    );
+    h.double_click(Role::Label, "返回上一层");
+    pump_browser(&mut h, "parent row back to root", |app| {
+        app.browser_item_names().len() == 3
+    });
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(url.as_str())
+    );
+
+    // 空目录中右键空白区域：弹出当前目录菜单，复制地址后菜单关闭。
+    h.double_click(Role::Label, "▸ empty");
+    pump_browser(&mut h, "empty listing", |app| {
+        app.browser_item_names().is_empty()
+    });
+    let parent_rect = h.get(Role::Label, "返回上一层").rect();
+    let blank = (parent_rect.x + parent_rect.w - 24.0, parent_rect.y + 150.0);
+    h.secondary_click_at(blank);
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "返回上一层").is_some());
+    assert!(h.find(Role::MenuItem, "刷新当前目录").is_some());
+    assert!(h.find(Role::MenuItem, "复制当前地址").is_some());
+    h.click(Role::MenuItem, "复制当前地址");
+    h.advance(Duration::from_millis(120));
+    assert!(h.app.status_text().contains("已复制地址"));
+    assert!(h.find(Role::MenuItem, "复制当前地址").is_none());
+
+    // 空白右键菜单同样可以返回上一层。
+    h.secondary_click_at(blank);
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "返回上一层");
+    pump_browser(&mut h, "blank menu back to root", |app| {
+        app.browser_item_names().len() == 3
+    });
+
+    // 左侧目录树：展开后可右键、可双击进入。
+    h.click(Role::Button, "展开");
+    h.advance(Duration::from_millis(80));
+    assert!(h.find(Role::Button, "sub").is_some(), "展开后应显示子目录");
+    h.secondary_click(Role::Button, "sub");
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "检出到…").is_some());
+    assert!(h.find(Role::MenuItem, "查看提交记录").is_some());
+    assert!(h.find(Role::MenuItem, "刷新此节点").is_some());
+    assert!(h.find(Role::MenuItem, "复制地址").is_some());
+    h.click(Role::MenuItem, "刷新此节点");
+    pump_browser(&mut h, "tree node refresh", |app| {
+        app.browser_open() && app.browser_item_names().len() == 3
+    });
+    h.double_click(Role::Button, "sub");
+    pump_browser(&mut h, "tree double click sub", |app| {
+        app.browser_item_names() == vec![("b.txt".to_owned(), false)]
+    });
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(format!("{url}/sub").as_str())
+    );
+    let folded_arrows = h
+        .all(Role::Button)
+        .into_iter()
+        .filter(|button| button.name() == Some("折叠"))
+        .count();
+    assert!(
+        folded_arrows >= 2,
+        "双击左侧目录应展开该目录树节点（折叠按钮数 {folded_arrows}）"
+    );
+}
 fn pump_diff_or_ask(harness: &mut Harness<WorkbenchApp>, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

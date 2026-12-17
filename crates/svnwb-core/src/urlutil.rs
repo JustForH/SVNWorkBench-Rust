@@ -127,6 +127,24 @@ pub fn normalize_svn_url(url: &str) -> String {
     decode_svn_url(url.trim_end_matches('/'))
 }
 
+/// 在浏览根 `root` 之内返回 `url` 的上一级地址；已位于根或不在根下时返回 `None`。
+/// 保持内部 URL 的原始百分号编码，不跨越浏览根。
+pub fn parent_url_within(url: &str, root: &str) -> Option<String> {
+    let url = url.trim_end_matches('/');
+    let root = root.trim_end_matches('/');
+    if url.is_empty() || root.is_empty() || url == root {
+        return None;
+    }
+    if url.len() <= root.len()
+        || !url.starts_with(root)
+        || url.as_bytes().get(root.len()) != Some(&b'/')
+    {
+        return None;
+    }
+    let (parent, _) = url.rsplit_once('/')?;
+    (parent.len() >= root.len()).then(|| parent.to_owned())
+}
+
 /// 整理最近浏览地址：去空、解码百分号、去尾部斜杠、按地址去重、保持顺序、限制条数。
 pub fn normalize_recent_urls(values: &[String], limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -272,6 +290,47 @@ mod tests {
             ("src", true),
         ];
         assert_eq!(checked_to_excludes(checked), s(&["docs", "lib/Win"]));
+    }
+
+    #[test]
+    fn parent_url_stays_within_browser_root() {
+        assert_eq!(
+            parent_url_within(
+                "https://example.com/svn/repo/docs/guide.md",
+                "https://example.com/svn/repo"
+            )
+            .as_deref(),
+            Some("https://example.com/svn/repo/docs")
+        );
+        assert_eq!(
+            parent_url_within(
+                "https://example.com/svn/repo/%E4%B8%AD%E6%96%87",
+                "https://example.com/svn/repo"
+            )
+            .as_deref(),
+            Some("https://example.com/svn/repo")
+        );
+        assert_eq!(
+            parent_url_within(
+                "https://example.com/svn/repo",
+                "https://example.com/svn/repo"
+            ),
+            None
+        );
+        assert_eq!(
+            parent_url_within(
+                "https://example.com/svn/repo2/docs",
+                "https://example.com/svn/repo"
+            ),
+            None
+        );
+        assert_eq!(
+            parent_url_within(
+                "https://example.com/svn/other",
+                "https://example.com/svn/repo"
+            ),
+            None
+        );
     }
 
     #[test]
