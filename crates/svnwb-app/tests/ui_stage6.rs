@@ -40,7 +40,12 @@ fn credentials_dialog_lists_confirms_and_deletes_cached_credentials() {
     harness.frame();
     assert!(harness.app.credentials_open());
     assert_eq!(harness.app.credential_files(), vec!["aaaa", "bbbb"]);
-    assert!(harness.find(Role::Dialog, "SVN 登录凭据").is_some());
+    let credentials = harness.find(Role::Dialog, "SVN 登录凭据").unwrap();
+    assert!(
+        credentials.rect().w >= 760.0,
+        "凭据弹窗应加宽，实际 {}",
+        credentials.rect().w
+    );
     assert!(harness.find(Role::Label, "alice").is_some());
     assert!(
         harness

@@ -37,6 +37,19 @@ pub fn file_icon(name: &str, is_dir: bool) -> IconName {
     }
 }
 
+/// 检出/更新内容树中的行图标：目录按展开状态显示文件夹，文件按扩展名显示类型图标。
+pub fn checkout_row_icon(name: &str, is_dir: bool, expanded: bool) -> IconName {
+    if is_dir {
+        if expanded {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        }
+    } else {
+        file_icon(name, false)
+    }
+}
+
 /// SVN 状态对应图标。
 pub fn status_icon(status: ItemStatus) -> IconName {
     match status {
@@ -73,6 +86,17 @@ mod tests {
         assert_eq!(file_icon("notes.txt", false), IconName::FileText);
         assert_eq!(file_icon("unknown.xyz", false), IconName::File);
         assert_eq!(file_icon(".bashrc", false), IconName::File);
+        // 检出行图标：目录用文件夹（展开/折叠），文件按类型
+        assert_eq!(checkout_row_icon("src", true, false), IconName::Folder);
+        assert_eq!(checkout_row_icon("src", true, true), IconName::FolderOpen);
+        assert_eq!(
+            checkout_row_icon("main.rs", false, false),
+            IconName::FileCode
+        );
+        assert_eq!(
+            checkout_row_icon("readme.txt", false, false),
+            IconName::FileText
+        );
     }
 
     #[test]

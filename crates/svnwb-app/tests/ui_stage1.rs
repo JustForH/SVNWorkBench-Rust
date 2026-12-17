@@ -369,7 +369,12 @@ fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     harness.type_text("fix: logo missing");
     harness.click(Role::Button, "提交");
     harness.frame();
-    assert!(harness.find(Role::Dialog, "确认提交").is_some());
+    let commit_dialog = harness.find(Role::Dialog, "确认提交").unwrap();
+    assert!(
+        commit_dialog.rect().w >= 600.0,
+        "确认提交弹窗应加宽，实际 {}",
+        commit_dialog.rect().w
+    );
     assert!(harness.find(Role::Button, "确认提交（演示）").is_some());
 
     // 取消后对话框关闭，勾选与说明保留。

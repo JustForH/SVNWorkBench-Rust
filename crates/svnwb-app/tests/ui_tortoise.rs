@@ -202,6 +202,12 @@ fn update_to_revision_cleanup_branch_and_switch_workflow() {
     let branch_url = format!("{url}/branches/feature");
     open_overflow(&mut h, "创建分支 / 标签…");
     wait_find(&mut h, Role::Dialog, "创建分支 / 标签", "branch dialog");
+    let branch = h.find(Role::Dialog, "创建分支 / 标签").unwrap();
+    assert!(
+        branch.rect().w >= 660.0,
+        "分支/标签弹窗应加宽，实际 {}",
+        branch.rect().w
+    );
     replace_input(&mut h, "目标地址", &branch_url);
     replace_input(&mut h, "分支提交说明", "create feature branch");
     h.click(Role::Button, "创建");
@@ -227,6 +233,12 @@ fn update_to_revision_cleanup_branch_and_switch_workflow() {
         Role::Dialog,
         "切换 / 重定位工作副本",
         "switch dialog",
+    );
+    let switch = h.find(Role::Dialog, "切换 / 重定位工作副本").unwrap();
+    assert!(
+        switch.rect().w >= 620.0,
+        "切换/重定位弹窗应加宽，实际 {}",
+        switch.rect().w
     );
     replace_input(&mut h, "目标地址", &branch_url);
     h.click(Role::Button, "执行切换");
@@ -341,6 +353,12 @@ fn resolve_conflict_dialog_marks_real_conflict_resolved() {
 
     open_overflow(&mut h, "解决冲突…");
     wait_find(&mut h, Role::Dialog, "解决冲突", "resolve dialog");
+    let resolve = h.find(Role::Dialog, "解决冲突").unwrap();
+    assert!(
+        resolve.rect().w >= 620.0,
+        "解决冲突弹窗应加宽，实际 {}",
+        resolve.rect().w
+    );
     assert!(h.find(Role::Label, "a.txt").is_some());
     h.click(Role::Button, "标记为已解决");
     pump_until(&mut h, "resolve", |app| {

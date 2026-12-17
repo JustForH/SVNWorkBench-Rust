@@ -33,6 +33,18 @@ fn shell_exposes_sidebar_icons_and_theme_tokens() {
     assert_eq!(theme.accent, Color::hex(0x2b66d2));
     assert_eq!(theme.radius_lg, 12.0);
     assert!(h.app.initial_theme().motion > 0.0);
+    // 字体整体放大：正文 15px、小号 13px，避免小字号发虚。
+    assert!(theme.font_size >= 15.0, "body font {}", theme.font_size);
+    assert!(
+        theme.font_size_sm >= 13.0,
+        "small font {}",
+        theme.font_size_sm
+    );
+    assert!(
+        theme.control_height >= 32.0,
+        "control height {}",
+        theme.control_height
+    );
 
     for name in [
         "工作副本",
@@ -68,7 +80,12 @@ fn command_palette_filters_and_opens_workspace_settings() {
     h.click(Role::Button, "命令面板");
     settle_ms(&mut h, 160);
     assert!(h.app.command_palette_open());
-    assert!(h.find(Role::Dialog, "命令面板").is_some());
+    let palette = h.find(Role::Dialog, "命令面板").unwrap();
+    assert!(
+        palette.rect().w >= 620.0,
+        "命令面板应加宽，实际 {}",
+        palette.rect().w
+    );
     let input = h.get(Role::TextInput, "搜索命令").center();
     h.click_at(input);
     h.type_text("工作副本");
@@ -79,7 +96,12 @@ fn command_palette_filters_and_opens_workspace_settings() {
     settle_ms(&mut h, 160);
     assert!(!h.app.command_palette_open());
     assert_eq!(h.app.workflow_dialog_open(), Some("workspace"));
-    assert!(h.find(Role::Dialog, "工作副本与仓库").is_some());
+    let workspace = h.find(Role::Dialog, "工作副本与仓库").unwrap();
+    assert!(
+        workspace.rect().w >= 600.0,
+        "工作副本弹窗应加宽，实际 {}",
+        workspace.rect().w
+    );
     assert!(h.find(Role::TextInput, "工作副本").is_some());
     assert!(h.find(Role::TextInput, "SVN 地址").is_some());
 
@@ -122,7 +144,12 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
     h.click(Role::MenuItem, "更新到版本…");
     settle_ms(&mut h, 160);
     assert_eq!(h.app.workflow_dialog_open(), Some("update_to_rev"));
-    assert!(h.find(Role::Dialog, "更新到版本").is_some());
+    let update = h.find(Role::Dialog, "更新到版本").unwrap();
+    assert!(
+        update.rect().w >= 540.0,
+        "更新到版本弹窗应加宽，实际 {}",
+        update.rect().w
+    );
     h.click(Role::Button, "取消");
     settle_ms(&mut h, 120);
     assert_eq!(h.app.workflow_dialog_open(), None);
@@ -138,7 +165,12 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
     h.click_at(row);
     settle_ms(&mut h, 160);
     assert_eq!(h.app.workflow_dialog_open(), Some("cleanup"));
-    assert!(h.find(Role::Dialog, "清理工作副本").is_some());
+    let cleanup = h.find(Role::Dialog, "清理工作副本").unwrap();
+    assert!(
+        cleanup.rect().w >= 540.0,
+        "清理弹窗应加宽，实际 {}",
+        cleanup.rect().w
+    );
     assert!(
         h.find(Role::CheckBox, "同时压缩原始副本（--vacuum-pristines）")
             .is_some()
@@ -152,6 +184,12 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
     h.click(Role::MenuItem, "切换 / 重定位…");
     settle_ms(&mut h, 160);
     assert_eq!(h.app.workflow_dialog_open(), Some("wc_change"));
+    let wc_change = h.find(Role::Dialog, "切换 / 重定位工作副本").unwrap();
+    assert!(
+        wc_change.rect().w >= 620.0,
+        "切换/重定位弹窗应加宽，实际 {}",
+        wc_change.rect().w
+    );
     assert!(h.find(Role::TextInput, "目标地址").is_some());
     assert!(h.find(Role::Button, "执行切换").is_some());
     h.click(Role::Button, "取消");

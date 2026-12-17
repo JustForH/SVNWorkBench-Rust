@@ -11,7 +11,7 @@ use svnwb_core::status::{ChangeEntry, status_visual};
 use svnwb_core::theme::{Palette, Rgb};
 
 /// 单行高度（逻辑像素）。
-pub const ROW_HEIGHT: f32 = 36.0;
+pub const ROW_HEIGHT: f32 = 38.0;
 /// 勾选框热区宽度：从行左缘 0 到这个宽度内都算点中勾选框。
 pub const CHECK_ZONE_WIDTH: f32 = 46.0;
 /// 状态列起始 x。
@@ -123,23 +123,23 @@ fn draw_row(
 
     draw_checkbox(p, checked, palette, row_bg);
 
-    let status_font = Font::ui(13.0).weight(FontWeight::MEDIUM);
-    let rev_font = Font::mono(12.0);
-    let path_font = Font::mono(12.5);
+    let status_font = Font::ui(15.0).weight(FontWeight::MEDIUM);
+    let rev_font = Font::mono(13.5);
+    let path_font = Font::mono(14.0);
     let fg = cpui::Color::hex(visual.foreground.hex_u32());
     let muted = cpui::Color::hex(palette.muted.hex_u32());
     let text = cpui::Color::hex(palette.text.hex_u32());
     let dim = cpui::Color::hex(palette.dim.hex_u32());
 
     // 状态图标（线性图标）+ 短标签
-    let icon_rect = Rect::new(STATUS_X + 2.0, (h - 14.0) / 2.0, 14.0, 14.0);
+    let icon_rect = Rect::new(STATUS_X + 2.0, (h - 16.0) / 2.0, 16.0, 16.0);
     p.icon(status_icon(entry.status), icon_rect, fg);
     let short = entry
         .status
         .label()
         .split_once(' ')
         .map_or(entry.status.label(), |(_, label)| label);
-    p.text(status_font, (STATUS_X + 21.0, TEXT_Y), short, fg);
+    p.text(status_font, (STATUS_X + 23.0, TEXT_Y), short, fg);
 
     p.text(
         rev_font,
@@ -154,7 +154,7 @@ fn draw_row(
         let icon_color = muted;
         p.icon(
             icon_name,
-            Rect::new(PATH_X, (h - 14.0) / 2.0, 14.0, 14.0),
+            Rect::new(PATH_X, (h - 16.0) / 2.0, 16.0, 16.0),
             icon_color,
         );
         let label = fit_text(p, path_font, &entry.path, w - PATH_X - 32.0);
@@ -163,7 +163,7 @@ fn draw_row(
         } else {
             text
         };
-        p.text(path_font, (PATH_X + 20.0, TEXT_Y - 0.5), label, path_color);
+        p.text(path_font, (PATH_X + 22.0, TEXT_Y - 0.5), label, path_color);
     }
 }
 

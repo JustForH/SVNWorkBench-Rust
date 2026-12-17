@@ -31,7 +31,7 @@ use svnwb_svn::{
 };
 
 use crate::browser::{BrowserItem, BrowserReply, BrowserService, Listing};
-use crate::icons::{file_icon, status_icon, theme_icon};
+use crate::icons::{checkout_row_icon, file_icon, status_icon, theme_icon};
 
 use crate::sample::sample_changes;
 use crate::theme::{color, cpui_theme};
@@ -2959,7 +2959,7 @@ impl WorkbenchApp {
         let mut more_action: Option<&'static str> = None;
         ui.row()
             .w_fill()
-            .h(42.0)
+            .h(48.0)
             .px(12.0)
             .gap(6.0)
             .items_center()
@@ -2981,10 +2981,10 @@ impl WorkbenchApp {
                 });
                 ui.text(WINDOW_TITLE)
                     .font_bold()
-                    .text_size(14.0)
+                    .text_size(16.0)
                     .text_color(color(palette.text));
                 ui.text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .text_size(11.0)
+                    .text_size(13.0)
                     .text_color(color(palette.dim));
                 ui.spacer();
 
@@ -3002,18 +3002,18 @@ impl WorkbenchApp {
                 if !summary.is_empty() {
                     let pill_palette = palette.clone();
                     ui.row()
-                        .h(24.0)
-                        .px(9.0)
-                        .gap(5.0)
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(6.0)
                         .items_center()
                         .bg(color(palette.head_bg))
-                        .rounded(6.0)
+                        .rounded(7.0)
                         .children(|ui| {
                             ui.icon(IconName::FolderOpen)
                                 .size(13.0)
                                 .text_color(color(pill_palette.muted));
                             ui.text(summary.as_str())
-                                .text_size(11.5)
+                                .text_size(13.5)
                                 .text_color(color(pill_palette.muted));
                         });
                 }
@@ -3217,7 +3217,7 @@ impl WorkbenchApp {
         let palette = palette.clone();
         let label = label.to_owned();
         let response = ui
-            .canvas(Sizing::FILL, 30.0)
+            .canvas(Sizing::FILL, 34.0)
             .aria_role(Role::Button)
             .aria_label(label.as_str())
             .paint(move |p| {
@@ -3240,29 +3240,29 @@ impl WorkbenchApp {
                 };
                 p.icon(
                     icon,
-                    Rect::new(10.0, (h - 15.0) / 2.0, 15.0, 15.0),
+                    Rect::new(10.0, (h - 17.0) / 2.0, 17.0, 17.0),
                     color(icon_color),
                 );
-                let font = Font::ui(13.0).weight(if active {
+                let font = Font::ui(15.0).weight(if active {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 });
-                p.text(font, (33.0, (h - 17.0) / 2.0), &label, color(palette.text));
+                p.text(font, (36.0, (h - 20.0) / 2.0), &label, color(palette.text));
                 if let Some(count) = badge {
                     let text = count.to_string();
-                    let f = Font::ui(11.0);
+                    let f = Font::ui(13.0);
                     let tw = p.measure(f, &text);
-                    let bw = (tw + 12.0).max(20.0);
+                    let bw = (tw + 14.0).max(22.0);
                     let bx = w - bw - 8.0;
                     p.rounded(
-                        Rect::new(bx, (h - 18.0) / 2.0, bw, 18.0),
-                        9.0,
+                        Rect::new(bx, (h - 20.0) / 2.0, bw, 20.0),
+                        10.0,
                         color(palette.head_bg),
                     );
                     p.text(
                         f,
-                        (bx + (bw - tw) / 2.0, (h - 15.0) / 2.0),
+                        (bx + (bw - tw) / 2.0, (h - 17.0) / 2.0),
                         text,
                         color(palette.muted),
                     );
@@ -3272,7 +3272,7 @@ impl WorkbenchApp {
     }
 
     fn section_label(ui: &mut Ui<'_>, palette: &Palette, text: &str) {
-        ui.text(text).text_size(11.0).text_color(color(palette.dim));
+        ui.text(text).text_size(13.0).text_color(color(palette.dim));
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
@@ -3327,11 +3327,11 @@ impl WorkbenchApp {
                         ui.column().w_fill().gap(1.0).children(|ui| {
                             ui.text(repo_title.as_str())
                                 .font_bold()
-                                .text_size(13.0)
+                                .text_size(15.0)
                                 .text_color(color(palette.text))
                                 .truncate();
                             ui.text(wc_name.as_str())
-                                .text_size(11.5)
+                                .text_size(13.5)
                                 .text_color(color(palette.muted))
                                 .truncate();
                         });
@@ -3395,7 +3395,7 @@ impl WorkbenchApp {
                     toggle_trust = true;
                 }
                 ui.text("极简主题 · 简洁工作台")
-                    .text_size(10.5)
+                    .text_size(12.0)
                     .text_color(color(palette.dim));
             });
         if toggle_trust {
@@ -3419,21 +3419,21 @@ impl WorkbenchApp {
         let total = self.changes.len();
         ui.row()
             .w_fill()
-            .h(26.0)
+            .h(30.0)
             .px(6.0)
             .gap(0.0)
             .items_center()
             .children(|ui| {
                 ui.text("勾选")
                     .w(change_list::STATUS_X)
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.dim));
                 ui.text("状态 · 修订")
                     .w(change_list::STATUS_WIDTH + change_list::REV_WIDTH)
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.dim));
                 ui.text(format!("路径 · 已勾选 {checked} / {total}"))
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.dim));
             });
     }
@@ -3442,7 +3442,7 @@ impl WorkbenchApp {
         ui.column().w_fill().gap(4.0).children(|ui| {
             ui.row()
                 .w_fill()
-                .h(26.0)
+                .h(30.0)
                 .gap(6.0)
                 .items_center()
                 .children(|ui| {
@@ -3456,7 +3456,7 @@ impl WorkbenchApp {
                         self.toggle_log_panel_manual();
                     }
                     ui.text("执行 SVN 命令时自动展开，完成后自动折叠")
-                        .text_size(11.5)
+                        .text_size(13.5)
                         .text_color(color(palette.dim));
                     ui.spacer();
                     if ui
@@ -3484,14 +3484,14 @@ impl WorkbenchApp {
                         if self.log_lines[start..].is_empty() {
                             ui.text("（暂无日志）")
                                 .mono()
-                                .text_size(11.5)
+                                .text_size(13.5)
                                 .text_color(color(palette_snapshot.muted));
                         }
                         for line in &self.log_lines[start..] {
                             let c = log_color(line.kind, &palette_snapshot);
                             ui.text(&line.text)
                                 .mono()
-                                .text_size(11.5)
+                                .text_size(13.5)
                                 .text_color(c)
                                 .truncate();
                         }
@@ -3513,7 +3513,7 @@ impl WorkbenchApp {
             .children(|ui| {
                 ui.column().w_fill().gap(2.0).children(|ui| {
                     ui.text("提交说明")
-                        .text_size(11.0)
+                        .text_size(13.0)
                         .text_color(color(palette.muted));
                     let _ = ui
                         .text_input(&mut self.commit_message)
@@ -3522,7 +3522,7 @@ impl WorkbenchApp {
                         .placeholder("描述本次提交（必填）…");
                 });
                 ui.text(format!("已勾选 {checked} / {total}"))
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.muted));
                 if ui
                     .button("提交")
@@ -3568,7 +3568,7 @@ impl WorkbenchApp {
                 ui.column().w_fill().gap(2.0).children(|ui| {
                     ui.text("本地改动")
                         .font_bold()
-                        .text_size(17.0)
+                        .text_size(20.0)
                         .text_color(color(palette.text));
                     let subtitle = if self.wc_path.trim().is_empty() {
                         "尚未选择工作副本".to_owned()
@@ -3577,7 +3577,7 @@ impl WorkbenchApp {
                     };
                     ui.text(subtitle)
                         .mono()
-                        .text_size(11.5)
+                        .text_size(13.5)
                         .text_color(color(palette.muted))
                         .truncate();
                 });
@@ -3689,10 +3689,10 @@ impl WorkbenchApp {
                                 .text_color(color(palette.success));
                             ui.text("工作副本干净")
                                 .font_bold()
-                                .text_size(14.0)
+                                .text_size(16.0)
                                 .text_color(color(palette.text));
                             ui.text("没有本地改动，一切已提交")
-                                .text_size(12.0)
+                                .text_size(14.0)
                                 .text_color(color(palette.muted));
                         });
                     } else {
@@ -3869,6 +3869,7 @@ impl WorkbenchApp {
 
         let _ = ui
             .dialog("commit_confirm")
+            .w(620.0)
             .title("确认提交")
             .children(|ui| {
                 ui.text(format!(
@@ -3887,7 +3888,7 @@ impl WorkbenchApp {
                         for path in &paths {
                             ui.text(path)
                                 .mono()
-                                .text_size(12.0)
+                                .text_size(14.0)
                                 .text_color(color(palette.text))
                                 .truncate();
                         }
@@ -3948,12 +3949,12 @@ impl WorkbenchApp {
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 ui.text("仓库浏览")
                     .font_bold()
-                    .text_size(17.0)
+                    .text_size(20.0)
                     .text_color(color(palette.text));
                 if !self.browser_url.trim().is_empty() {
                     ui.text(short_url(&self.browser_url))
                         .mono()
-                        .text_size(11.5)
+                        .text_size(13.5)
                         .text_color(color(palette.muted))
                         .truncate();
                 }
@@ -3967,7 +3968,7 @@ impl WorkbenchApp {
                         .rounded(6.0)
                         .children(|ui| {
                             ui.text("仓库集合根")
-                                .text_size(11.0)
+                                .text_size(13.0)
                                 .text_color(color(palette.warning));
                         });
                 }
@@ -4123,7 +4124,7 @@ impl WorkbenchApp {
                     "双击目录进入 · 双击文件查看"
                 };
                 ui.text(hint)
-                    .text_size(11.0)
+                    .text_size(13.0)
                     .text_color(color(palette.dim))
                     .truncate();
             });
@@ -4159,7 +4160,7 @@ impl WorkbenchApp {
                                     .size(13.0)
                                     .text_color(color(palette.dim));
                                 ui.text("目录")
-                                    .text_size(11.0)
+                                    .text_size(13.0)
                                     .text_color(color(palette.dim));
                             });
                         if self.browser_root_url.is_empty() {
@@ -4175,14 +4176,14 @@ impl WorkbenchApp {
                                     .size(28.0)
                                     .text_color(color(palette.dim));
                                 ui.text("输入地址并点“转到”开始浏览")
-                                    .text_size(11.5)
+                                    .text_size(13.5)
                                     .text_color(color(palette.muted));
                             });
                             return;
                         }
                         if tree_rows.is_empty() {
                             ui.text("（暂无目录）")
-                                .text_size(11.5)
+                                .text_size(13.5)
                                 .text_color(color(palette.muted));
                             return;
                         }
@@ -4274,27 +4275,27 @@ impl WorkbenchApp {
                             .children(|ui| {
                                 ui.text("名称")
                                     .w_fill()
-                                    .text_size(11.5)
+                                    .text_size(13.5)
                                     .text_color(color(palette.dim));
                                 ui.text("后缀")
-                                    .w(46.0)
-                                    .text_size(11.5)
+                                    .w(52.0)
+                                    .text_size(13.5)
                                     .text_color(color(palette.dim));
                                 ui.text("版本")
-                                    .w(44.0)
-                                    .text_size(11.5)
+                                    .w(48.0)
+                                    .text_size(13.5)
                                     .text_color(color(palette.dim));
                                 ui.text("作者")
-                                    .w(78.0)
-                                    .text_size(11.5)
+                                    .w(86.0)
+                                    .text_size(13.5)
                                     .text_color(color(palette.dim));
                                 ui.text("大小")
-                                    .w(60.0)
-                                    .text_size(11.5)
+                                    .w(68.0)
+                                    .text_size(13.5)
                                     .text_color(color(palette.dim));
                                 ui.text("日期")
-                                    .w(104.0)
-                                    .text_size(11.5)
+                                    .w(136.0)
+                                    .text_size(13.5)
                                     .text_color(color(palette.dim));
                             });
                         if let Some(err) = &error {
@@ -4308,7 +4309,7 @@ impl WorkbenchApp {
                                         .text_color(color(palette.error));
                                     for line in err.lines() {
                                         ui.text(line)
-                                            .text_size(11.5)
+                                            .text_size(13.5)
                                             .text_color(color(palette.muted));
                                     }
                                 });
@@ -4325,7 +4326,7 @@ impl WorkbenchApp {
                                     .size(28.0)
                                     .text_color(color(palette.muted));
                                 ui.text("正在加载目录…")
-                                    .text_size(12.0)
+                                    .text_size(14.0)
                                     .text_color(color(palette.muted));
                             });
                         } else if items.is_empty() {
@@ -4341,13 +4342,13 @@ impl WorkbenchApp {
                                     .size(30.0)
                                     .text_color(color(palette.dim));
                                 ui.text("空目录")
-                                    .text_size(12.0)
+                                    .text_size(14.0)
                                     .text_color(color(palette.muted));
                             });
                         } else {
                             let _ = ui
                                 .list(items.len())
-                                .row_height(32.0)
+                                .row_height(34.0)
                                 .fill()
                                 .show(|ui, row| {
                                     let item = &items[row];
@@ -4366,7 +4367,7 @@ impl WorkbenchApp {
                                     let ((), resp) = ui
                                         .row()
                                         .w_fill()
-                                        .h(32.0)
+                                        .h(34.0)
                                         .px(8.0)
                                         .gap(0.0)
                                         .items_center()
@@ -4374,7 +4375,7 @@ impl WorkbenchApp {
                                         .bg(color(bg))
                                         .children_with_response(|ui| {
                                             ui.icon(file_icon(&item.name, item.is_dir()))
-                                                .size(15.0)
+                                                .size(16.0)
                                                 .text_color(color(if item.is_dir() {
                                                     palette.folder
                                                 } else {
@@ -4384,33 +4385,33 @@ impl WorkbenchApp {
                                             ui.text(item.name.as_str())
                                                 .aria_label(aria_name)
                                                 .w_fill()
-                                                .text_size(13.0)
+                                                .text_size(15.0)
                                                 .text_color(color(palette.text))
                                                 .truncate();
                                             ui.text(svnwb_core::xml::file_suffix(&item.name))
-                                                .w(46.0)
-                                                .text_size(11.5)
+                                                .w(52.0)
+                                                .text_size(13.5)
                                                 .text_color(color(palette.dim));
                                             ui.text(item.revision.as_str())
-                                                .w(44.0)
+                                                .w(48.0)
                                                 .mono()
-                                                .text_size(11.5)
+                                                .text_size(13.5)
                                                 .text_color(color(palette.muted));
                                             ui.text(item.author.as_str())
-                                                .w(78.0)
-                                                .text_size(11.5)
+                                                .w(86.0)
+                                                .text_size(13.5)
                                                 .text_color(color(palette.muted))
                                                 .truncate();
                                             ui.text(svnwb_core::xml::fmt_size(
                                                 (!item.size.is_empty())
                                                     .then_some(item.size.as_str()),
                                             ))
-                                            .w(60.0)
-                                            .text_size(11.5)
+                                            .w(68.0)
+                                            .text_size(13.5)
                                             .text_color(color(palette.muted));
                                             ui.text(svnwb_core::xml::fmt_date(&item.date))
-                                                .w(104.0)
-                                                .text_size(11.5)
+                                                .w(136.0)
+                                                .text_size(13.5)
                                                 .text_color(color(palette.muted))
                                                 .truncate();
                                         });
@@ -4552,7 +4553,7 @@ impl WorkbenchApp {
         let mut changed = false;
         let palette = palette.clone();
         let title = format!("检出 / 更新 · {}", short_url(&state.url));
-        let _ = ui.dialog(key).title(title).children(|ui| {
+        let _ = ui.dialog(key).w(780.0).title(title).children(|ui| {
             ui.text(decode_svn_url(&state.url))
                 .text_sm()
                 .text_color(color(palette.muted))
@@ -4593,7 +4594,7 @@ impl WorkbenchApp {
             });
             ui.column()
                 .w_fill()
-                .h(230.0)
+                .h(300.0)
                 .bg(color(palette.surface))
                 .border(1.0, color(palette.border))
                 .rounded(8.0)
@@ -4614,7 +4615,7 @@ impl WorkbenchApp {
                     let mut actions: Vec<CheckoutUiAction> = Vec::new();
                     let _ = ui
                         .list(rows_snapshot.len())
-                        .row_height(28.0)
+                        .row_height(34.0)
                         .fill()
                         .show(|ui, idx| {
                             let row = &rows_snapshot[idx];
@@ -4629,8 +4630,8 @@ impl WorkbenchApp {
                             let mut do_expand = false;
                             ui.row()
                                 .w_fill()
-                                .h(28.0)
-                                .gap(2.0)
+                                .h(34.0)
+                                .gap(4.0)
                                 .items_center()
                                 .bg(color(bg))
                                 .children(|ui| {
@@ -4658,6 +4659,13 @@ impl WorkbenchApp {
                                     {
                                         do_toggle = true;
                                     }
+                                    ui.icon(checkout_row_icon(&row.name, row.is_dir, row.expanded))
+                                        .size(16.0)
+                                        .text_color(color(if row.is_dir {
+                                            palette.folder
+                                        } else {
+                                            palette.muted
+                                        }));
                                     let label = if row.loading {
                                         "（加载中…）".to_owned()
                                     } else if row.error.is_some() {
@@ -4667,11 +4675,6 @@ impl WorkbenchApp {
                                     } else {
                                         row.name.clone()
                                     };
-                                    let color_name = if row.is_dir {
-                                        palette.accent
-                                    } else {
-                                        palette.text
-                                    };
                                     let response = ui.button(label).ghost().small().response();
                                     if response.clicked() {
                                         if response.clicks() >= 2 && row.is_dir {
@@ -4680,7 +4683,6 @@ impl WorkbenchApp {
                                             do_select = true;
                                         }
                                     }
-                                    let _ = color_name;
                                 });
                             if do_toggle {
                                 actions.push(CheckoutUiAction::Toggle(row.rel.clone()));
@@ -4805,10 +4807,10 @@ impl WorkbenchApp {
         let mut encoding_choice: Option<Option<&'static str>> = None;
         let tail = short_url(&cat.url);
         let title = format!("查看内容 · {tail}");
-        let _ = ui.dialog(key).title(title).children(|ui| {
+        let _ = ui.dialog(key).w(880.0).title(title).children(|ui| {
             ui.text(decode_svn_url(&cat.url))
                 .mono()
-                .text_size(12.0)
+                .text_size(14.0)
                 .text_color(color(palette.muted))
                 .truncate();
             let _ = ui
@@ -4816,7 +4818,7 @@ impl WorkbenchApp {
                 .read_only()
                 .mono()
                 .no_wrap()
-                .multiline(14)
+                .multiline(20)
                 .w_fill();
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 ui.text(note.as_str())
@@ -4882,7 +4884,7 @@ impl WorkbenchApp {
         let mut close = false;
         let mut copy = false;
         let title = format!("差异对比 · {}", diff.title);
-        let _ = ui.dialog(key).title(title).children(|ui| {
+        let _ = ui.dialog(key).w(920.0).title(title).children(|ui| {
             ui.row().w_fill().gap(10.0).items_center().children(|ui| {
                 ui.row()
                     .h(22.0)
@@ -4897,7 +4899,7 @@ impl WorkbenchApp {
                             .text_color(color(palette.diff.added_fg));
                         ui.text(format!("+{}", diff.stats.added))
                             .mono()
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.diff.added_fg));
                     });
                 ui.row()
@@ -4913,22 +4915,22 @@ impl WorkbenchApp {
                             .text_color(color(palette.tree.deleted));
                         ui.text(format!("-{}", diff.stats.removed))
                             .mono()
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.tree.deleted));
                     });
                 ui.text(format!("{} 个变更块", diff.stats.hunks))
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.muted));
                 ui.spacer();
                 ui.text(format!("共 {} 行", total))
-                    .text_size(11.0)
+                    .text_size(13.0)
                     .text_color(color(palette.dim));
             });
             if shown.is_empty() {
                 ui.container(
                     Style::column()
                         .w_fill()
-                        .h(180.0)
+                        .h(240.0)
                         .items_center()
                         .justify_center(),
                 )
@@ -4937,7 +4939,7 @@ impl WorkbenchApp {
                         .size(28.0)
                         .text_color(color(palette.success));
                     ui.text("（没有差异）")
-                        .text_size(12.5)
+                        .text_size(14.5)
                         .text_color(color(palette.muted));
                 });
             } else {
@@ -4949,7 +4951,7 @@ impl WorkbenchApp {
                     .border(1.0, color(palette.border))
                     .rounded(8.0)
                     .children(|ui| {
-                        let _ = ui.list(shown_for.len()).row_height(20.0).h(330.0).show(
+                        let _ = ui.list(shown_for.len()).row_height(24.0).h(440.0).show(
                             move |ui, row| {
                                 let line = &shown_for[row];
                                 let is_meta = line.starts_with("+++")
@@ -4970,14 +4972,14 @@ impl WorkbenchApp {
                                 };
                                 ui.row()
                                     .w_fill()
-                                    .h(20.0)
+                                    .h(24.0)
                                     .px(8.0)
                                     .items_center()
                                     .bg(color(bg))
                                     .children(|ui| {
                                         ui.text(line.as_str())
                                             .mono()
-                                            .text_size(11.5)
+                                            .text_size(13.5)
                                             .text_color(color(fg))
                                             .truncate();
                                     });
@@ -4987,12 +4989,12 @@ impl WorkbenchApp {
             }
             if truncated {
                 ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.tree.conflicted));
             }
             ui.row().w_fill().items_center().gap(8.0).children(|ui| {
                 ui.text("差异正文按文件段自动识别编码")
-                    .text_size(11.0)
+                    .text_size(13.0)
                     .text_color(color(palette.dim));
                 ui.spacer();
                 if ui
@@ -5035,21 +5037,25 @@ impl WorkbenchApp {
         }
         let mut choice: Option<&'static str> = None;
         let mut cancel = false;
-        let _ = ui.dialog(key).title("选择对比方式").children(|ui| {
-            ui.text("检测到已安装 meld，请选择本次对比方式：");
-            ui.checkbox(&mut ask.remember, "记住我的选择");
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    cancel = true;
-                }
-                if ui.button("用内置窗口对比").outline().clicked() {
-                    choice = Some("builtin");
-                }
-                if ui.button("用 meld 对比").primary().clicked() {
-                    choice = Some("meld");
-                }
+        let _ = ui
+            .dialog(key)
+            .w(560.0)
+            .title("选择对比方式")
+            .children(|ui| {
+                ui.text("检测到已安装 meld，请选择本次对比方式：");
+                ui.checkbox(&mut ask.remember, "记住我的选择");
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("用内置窗口对比").outline().clicked() {
+                        choice = Some("builtin");
+                    }
+                    if ui.button("用 meld 对比").primary().clicked() {
+                        choice = Some("meld");
+                    }
+                });
             });
-        });
         let dismissed = ui.dialog_dismissed(key);
         if cancel || dismissed {
             ui.close_dialog(key);
@@ -5116,11 +5122,11 @@ impl WorkbenchApp {
         let mut revert_selected = false;
         let title = format!("提交历史 · {}", log.label);
         let source_url = log.wc_url.clone();
-        let _ = ui.dialog(key).title(title).children(|ui| {
+        let _ = ui.dialog(key).w(880.0).title(title).children(|ui| {
             if !source_url.is_empty() {
                 ui.text(source_url.as_str())
                     .mono()
-                    .text_size(11.0)
+                    .text_size(13.0)
                     .text_color(color(palette.muted))
                     .truncate();
             }
@@ -5144,7 +5150,7 @@ impl WorkbenchApp {
             });
             ui.column()
                 .w_fill()
-                .h(154.0)
+                .h(190.0)
                 .bg(color(palette.head_bg))
                 .border(1.0, color(palette.border))
                 .rounded(8.0)
@@ -5158,7 +5164,7 @@ impl WorkbenchApp {
                     let entries_for = entries.clone();
                     let _ = ui
                         .list(entries_for.len())
-                        .row_height(28.0)
+                        .row_height(32.0)
                         .fill()
                         .show(|ui, row| {
                             let entry = &entries_for[row];
@@ -5179,15 +5185,15 @@ impl WorkbenchApp {
                             let ((), resp) = ui
                                 .row()
                                 .w_fill()
-                                .h(28.0)
+                                .h(32.0)
                                 .px(8.0)
-                                .gap(6.0)
+                                .gap(8.0)
                                 .items_center()
                                 .rounded(6.0)
                                 .bg(color(bg))
                                 .children_with_response(|ui| {
                                     ui.icon(IconName::Commit)
-                                        .size(14.0)
+                                        .size(16.0)
                                         .text_color(color(if selected == Some(row) {
                                             palette.accent
                                         } else {
@@ -5195,7 +5201,7 @@ impl WorkbenchApp {
                                         }));
                                     ui.text(line)
                                         .mono()
-                                        .text_size(12.0)
+                                        .text_size(14.0)
                                         .text_color(color(palette.text))
                                         .truncate();
                                 });
@@ -5231,7 +5237,7 @@ impl WorkbenchApp {
                 .text_color(color(palette.muted));
             ui.column()
                 .w_fill()
-                .h(92.0)
+                .h(116.0)
                 .bg(color(palette.head_bg))
                 .border(1.0, color(palette.border))
                 .rounded(8.0)
@@ -5250,7 +5256,7 @@ impl WorkbenchApp {
                     let sel_path = if shown_selected { selected_path } else { None };
                     let _ = ui
                         .list(paths.len())
-                        .row_height(24.0)
+                        .row_height(28.0)
                         .fill()
                         .show(|ui, row| {
                             let path = &paths[row];
@@ -5262,7 +5268,7 @@ impl WorkbenchApp {
                             let ((), resp) = ui
                                 .row()
                                 .w_fill()
-                                .h(24.0)
+                                .h(28.0)
                                 .px(8.0)
                                 .items_center()
                                 .rounded(5.0)
@@ -5270,7 +5276,7 @@ impl WorkbenchApp {
                                 .children_with_response(|ui| {
                                     ui.text(format!("{} {}", path.action, path.path))
                                         .mono()
-                                        .text_size(12.0)
+                                        .text_size(14.0)
                                         .text_color(color(palette.text))
                                         .truncate();
                                 });
@@ -5320,7 +5326,7 @@ impl WorkbenchApp {
             ui.text(
                 "双击版本对比上一版本；选中文件行双击或点“对比改动”按对比方式比较单文件；也可更新到该版本或撤销该版本改动",
             )
-            .text_size(11.0)
+            .text_size(13.0)
             .text_color(color(palette.muted))
             .truncate();
         });
@@ -5405,7 +5411,7 @@ impl WorkbenchApp {
         let mut move_down = false;
         let mut move_up = false;
         let mut submitted = false;
-        let _ = ui.dialog(key).title("命令面板").children(|ui| {
+        let _ = ui.dialog(key).w(640.0).title("命令面板").children(|ui| {
             let input = ui
                 .text_input(&mut state.query)
                 .w_fill()
@@ -5435,7 +5441,7 @@ impl WorkbenchApp {
                 ui.container(Style::column().w_fill().p(12.0).items_center())
                     .children(|ui| {
                         ui.text("没有匹配的命令")
-                            .text_size(12.5)
+                            .text_size(14.5)
                             .text_color(color(palette.muted));
                     });
                 return;
@@ -5454,8 +5460,8 @@ impl WorkbenchApp {
             let palette_rows = palette.clone();
             let _ = ui
                 .list(filtered.len())
-                .row_height(32.0)
-                .h(260.0)
+                .row_height(38.0)
+                .h(320.0)
                 .show(|ui, row| {
                     let (cmd, icon, title) = filtered[row];
                     let selected = row == selected_idx;
@@ -5467,20 +5473,20 @@ impl WorkbenchApp {
                     let ((), resp) = ui
                         .row()
                         .w_fill()
-                        .h(32.0)
+                        .h(38.0)
                         .px(8.0)
-                        .gap(9.0)
+                        .gap(10.0)
                         .items_center()
                         .rounded(6.0)
                         .bg(color(bg))
                         .children_with_response(|ui| {
-                            ui.icon(icon).size(16.0).text_color(color(if selected {
+                            ui.icon(icon).size(18.0).text_color(color(if selected {
                                 palette_rows.accent
                             } else {
                                 palette_rows.muted
                             }));
                             ui.text(title)
-                                .text_size(13.0)
+                                .text_size(15.0)
                                 .text_color(color(palette_rows.text));
                         });
                     if resp.clicked() {
@@ -5488,7 +5494,7 @@ impl WorkbenchApp {
                     }
                 });
             ui.text("↑↓ 选择 · Enter 执行 · Esc 关闭")
-                .text_size(11.0)
+                .text_size(13.0)
                 .text_color(color(palette.dim));
         });
         let dismissed = ui.dialog_dismissed(key);
@@ -5522,47 +5528,51 @@ impl WorkbenchApp {
         let mut cancel = false;
         let mut submit = false;
         let mut browse = false;
-        let _ = ui.dialog(key).title("工作副本与仓库").children(|ui| {
-            ui.text("选择本地工作副本目录，保存后会自动执行 svn info 反查地址并刷新状态。")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            ui.text("工作副本路径")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+        let _ = ui
+            .dialog(key)
+            .w(620.0)
+            .title("工作副本与仓库")
+            .children(|ui| {
+                ui.text("选择本地工作副本目录，保存后会自动执行 svn info 反查地址并刷新状态。")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                ui.text("工作副本路径")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                    let _ = ui
+                        .text_input(&mut state.wc)
+                        .w_fill()
+                        .aria_label("工作副本")
+                        .placeholder("/path/to/working-copy")
+                        .autofocus();
+                    if ui
+                        .button("浏览")
+                        .icon(IconName::FolderOpen)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        browse = true;
+                    }
+                });
+                ui.text("SVN 地址（留空则由工作副本自动读取）")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
                 let _ = ui
-                    .text_input(&mut state.wc)
+                    .text_input(&mut state.url)
                     .w_fill()
-                    .aria_label("工作副本")
-                    .placeholder("/path/to/working-copy")
-                    .autofocus();
-                if ui
-                    .button("浏览")
-                    .icon(IconName::FolderOpen)
-                    .outline()
-                    .small()
-                    .clicked()
-                {
-                    browse = true;
-                }
+                    .aria_label("SVN 地址")
+                    .placeholder("https://svn.example.com/repos/project/trunk");
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("保存并刷新").primary().clicked() {
+                        submit = true;
+                    }
+                });
             });
-            ui.text("SVN 地址（留空则由工作副本自动读取）")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            let _ = ui
-                .text_input(&mut state.url)
-                .w_fill()
-                .aria_label("SVN 地址")
-                .placeholder("https://svn.example.com/repos/project/trunk");
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    cancel = true;
-                }
-                if ui.button("保存并刷新").primary().clicked() {
-                    submit = true;
-                }
-            });
-        });
         let dismissed = ui.dialog_dismissed(key);
         if browse {
             ui.show_file_dialog(
@@ -5626,12 +5636,12 @@ impl WorkbenchApp {
         }
         let mut cancel = false;
         let mut submit = false;
-        let _ = ui.dialog(key).title("更新到版本").children(|ui| {
+        let _ = ui.dialog(key).w(560.0).title("更新到版本").children(|ui| {
             ui.text("将工作副本更新到指定版本（HEAD 或具体版本号），并限制递归深度。")
-                .text_size(12.0)
+                .text_size(14.0)
                 .text_color(color(palette.muted));
             ui.text("版本（HEAD 或版本号）")
-                .text_size(11.5)
+                .text_size(13.5)
                 .text_color(color(palette.muted));
             let _ = ui
                 .text_input(&mut state.rev)
@@ -5719,23 +5729,27 @@ impl WorkbenchApp {
         }
         let mut cancel = false;
         let mut submit = false;
-        let _ = ui.dialog(key).title("清理工作副本").children(|ui| {
-            ui.text("清理会移除工作副本中的锁、未完成的临时操作并恢复中断的事务。")
-                .text_size(12.0)
-                .text_color(color(palette.muted));
-            ui.checkbox(
-                &mut state.vacuum_pristines,
-                "同时压缩原始副本（--vacuum-pristines）",
-            );
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    cancel = true;
-                }
-                if ui.button("开始清理").primary().clicked() {
-                    submit = true;
-                }
+        let _ = ui
+            .dialog(key)
+            .w(560.0)
+            .title("清理工作副本")
+            .children(|ui| {
+                ui.text("清理会移除工作副本中的锁、未完成的临时操作并恢复中断的事务。")
+                    .text_size(14.0)
+                    .text_color(color(palette.muted));
+                ui.checkbox(
+                    &mut state.vacuum_pristines,
+                    "同时压缩原始副本（--vacuum-pristines）",
+                );
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("开始清理").primary().clicked() {
+                        submit = true;
+                    }
+                });
             });
-        });
         let dismissed = ui.dialog_dismissed(key);
         if cancel || dismissed {
             ui.close_dialog(key);
@@ -5777,13 +5791,13 @@ impl WorkbenchApp {
         }
         let mut cancel = false;
         let mut submit = false;
-        let _ = ui.dialog(key).title("解决冲突").children(|ui| {
+        let _ = ui.dialog(key).w(640.0).title("解决冲突").children(|ui| {
             ui.text(format!("发现 {} 个冲突条目：", state.paths.len()))
-                .text_size(12.0)
+                .text_size(14.0)
                 .text_color(color(palette.muted));
             ui.column()
                 .w_fill()
-                .max_h(96.0)
+                .max_h(140.0)
                 .bg(color(palette.head_bg))
                 .rounded(8.0)
                 .p(8.0)
@@ -5792,13 +5806,13 @@ impl WorkbenchApp {
                     for path in &state.paths {
                         ui.text(path.as_str())
                             .mono()
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.text))
                             .truncate();
                     }
                 });
             ui.text("选择处理方式")
-                .text_size(11.5)
+                .text_size(13.5)
                 .text_color(color(palette.muted));
             for (choice, label) in ConflictChoice::ALL {
                 ui.radio(
@@ -5859,6 +5873,7 @@ impl WorkbenchApp {
         let mut submit = false;
         let _ = ui
             .dialog(key)
+            .w(640.0)
             .title("切换 / 重定位工作副本")
             .children(|ui| {
                 ui.row().w_fill().gap(8.0).children(|ui| {
@@ -5874,10 +5889,10 @@ impl WorkbenchApp {
                         ui.text(
                             "把工作副本切换到同一仓库中的另一个分支或标签（保留本地未提交修改）。",
                         )
-                        .text_size(11.5)
+                        .text_size(13.5)
                         .text_color(color(palette.muted));
                         ui.text("目标地址")
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.muted));
                         let _ = ui
                             .text_input(&mut state.url)
@@ -5888,10 +5903,10 @@ impl WorkbenchApp {
                     }
                     WcChangeMode::Relocate => {
                         ui.text("仓库整体搬迁后，只修改工作副本记录的仓库根地址，不下载新内容。")
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.muted));
                         ui.text("原地址")
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.muted));
                         let _ = ui
                             .text_input(&mut state.from)
@@ -5899,7 +5914,7 @@ impl WorkbenchApp {
                             .aria_label("原地址")
                             .placeholder("https://old.example.com/repos");
                         ui.text("新地址")
-                            .text_size(11.5)
+                            .text_size(13.5)
                             .text_color(color(palette.muted));
                         let _ = ui
                             .text_input(&mut state.to)
@@ -5985,45 +6000,49 @@ impl WorkbenchApp {
         }
         let mut cancel = false;
         let mut submit = false;
-        let _ = ui.dialog(key).title("创建分支 / 标签").children(|ui| {
-            ui.text("在仓库内由源地址直接复制出新分支或标签（服务器端创建提交）。")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            ui.text("源地址")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            let _ = ui
-                .text_input(&mut state.from)
-                .w_fill()
-                .aria_label("源地址")
-                .placeholder("https://svn.example.com/repos/project/trunk");
-            ui.text("目标地址")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            let _ = ui
-                .text_input(&mut state.to)
-                .w_fill()
-                .aria_label("目标地址")
-                .placeholder("https://svn.example.com/repos/project/branches/feature")
-                .autofocus();
-            ui.text("提交说明")
-                .text_size(11.5)
-                .text_color(color(palette.muted));
-            let _ = ui
-                .text_input(&mut state.message)
-                .w_fill()
-                .aria_label("分支提交说明")
-                .placeholder("创建分支/标签的说明");
-            ui.checkbox(&mut state.switch_after, "创建后切换工作副本到新地址");
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    cancel = true;
-                }
-                if ui.button("创建").primary().clicked() {
-                    submit = true;
-                }
+        let _ = ui
+            .dialog(key)
+            .w(680.0)
+            .title("创建分支 / 标签")
+            .children(|ui| {
+                ui.text("在仓库内由源地址直接复制出新分支或标签（服务器端创建提交）。")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                ui.text("源地址")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                let _ = ui
+                    .text_input(&mut state.from)
+                    .w_fill()
+                    .aria_label("源地址")
+                    .placeholder("https://svn.example.com/repos/project/trunk");
+                ui.text("目标地址")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                let _ = ui
+                    .text_input(&mut state.to)
+                    .w_fill()
+                    .aria_label("目标地址")
+                    .placeholder("https://svn.example.com/repos/project/branches/feature")
+                    .autofocus();
+                ui.text("提交说明")
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                let _ = ui
+                    .text_input(&mut state.message)
+                    .w_fill()
+                    .aria_label("分支提交说明")
+                    .placeholder("创建分支/标签的说明");
+                ui.checkbox(&mut state.switch_after, "创建后切换工作副本到新地址");
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("创建").primary().clicked() {
+                        submit = true;
+                    }
+                });
             });
-        });
         let dismissed = ui.dialog_dismissed(key);
         if cancel || dismissed {
             ui.close_dialog(key);
@@ -6082,123 +6101,127 @@ impl WorkbenchApp {
         let mut refresh = false;
         let mut delete = false;
         let mut select: Option<usize> = None;
-        let _ = ui.dialog(key).title("SVN 登录凭据").children(|ui| {
-            ui.text(format!("缓存目录: {auth_dir}"))
-                .text_sm()
-                .text_color(color(palette.muted))
-                .truncate();
-            ui.text("选中后点“删除所选…”；删除后 svn 下次连接会重新询问用户名/密码")
-                .text_sm()
-                .text_color(color(palette.muted))
-                .truncate();
-            ui.row()
-                .w_fill()
-                .h(22.0)
-                .px(8.0)
-                .items_center()
-                .children(|ui| {
-                    ui.text("用户名")
-                        .w(110.0)
-                        .text_sm()
-                        .text_color(color(palette.muted));
-                    ui.text("凭据名称")
-                        .w_fill()
-                        .text_sm()
-                        .text_color(color(palette.muted));
-                    ui.text("缓存文件")
-                        .w(130.0)
-                        .text_sm()
-                        .text_color(color(palette.muted));
-                });
-            ui.column()
-                .w_fill()
-                .h(220.0)
-                .bg(color(palette.surface))
-                .border(1.0, color(palette.border))
-                .rounded(8.0)
-                .children(|ui| {
-                    if state.items.is_empty() {
-                        ui.container(Style::column().fill().p(10.0)).children(|ui| {
-                            ui.text("（没有缓存的登录凭据）")
-                                .text_color(color(palette.muted));
-                        });
-                        return;
+        let _ = ui
+            .dialog(key)
+            .w(780.0)
+            .title("SVN 登录凭据")
+            .children(|ui| {
+                ui.text(format!("缓存目录: {auth_dir}"))
+                    .text_sm()
+                    .text_color(color(palette.muted))
+                    .truncate();
+                ui.text("选中后点“删除所选…”；删除后 svn 下次连接会重新询问用户名/密码")
+                    .text_sm()
+                    .text_color(color(palette.muted))
+                    .truncate();
+                ui.row()
+                    .w_fill()
+                    .h(28.0)
+                    .px(8.0)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("用户名")
+                            .w(110.0)
+                            .text_sm()
+                            .text_color(color(palette.muted));
+                        ui.text("凭据名称")
+                            .w_fill()
+                            .text_sm()
+                            .text_color(color(palette.muted));
+                        ui.text("缓存文件")
+                            .w(130.0)
+                            .text_sm()
+                            .text_color(color(palette.muted));
+                    });
+                ui.column()
+                    .w_fill()
+                    .h(280.0)
+                    .bg(color(palette.surface))
+                    .border(1.0, color(palette.border))
+                    .rounded(8.0)
+                    .children(|ui| {
+                        if state.items.is_empty() {
+                            ui.container(Style::column().fill().p(10.0)).children(|ui| {
+                                ui.text("（没有缓存的登录凭据）")
+                                    .text_color(color(palette.muted));
+                            });
+                            return;
+                        }
+                        let items = state.items.clone();
+                        let selected = state.selected;
+                        let _ = ui
+                            .list(items.len())
+                            .row_height(32.0)
+                            .fill()
+                            .show(|ui, row| {
+                                let item = &items[row];
+                                let bg = if selected == Some(row) {
+                                    palette.up_cur_bg
+                                } else {
+                                    palette.surface
+                                };
+                                let ((), resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(32.0)
+                                    .px(8.0)
+                                    .items_center()
+                                    .bg(color(bg))
+                                    .children_with_response(|ui| {
+                                        let user = if item.username.is_empty() {
+                                            "（未记录）"
+                                        } else {
+                                            item.username.as_str()
+                                        };
+                                        ui.text(user)
+                                            .w(110.0)
+                                            .text_sm()
+                                            .text_color(color(palette.text))
+                                            .truncate();
+                                        ui.text(item.name.as_str())
+                                            .w_fill()
+                                            .text_sm()
+                                            .text_color(color(palette.text))
+                                            .truncate();
+                                        ui.text(item.file.as_str())
+                                            .w(130.0)
+                                            .mono()
+                                            .text_size(13.5)
+                                            .text_color(color(palette.muted))
+                                            .truncate();
+                                    });
+                                if resp.clicked() {
+                                    select = Some(row);
+                                }
+                            });
+                    });
+                let notice_color = if state.error {
+                    palette.tree.deleted
+                } else {
+                    palette.muted
+                };
+                ui.text(state.notice.as_str())
+                    .text_sm()
+                    .text_color(color(notice_color))
+                    .truncate();
+                ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                    if ui.button("刷新").outline().clicked() {
+                        refresh = true;
                     }
-                    let items = state.items.clone();
-                    let selected = state.selected;
-                    let _ = ui
-                        .list(items.len())
-                        .row_height(26.0)
-                        .fill()
-                        .show(|ui, row| {
-                            let item = &items[row];
-                            let bg = if selected == Some(row) {
-                                palette.up_cur_bg
-                            } else {
-                                palette.surface
-                            };
-                            let ((), resp) = ui
-                                .row()
-                                .w_fill()
-                                .h(26.0)
-                                .px(8.0)
-                                .items_center()
-                                .bg(color(bg))
-                                .children_with_response(|ui| {
-                                    let user = if item.username.is_empty() {
-                                        "（未记录）"
-                                    } else {
-                                        item.username.as_str()
-                                    };
-                                    ui.text(user)
-                                        .w(110.0)
-                                        .text_sm()
-                                        .text_color(color(palette.text))
-                                        .truncate();
-                                    ui.text(item.name.as_str())
-                                        .w_fill()
-                                        .text_sm()
-                                        .text_color(color(palette.text))
-                                        .truncate();
-                                    ui.text(item.file.as_str())
-                                        .w(130.0)
-                                        .mono()
-                                        .text_size(11.5)
-                                        .text_color(color(palette.muted))
-                                        .truncate();
-                                });
-                            if resp.clicked() {
-                                select = Some(row);
-                            }
-                        });
+                    ui.spacer();
+                    if ui.button("关闭").outline().clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .button("删除所选…")
+                        .danger()
+                        .disabled(state.selected.is_none())
+                        .clicked()
+                    {
+                        delete = true;
+                    }
                 });
-            let notice_color = if state.error {
-                palette.tree.deleted
-            } else {
-                palette.muted
-            };
-            ui.text(state.notice.as_str())
-                .text_sm()
-                .text_color(color(notice_color))
-                .truncate();
-            ui.row().w_fill().items_center().gap(8.0).children(|ui| {
-                if ui.button("刷新").outline().clicked() {
-                    refresh = true;
-                }
-                ui.spacer();
-                if ui.button("关闭").outline().clicked() {
-                    close = true;
-                }
-                if ui
-                    .button("删除所选…")
-                    .danger()
-                    .disabled(state.selected.is_none())
-                    .clicked()
-                {
-                    delete = true;
-                }
             });
-        });
         let dismissed = ui.dialog_dismissed(key);
         if let Some(idx) = select {
             state.selected = Some(idx);
@@ -6259,37 +6282,41 @@ impl WorkbenchApp {
         let palette = self.current_palette();
         let mut ok = false;
         let mut cancel = false;
-        let _ = ui.dialog(key).title(confirm.title.as_str()).children(|ui| {
-            ui.scroll()
-                .w_fill()
-                .max_h(220.0)
-                .bg(color(palette.surface))
-                .border(1.0, color(palette.border))
-                .rounded(8.0)
-                .p(8.0)
-                .gap(2.0)
-                .children(|ui| {
-                    for line in confirm.body.lines() {
-                        ui.text(line)
-                            .text_size(13.0)
-                            .text_color(color(palette.text));
+        let _ = ui
+            .dialog(key)
+            .w(620.0)
+            .title(confirm.title.as_str())
+            .children(|ui| {
+                ui.scroll()
+                    .w_fill()
+                    .max_h(220.0)
+                    .bg(color(palette.surface))
+                    .border(1.0, color(palette.border))
+                    .rounded(8.0)
+                    .p(8.0)
+                    .gap(2.0)
+                    .children(|ui| {
+                        for line in confirm.body.lines() {
+                            ui.text(line)
+                                .text_size(15.0)
+                                .text_color(color(palette.text));
+                        }
+                    });
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    let button = ui.button(confirm.ok_text.as_str());
+                    let button = if confirm.danger {
+                        button.danger()
+                    } else {
+                        button.primary()
+                    };
+                    if button.clicked() {
+                        ok = true;
                     }
                 });
-            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    cancel = true;
-                }
-                let button = ui.button(confirm.ok_text.as_str());
-                let button = if confirm.danger {
-                    button.danger()
-                } else {
-                    button.primary()
-                };
-                if button.clicked() {
-                    ok = true;
-                }
             });
-        });
         let dismissed = ui.dialog_dismissed(key);
         if ok || cancel || dismissed {
             ui.close_dialog(key);
@@ -6328,10 +6355,10 @@ impl WorkbenchApp {
         match &ask {
             AskDialog::Auth { message } => {
                 let details = tail_message(message, 6);
-                let _ = ui.dialog(key).title(title).children(|ui| {
+                let _ = ui.dialog(key).w(580.0).title(title).children(|ui| {
                     ui.scroll()
                         .w_fill()
-                        .max_h(110.0)
+                        .max_h(150.0)
                         .bg(color(palette.surface))
                         .border(1.0, color(palette.border))
                         .rounded(8.0)
@@ -6341,7 +6368,7 @@ impl WorkbenchApp {
                             for line in details.lines() {
                                 ui.text(line)
                                     .mono()
-                                    .text_size(12.0)
+                                    .text_size(14.0)
                                     .text_color(color(palette.muted))
                                     .truncate();
                             }
@@ -6375,12 +6402,12 @@ impl WorkbenchApp {
             }
             AskDialog::Cert { message } => {
                 let details = tail_message(message, 6);
-                let _ = ui.dialog(key).title(title).children(|ui| {
+                let _ = ui.dialog(key).w(580.0).title(title).children(|ui| {
                     ui.text("服务器的 SSL 证书无法通过校验：")
                         .text_color(color(palette.text));
                     ui.scroll()
                         .w_fill()
-                        .max_h(110.0)
+                        .max_h(150.0)
                         .bg(color(palette.surface))
                         .border(1.0, color(palette.border))
                         .rounded(8.0)
@@ -6390,7 +6417,7 @@ impl WorkbenchApp {
                             for line in details.lines() {
                                 ui.text(line)
                                     .mono()
-                                    .text_size(12.0)
+                                    .text_size(14.0)
                                     .text_color(color(palette.muted))
                                     .truncate();
                             }
@@ -6505,7 +6532,7 @@ impl WorkbenchApp {
         let toast = self.toast.clone();
         ui.row()
             .w_fill()
-            .h(32.0)
+            .h(36.0)
             .px(12.0)
             .gap(8.0)
             .items_center()
@@ -6518,7 +6545,7 @@ impl WorkbenchApp {
                     p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, color(dot_color));
                 });
                 ui.text(&self.status_text)
-                    .text_size(11.5)
+                    .text_size(13.5)
                     .text_color(color(palette.muted))
                     .truncate();
                 ui.spacer();
@@ -6542,7 +6569,7 @@ impl WorkbenchApp {
                             .size(12.0)
                             .text_color(color(notice_rgb));
                             ui.text(message.as_str())
-                                .text_size(11.5)
+                                .text_size(13.5)
                                 .text_color(color(notice_rgb))
                                 .truncate();
                         });

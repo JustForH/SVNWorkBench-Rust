@@ -2,11 +2,18 @@
 
 将 Python/Tkinter 的 [SVNWorkBench](https://github.com/JustForH/SVNWorkBench) 迁移为仅 Linux 的 Rust 桌面应用：界面使用 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，X11 与 Wayland），**v0.7.0 起采用四套内置明暗主题令牌与圆角卡片式布局**（窗框 + 侧栏卡片 + 主内容卡片），并继续深化 TortoiseSVN 核心工作流。
 
-> **当前版本：v0.8.2。** 在 v0.7.0 主题/界面重构、v0.8.0 日志文件移除/自动开合/快速勾选与 v0.8.1 切换刷新修复基础上：仓库浏览地址栏、检出/查看内容弹窗中的 SVN 地址统一显示解码后的可读文本（支持中文与百分号编码输入）。
+> **当前版本：v0.9.0。** 在 v0.8.2 基础上：逐一检查并分级放大全部模态弹窗（差异对比 920、查看内容/提交历史 880、检出/凭据 780 等）；检出/更新内容树加入文件夹与文件类型图标；整体字号放大（正文 15px、小号 13px，标题 18px），仓库浏览日期列不再截断。
 >
-> 文档：[v0.8.0 变更](docs/v0.8-report.md) · [界面重构报告](docs/redesign-report.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
+> 文档：[v0.9.0 界面报告](docs/v0.9-report.md) · [v0.8.0 变更](docs/v0.8-report.md) · [界面重构报告](docs/redesign-report.md) · [阶段 0 技术选型](docs/stage-0-tech-selection.md) · [阶段 1](docs/stage-1-report.md) · [阶段 2](docs/stage-2-report.md) · [阶段 3](docs/stage-3-report.md) · [阶段 4](docs/stage-4-report.md) · [阶段 5](docs/stage-5-report.md) · [阶段 6](docs/stage-6-report.md) · [343 项测试迁移映射](docs/test-mapping.md)
 
 ## 已实现
+
+### v0.9.0：弹窗宽度分级、检出内容图标与整体字号提升
+
+- **弹窗宽度统一检查**：本地补丁 `vendor/cpui` 为 `Dialog` 增加 `Dialog::w(width)`（未调用保持 512px）。按内容分级放大全部模态弹窗：差异对比 920、查看内容/提交历史 880、检出/更新/凭据 780、分支标签 680、命令面板/解决冲突/切换重定位 640、工作副本设置/确认框 620、认证证书 580、更新到版本/清理/对比方式 560；同步调整列表高度与弹窗标题字号。
+- **检出内容图标**：检出/更新内容树每行显示文件夹（折叠/展开）或按扩展名映射的文件类型图标（`icons::checkout_row_icon`）。
+- **整体字号提升**：正文 13.5→15px、小号 12→13px、标题 16→18px、大标题 21→23px；控件与行高同步增大；自绘侧栏/改动列表/顶栏/状态栏字号与行高上调；仓库浏览日期列等元数据列加宽不再截断。
+- **截图**：更新 `redesign-light-workspace.png`、`redesign-light-repo.png`、`redesign-dark-workspace.png`、`redesign-command-palette.png`、`redesign-log-dialog.png`、`v08-quick-check.png`；新增 `v09-cat-dialog.png`、`v09-diff-dialog.png`、`v09-checkout-dialog.png`。
 
 ### v0.8.0：无日志文件、运行日志自动开合与快速勾选
 
@@ -41,7 +48,7 @@
   - **创建分支 / 标签**（仓库内 URL 复制 `svn copy --parents … -m`，可创建后自动切换）；
   - **提交历史**中的“撤销此版本改动”（反向合并 `svn merge -c -N`，确认后执行）与“更新到该版本”；
   - **工作副本与仓库设置**对话框（浏览/填写工作副本路径与 SVN 地址，校验后保存并刷新）。
-- **截图**：`docs/images/redesign-light-workspace.png`、`redesign-light-repo.png`、`redesign-log-dialog.png`、`redesign-command-palette.png`、`redesign-dark-workspace.png`。
+- **截图**：`docs/images/redesign-light-workspace.png`、`redesign-light-repo.png`、`redesign-log-dialog.png`、`redesign-command-palette.png`、`redesign-dark-workspace.png`（均已按 v0.9.0 界面重新采集）。
 
 ### 阶段 6：凭据管理、343 项映射与打包
 
@@ -49,7 +56,7 @@
 - 检出/更新选择框补齐“全部勾选 / 全部取消 / 反选”与勾选计数。
 - `docs/test-mapping.md`：将原 7 个 Python 回归脚本的 **343 项**断言逐条编号映射（`auto` 180 / `partial` 112 / `manual` 0 / `adapted` 51），每条注明 Rust 测试或实现落点与差异。
 - 打包：`scripts/build-deb.sh`（`.deb`）与 `scripts/build-appimage.sh`（AppImage；无 appimagetool 时下载 AppImageKit continuous 到 `target/tools/`）；`assets/svnworkbench.svg`、`assets/svnworkbench.desktop`、`NOTICE`；CI 新增 x64/ARM64 `package` job 上传产物。
-- 本机已生成并冒烟：`dist/svnworkbench_0.8.2-1_amd64.deb`、`dist/SVNWorkBench-0.8.2-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.9.0-1_amd64.deb`、`dist/SVNWorkBench-0.9.0-x86_64.AppImage`。
 - 截图：`docs/images/stage6-credentials.png`。
 
 ### 阶段 5：提交历史、内置差异视图与 meld 对比
@@ -100,6 +107,10 @@
 ![命令面板（Ctrl+K）](docs/images/redesign-command-palette.png)
 
 ![提交历史弹窗](docs/images/redesign-log-dialog.png)
+
+| 查看内容弹窗（880） | 差异对比弹窗（920） | 检出内容树（文件夹/文件图标） |
+|---|---|---|
+| ![查看内容](docs/images/v09-cat-dialog.png) | ![差异对比](docs/images/v09-diff-dialog.png) | ![检出内容](docs/images/v09-checkout-dialog.png) |
 
 阶段 1 历史截图：
 
@@ -197,8 +208,9 @@ cargo test --workspace --locked
 ├── assets/             SVG 图标与 desktop 元数据
 ├── scripts/            .deb / AppImage 打包脚本
 ├── dist/               打包脚本输出（.deb / .AppImage，已被 .gitignore 忽略）
-├── docs/               各阶段报告、界面重构报告、测试迁移映射（343 项逐条）、截图
+├── docs/               各阶段报告、界面重构报告、v0.9 界面报告、测试迁移映射（343 项逐条）、截图
 ├── examples/themes/    JSON 自定义主题示例
+├── vendor/cpui/        本地补丁的 CPUI 0.3.0（Dialog::w 宽度与标题字号，见 PATCHES.md）
 ├── NOTICE              MIT + 第三方许可声明
 └── .github/workflows/  CI：x86_64 + ARM64 测试、X11/Wayland 冒烟、打包上传
 ```
@@ -216,6 +228,7 @@ cargo test --workspace --locked
 - [x] v0.8.0：无日志文件、运行日志自动开合与快速勾选（[报告](docs/v0.8-report.md)）
 - [x] v0.8.1：修复更改工作副本后的侧栏/顶栏/仓库浏览刷新并清理品牌字样
 - [x] v0.8.2：仓库浏览地址栏与弹窗节点地址解码显示
+- [x] v0.9.0：弹窗宽度分级、检出内容图标与整体字号提升（[报告](docs/v0.9-report.md)）
 
 ## 许可证
 

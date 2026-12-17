@@ -214,7 +214,12 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     harness.type_text("stage3 commit");
     harness.click(Role::Button, "提交");
     harness.frame();
-    assert!(harness.find(Role::Dialog, "确认提交").is_some());
+    let confirm = harness.find(Role::Dialog, "确认提交").unwrap();
+    assert!(
+        confirm.rect().w >= 600.0,
+        "真实提交确认弹窗应加宽，实际 {}",
+        confirm.rect().w
+    );
     assert!(harness.find(Role::Button, "确认提交").is_some());
     harness.click(Role::Button, "确认提交");
     pump_until(&mut harness, "commit", |app| {
@@ -245,7 +250,12 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     click_row_checkbox(&mut harness, &a_row);
     harness.click(Role::Button, "还原");
     harness.frame();
-    assert!(harness.find(Role::Dialog, "恢复所选").is_some());
+    let revert = harness.find(Role::Dialog, "恢复所选").unwrap();
+    assert!(
+        revert.rect().w >= 600.0,
+        "恢复确认弹窗应加宽，实际 {}",
+        revert.rect().w
+    );
     harness.click(Role::Button, "确认恢复");
     pump_until(&mut harness, "revert", |app| {
         app.toast_text() == Some("已恢复所选条目") && app.change_list().len() == 1
@@ -350,6 +360,12 @@ printf '%s\n' '<?xml version="1.0"?><info><entry kind="dir" path="." revision="1
         assert!(Instant::now() < deadline, "auth dialog did not appear");
         std::thread::sleep(Duration::from_millis(15));
     }
+    let auth = harness.find(Role::Dialog, "需要 SVN 身份验证").unwrap();
+    assert!(
+        auth.rect().w >= 560.0,
+        "身份验证弹窗应加宽，实际 {}",
+        auth.rect().w
+    );
     assert!(harness.find(Role::TextInput, "用户名").is_some());
     assert!(harness.find(Role::PasswordInput, "密码").is_some());
     assert!(
@@ -479,6 +495,14 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         assert!(Instant::now() < deadline, "cat dialog did not appear");
         std::thread::sleep(Duration::from_millis(15));
     }
+    let cat_dialog = harness
+        .find(Role::Dialog, "查看内容 · guide.md")
+        .expect("cat dialog");
+    assert!(
+        cat_dialog.rect().w >= 860.0,
+        "查看内容弹窗应加宽，实际 {}",
+        cat_dialog.rect().w
+    );
     assert!(harness.find(Role::Label, "共 2 行").is_some());
     assert!(harness.find(Role::Button, "编码").is_some());
     harness.click(Role::Button, "关闭");
@@ -515,6 +539,14 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         );
         std::thread::sleep(Duration::from_millis(15));
     }
+    let checkout_dialog = harness
+        .find(Role::Dialog, "检出 / 更新 · docs")
+        .expect("checkout dialog");
+    assert!(
+        checkout_dialog.rect().w >= 760.0,
+        "检出弹窗应加宽，实际 {}",
+        checkout_dialog.rect().w
+    );
     // 批量勾选：全部取消 → 全部勾选 → 取消勾选第一行（目录 sub 排在前）
     let checked_count = |h: &Harness<WorkbenchApp>| {
         h.all(Role::Button)
@@ -629,7 +661,14 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         lines.iter().any(|line| line == "+local change"),
         "{lines:?}"
     );
-    assert!(harness.find(Role::Dialog, "差异对比 · a.txt").is_some());
+    let diff_dialog = harness
+        .find(Role::Dialog, "差异对比 · a.txt")
+        .expect("diff dialog");
+    assert!(
+        diff_dialog.rect().w >= 900.0,
+        "差异对比弹窗应加宽，实际 {}",
+        diff_dialog.rect().w
+    );
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(!harness.app.diff_view_open());
@@ -640,7 +679,14 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         app.log_open() && app.log_revisions().len() == 2
     });
     assert_eq!(harness.app.log_revisions(), vec!["2", "1"]);
-    assert!(harness.find(Role::Dialog, "提交历史 · wc").is_some());
+    let log_dialog = harness
+        .find(Role::Dialog, "提交历史 · wc")
+        .expect("log dialog");
+    assert!(
+        log_dialog.rect().w >= 860.0,
+        "提交历史弹窗应加宽，实际 {}",
+        log_dialog.rect().w
+    );
 
     // 未选文件时“对比改动” → 整版本 r2 相比 r1（始终内置）
     harness.click(Role::Button, "对比改动");
