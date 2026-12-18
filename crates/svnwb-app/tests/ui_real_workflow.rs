@@ -944,6 +944,94 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
 }
 
 #[test]
+fn log_file_context_menu_changes_diff_mode_and_compares() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping log context menu UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
+    run_svn(&wc, &["commit", "-m", "second commit"]);
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    h.click(Role::Button, "显示日志");
+    pump_until(&mut h, "log dialog", |app| {
+        app.log_open() && app.log_revisions().len() == 2
+    });
+    let path_center = |harness: &Harness<WorkbenchApp>| {
+        let label = harness
+            .all(Role::Label)
+            .into_iter()
+            .find(|e| e.name().is_some_and(|n| n == "M /a.txt"))
+            .expect("log path row label");
+        label.center()
+    };
+    let center = path_center(&h);
+    h.click_at(center);
+    h.advance(Duration::from_millis(40));
+    assert_eq!(h.app.log_selected_path().as_deref(), Some("/a.txt"));
+
+    // 改动文件行右键菜单：直接对比 + 对比方式子菜单
+    h.secondary_click_at(center);
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "用 meld 对比").is_some());
+    assert!(h.find(Role::MenuItem, "用内置窗口对比").is_some());
+    assert!(h.find(Role::MenuItem, "对比方式").is_some());
+    h.click(Role::MenuItem, "对比方式");
+    h.advance(Duration::from_millis(120));
+    assert!(h.find(Role::MenuItem, "每次询问").is_some());
+    assert!(h.find(Role::MenuItem, "总是用 meld").is_some());
+    assert!(h.find(Role::MenuItem, "总是用内置窗口").is_some());
+    h.click(Role::MenuItem, "总是用内置窗口");
+    h.advance(Duration::from_millis(140));
+    assert_eq!(h.app.diff_tool(), "builtin");
+    assert!(h.app.log_open());
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert_eq!(saved.settings().diff_tool, "builtin");
+
+    // 已记住/保存的对比方式仍可通过右键菜单改回“每次询问”
+    h.secondary_click_at(path_center(&h));
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "对比方式");
+    h.advance(Duration::from_millis(120));
+    h.click(Role::MenuItem, "每次询问");
+    h.advance(Duration::from_millis(140));
+    assert_eq!(h.app.diff_tool(), "ask");
+    assert!(h.app.log_open());
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert_eq!(saved.settings().diff_tool, "ask");
+
+    // 右键“用内置窗口对比”直接打开单文件差异；关闭后历史弹窗仍保留。
+    h.secondary_click_at(path_center(&h));
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "用内置窗口对比");
+    pump_until(&mut h, "log context builtin diff", |app| {
+        app.diff_view_open() && app.log_open() && !app.hub_busy()
+    });
+    let title = h.app.diff_view_title().unwrap_or_default().to_owned();
+    assert!(title.contains("a.txt"), "{title}");
+    assert!(
+        h.app.diff_lines().iter().any(|line| line == "+line2"),
+        "{:?}",
+        h.app.diff_lines()
+    );
+    h.click(Role::Button, "关闭");
+    h.frame();
+    assert!(!h.app.diff_view_open());
+    assert!(h.app.log_open());
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::Dialog, "提交历史 · wc").is_some());
+    assert_eq!(h.app.log_selected_path().as_deref(), Some("/a.txt"));
+}
+
+#[test]
 fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
     if !have_tool("svn") || !have_tool("svnadmin") {
         eprintln!("skipping log panel auto test: svn/svnadmin not installed");

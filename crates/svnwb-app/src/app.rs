@@ -563,6 +563,7 @@ pub struct WorkbenchApp {
     checkout: Option<CheckoutState>,
     cat: Option<CatState>,
     log_view: Option<LogViewState>,
+    log_ctx_path: Option<usize>,
     diff_view: Option<DiffViewState>,
     diff_ask: Option<DiffAskState>,
     log_limit: String,
@@ -737,6 +738,7 @@ impl WorkbenchApp {
             checkout: None,
             cat: None,
             log_view: None,
+            log_ctx_path: None,
             diff_view: None,
             diff_ask: None,
             log_limit: "50".into(),
@@ -861,6 +863,12 @@ impl WorkbenchApp {
             self.append_log(LogKind::Warn, format!("保存对比方式失败: {err}"));
             self.toast = Some((format!("保存对比方式失败：{err}"), NoticeKind::Warn));
         }
+    }
+
+    fn apply_diff_mode(&mut self, mode: DiffMode) {
+        self.diff_mode = mode;
+        self.persist_diff_tool(mode.key());
+        self.status_text = format!("对比方式：{}", mode.label());
     }
 
     /// 按当前主题生成 CPUI 主题（用于启动 `Options::themes`）。
@@ -2812,6 +2820,7 @@ impl WorkbenchApp {
         if self.busy_block() {
             return;
         }
+        self.log_ctx_path = None;
         let source = match &target {
             LogRequestTarget::Url(url) => svnwb_svn::LogSource::Url(url.clone()),
             LogRequestTarget::WorkCopy(wc) => svnwb_svn::LogSource::WorkCopy(wc.clone()),
@@ -2932,7 +2941,12 @@ impl WorkbenchApp {
         }
     }
 
-    fn compare_log_selected(&mut self, log: &LogViewState, file_clicked: bool) {
+    fn compare_log_selected(
+        &mut self,
+        log: &LogViewState,
+        file_clicked: bool,
+        tool_override: Option<&str>,
+    ) {
         let Some(entry_idx) = log.selected else {
             self.notify(NoticeKind::Warn, "请先选中要对比的版本");
             return;
@@ -2958,7 +2972,8 @@ impl WorkbenchApp {
                 entry.revision,
                 path.path.trim_start_matches('/')
             );
-            match self.effective_diff_tool() {
+            let tool = tool_override.unwrap_or_else(|| self.effective_diff_tool());
+            match tool {
                 "meld" => self.start_log_file_diff(file_url, entry.revision.clone(), title, "meld"),
                 "ask" => {
                     self.diff_ask = Some(DiffAskState {
@@ -3971,6 +3986,19 @@ impl WorkbenchApp {
                     self.changes.set_selection_checked(false);
                 }
                 ui.menu_separator();
+                if ui.menu_item("更新").icon(IconName::Sync).clicked() {
+                    self.on_update_clicked();
+                }
+                if ui.menu_item("添加").icon(IconName::FilePlus).clicked() {
+                    self.on_add_clicked();
+                }
+                if ui.menu_item("还原").icon(IconName::Rollback).clicked() {
+                    self.on_revert_clicked();
+                }
+                if ui.menu_item("删除").icon(IconName::Trash).clicked() {
+                    self.on_delete_clicked();
+                }
+                ui.menu_separator();
                 let _ = ui.submenu("对比方式").children(|ui| {
                     for (mode, label) in DiffMode::ALL {
                         let item = ui.menu_item(label);
@@ -3980,9 +4008,7 @@ impl WorkbenchApp {
                             item
                         };
                         if item.clicked() {
-                            self.diff_mode = mode;
-                            self.persist_diff_tool(mode.key());
-                            self.status_text = format!("对比方式：{}", mode.label());
+                            self.apply_diff_mode(mode);
                         }
                     }
                 });
@@ -5532,6 +5558,10 @@ impl WorkbenchApp {
         let mut close = false;
         let mut update_selected = false;
         let mut revert_selected = false;
+        let mut path_resp_map: BTreeMap<usize, Response> = BTreeMap::new();
+        let mut path_ctx_new: Option<usize> = None;
+        let mut ctx_tool_override: Option<&'static str> = None;
+        let mut ctx_mode_pick: Option<DiffMode> = None;
         let title = format!("提交历史 · {}", log.label);
         let source_url = log.wc_url.clone();
         let _ = ui.dialog(key).w(880.0).title(title).children(|ui| {
@@ -5692,7 +5722,10 @@ impl WorkbenchApp {
                                         .text_color(color(palette.text))
                                         .truncate();
                                 });
-                            if resp.clicked() {
+                            path_resp_map.insert(row, resp);
+                            if resp.secondary_clicked() {
+                                path_ctx_new = Some(row);
+                            } else if resp.clicked() {
                                 select_path = Some(row);
                                 if resp.clicks() >= 2 {
                                     compare_file = true;
@@ -5746,9 +5779,67 @@ impl WorkbenchApp {
         if let Some(idx) = select_entry {
             log.selected = Some(idx);
             log.selected_path = None;
+            self.log_ctx_path = None;
         }
         if let Some(idx) = select_path {
             log.selected_path = Some(idx);
+            self.log_ctx_path = None;
+        }
+        if let Some(row) = path_ctx_new {
+            self.log_ctx_path = Some(row);
+            log.selected_path = Some(row);
+        }
+        // 改动文件行右键菜单：可直接对比，或修改并记住全局对比方式。
+        if let Some(row) = self.log_ctx_path {
+            if let Some(resp) = path_resp_map.get(&row).copied() {
+                let current_mode = self.diff_mode;
+                let menu = ui.context_menu(&resp).children(|ui| {
+                    if ui
+                        .menu_item("用 meld 对比")
+                        .icon(IconName::ArrowLeftRight)
+                        .clicked()
+                    {
+                        ctx_tool_override = Some("meld");
+                    }
+                    if ui.menu_item("用内置窗口对比").icon(IconName::Eye).clicked() {
+                        ctx_tool_override = Some("builtin");
+                    }
+                    ui.menu_separator();
+                    let _ = ui.submenu("对比方式").children(|ui| {
+                        for (mode, label) in DiffMode::ALL {
+                            let item = ui.menu_item(label);
+                            let item = if current_mode == mode {
+                                item.icon(IconName::Check)
+                            } else {
+                                item
+                            };
+                            if item.clicked() {
+                                ctx_mode_pick = Some(mode);
+                            }
+                        }
+                    });
+                });
+                if ctx_mode_pick.is_none() && ctx_tool_override.is_none() {
+                    let _ = menu;
+                }
+            } else {
+                self.log_ctx_path = None;
+            }
+        }
+        if let Some(mode) = ctx_mode_pick {
+            self.apply_diff_mode(mode);
+            self.log_ctx_path = None;
+            self.log_view = Some(log);
+            ui.request_repaint();
+            return;
+        }
+        if let Some(tool) = ctx_tool_override {
+            self.log_ctx_path = None;
+            let log_snapshot = log.clone();
+            self.log_view = Some(log);
+            self.compare_log_selected(&log_snapshot, true, Some(tool));
+            ui.request_repaint();
+            return;
         }
         if update_selected || revert_selected {
             let rev = log
@@ -5762,6 +5853,7 @@ impl WorkbenchApp {
             };
             ui.close_dialog(key);
             self.log_view = None;
+            self.log_ctx_path = None;
             if rev.is_empty() {
                 self.notify(NoticeKind::Warn, "请先选中一个版本");
             } else if update_selected {
@@ -5775,18 +5867,21 @@ impl WorkbenchApp {
         if close || dismissed {
             ui.close_dialog(key);
             self.log_view = None;
+            self.log_ctx_path = None;
             ui.request_repaint();
             return;
         }
         if refresh {
             ui.close_dialog(key);
             self.log_view = None;
+            self.log_ctx_path = None;
             let limit = self.parse_log_limit();
             self.start_log(log.target.clone(), log.label.clone(), limit);
             ui.request_repaint();
             return;
         }
         if compare_whole {
+            self.log_ctx_path = None;
             if let Some(idx) = log.selected {
                 let log_snapshot = log.clone();
                 self.log_view = Some(log);
@@ -5799,9 +5894,10 @@ impl WorkbenchApp {
             return;
         }
         if compare_file {
+            self.log_ctx_path = None;
             let log_snapshot = log.clone();
             self.log_view = Some(log);
-            self.compare_log_selected(&log_snapshot, true);
+            self.compare_log_selected(&log_snapshot, true, None);
             ui.request_repaint();
             return;
         }

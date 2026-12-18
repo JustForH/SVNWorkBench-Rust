@@ -351,6 +351,66 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
 }
 
 #[test]
+fn change_list_context_menu_exposes_quick_actions() {
+    let mut h = harness(builtin_app("晴昼"));
+    // 左侧快速操作区域保留
+    for name in ["更新", "添加", "还原", "删除"] {
+        assert!(
+            h.find(Role::Button, name).is_some(),
+            "缺少左侧快速操作: {name}"
+        );
+    }
+
+    click_row_checkbox(&mut h, LOGO);
+    assert_eq!(h.app.change_list().checked_count(), 1);
+    let row = h.get(Role::ListItem, APP_RS).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    for item in ["更新", "添加", "还原", "删除"] {
+        assert!(
+            h.find(Role::MenuItem, item).is_some(),
+            "右键菜单缺少快速操作: {item}"
+        );
+    }
+
+    // 右键菜单直接执行快速操作（沿用已勾选条目）
+    h.click(Role::MenuItem, "还原");
+    h.advance(Duration::from_millis(120));
+    assert!(
+        h.app
+            .toast_text()
+            .is_some_and(|t| t.contains("还原") && t.contains("1 项")),
+        "toast={:?}",
+        h.app.toast_text()
+    );
+
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "更新");
+    h.advance(Duration::from_millis(120));
+    assert!(
+        h.app
+            .toast_text()
+            .is_some_and(|t| t.contains("更新工作副本")),
+        "toast={:?}",
+        h.app.toast_text()
+    );
+
+    // 左侧快速操作仍可正常点击
+    h.click(Role::Button, "添加");
+    h.advance(Duration::from_millis(120));
+    assert!(
+        h.app
+            .toast_text()
+            .is_some_and(|t| t.contains("加入版本控制")),
+        "toast={:?}",
+        h.app.toast_text()
+    );
+}
+
+#[test]
 fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     let mut harness = harness(builtin_app("晴昼"));
 
