@@ -526,6 +526,7 @@ pub struct WorkbenchApp {
 
     wc_path: String,
     svn_url: String,
+    wc_probe_error: Option<String>,
     commit_message: String,
     trust_cert: bool,
 
@@ -703,6 +704,7 @@ impl WorkbenchApp {
             pending_theme: None,
             wc_path,
             svn_url,
+            wc_probe_error: None,
             commit_message: String::new(),
             trust_cert,
             changes: ChangeListState::new(),
@@ -1064,6 +1066,13 @@ impl WorkbenchApp {
         } else {
             false
         }
+    }
+
+    fn clear_workspace_changes(&mut self) {
+        self.changes.reset(Vec::new());
+        self.last_list_response = None;
+        self.context_row = None;
+        self.context_target = None;
     }
 
     fn save_wc_fields(&mut self) {
@@ -1535,6 +1544,8 @@ impl WorkbenchApp {
                 self.svn_url.clear();
                 self.url_auto = None;
                 self.wc_ok_path = None;
+                self.wc_probe_error = None;
+                self.clear_workspace_changes();
                 self.save_wc_fields();
                 self.status_text = "就绪 · 已清理失效的工作副本配置".into();
                 return;
@@ -1546,8 +1557,10 @@ impl WorkbenchApp {
                 } else {
                     format!("该目录不是 SVN 工作副本（{detail}）")
                 };
+                self.clear_workspace_changes();
+                self.wc_probe_error = Some(message.clone());
                 self.toast = Some((message, NoticeKind::Warn));
-                self.status_text = "就绪".into();
+                self.status_text = "就绪 · 不是 SVN 工作副本".into();
                 return;
             }
         }
@@ -1568,6 +1581,7 @@ impl WorkbenchApp {
                 self.changes.reset(items);
                 self.context_row = None;
                 self.context_target = None;
+                self.wc_probe_error = None;
                 self.status_text = match (quiet, count) {
                     (true, 0) => "就绪 · 工作副本干净".into(),
                     (true, n) => format!("就绪 · {n} 项本地改动"),
@@ -1790,6 +1804,7 @@ impl WorkbenchApp {
             );
         }
         self.wc_ok_path = Some(path);
+        self.wc_probe_error = None;
         self.save_wc_fields();
         // 工作副本/地址变化（设置保存、切换、重定位、清理配置等）后，仓库浏览必须换到新地址并重新读取。
         if origin != ProbeOrigin::Startup || self.svn_url != previous_url {
@@ -3087,6 +3102,8 @@ impl WorkbenchApp {
                         self.append_log(LogKind::Info, format!("选择目录: {}", path.display()));
                     } else {
                         self.wc_ok_path = None;
+                        self.wc_probe_error = None;
+                        self.clear_workspace_changes();
                         self.append_log(LogKind::Info, format!("选择目录: {}", path.display()));
                         self.start_probe(ProbeOrigin::WcPicked);
                     }
@@ -3873,16 +3890,30 @@ impl WorkbenchApp {
                                 .gap(6.0),
                         )
                         .children(|ui| {
-                            ui.icon(IconName::Check)
-                                .size(34.0)
-                                .text_color(color(palette.success));
-                            ui.text("工作副本干净")
-                                .font_bold()
-                                .text_size(16.0)
-                                .text_color(color(palette.text));
-                            ui.text("没有本地改动，一切已提交")
-                                .text_size(14.0)
-                                .text_color(color(palette.muted));
+                            if let Some(err) = &self.wc_probe_error {
+                                ui.icon(IconName::Alert)
+                                    .size(34.0)
+                                    .text_color(color(palette.error));
+                                ui.text("当前路径不是 SVN 工作副本")
+                                    .font_bold()
+                                    .text_size(16.0)
+                                    .text_color(color(palette.text));
+                                ui.text(err.as_str())
+                                    .text_size(14.0)
+                                    .text_color(color(palette.muted))
+                                    .truncate();
+                            } else {
+                                ui.icon(IconName::Check)
+                                    .size(34.0)
+                                    .text_color(color(palette.success));
+                                ui.text("工作副本干净")
+                                    .font_bold()
+                                    .text_size(16.0)
+                                    .text_color(color(palette.text));
+                                ui.text("没有本地改动，一切已提交")
+                                    .text_size(14.0)
+                                    .text_color(color(palette.muted));
+                            }
                         });
                     } else {
                         pending_frame = Some(change_list::show(
@@ -6150,10 +6181,15 @@ impl WorkbenchApp {
                 self.workspace_dialog = Some(state);
                 return;
             }
+            let actual_wc_changed = wc != self.wc_path.trim();
             self.wc_path = wc;
             self.svn_url = url;
             self.url_auto = None;
             self.wc_ok_path = None;
+            self.wc_probe_error = None;
+            if wc_changed || actual_wc_changed {
+                self.clear_workspace_changes();
+            }
             self.save_wc_fields();
             self.reset_browser_for_wc_change();
             ui.close_dialog(key);

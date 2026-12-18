@@ -451,3 +451,71 @@ fn changing_working_copy_refreshes_sidebar_topbar_and_open_repository_browser() 
     assert_eq!(saved.settings().dst, wc2.display().to_string());
     assert_eq!(saved.settings().svn_url, url2);
 }
+
+#[test]
+fn switching_to_non_svn_directory_clears_stale_change_list() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping non-SVN directory switch UI test: svn/svnadmin missing");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path(), &[("one\n", "first")]);
+    // 先制造一项本地改动，确保列表非空。
+    fs::write(wc.join("a.txt"), "changed\n").unwrap();
+    let plain = tmp.path().join("plain-dir");
+    fs::create_dir_all(&plain).unwrap();
+
+    let app = build_app(tmp.path(), &wc, hub_for(tmp.path()));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup with local change", |app| {
+        app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+
+    h.click(Role::Button, "工作副本设置");
+    wait_find(&mut h, Role::Dialog, "工作副本与仓库", "workspace dialog");
+    replace_input(&mut h, "工作副本", &plain.display().to_string());
+    h.click(Role::Button, "保存并刷新");
+
+    pump_until(&mut h, "non-SVN probe error", |app| {
+        !app.hub_busy()
+            && app
+                .toast_text()
+                .is_some_and(|text| text.contains("不是 SVN 工作副本"))
+    });
+    assert_eq!(h.app.wc_path(), plain.display().to_string());
+    assert_eq!(h.app.svn_url(), "");
+    assert!(
+        h.app.change_list().is_empty(),
+        "切换到非 SVN 目录后不应残留旧工作副本的改动列表"
+    );
+    assert!(
+        h.all(Role::ListItem)
+            .iter()
+            .all(|item| !item.name().is_some_and(|name| name.contains("a.txt"))),
+        "旧改动条目仍显示在列表中"
+    );
+    assert!(
+        h.find(Role::Label, "当前路径不是 SVN 工作副本").is_some(),
+        "应显示非 SVN 工作副本提示，而不是旧的改动列表"
+    );
+
+    // 切回有效工作副本后列表恢复正常。
+    h.click(Role::Button, "工作副本设置");
+    wait_find(
+        &mut h,
+        Role::Dialog,
+        "工作副本与仓库",
+        "workspace dialog again",
+    );
+    replace_input(&mut h, "工作副本", &wc.display().to_string());
+    h.click(Role::Button, "保存并刷新");
+    pump_until(&mut h, "restore valid working copy", |app| {
+        app.svn_url() == url
+            && app.wc_path() == wc.display().to_string()
+            && app.change_list().len() == 1
+            && !app.hub_busy()
+    });
+    assert!(h.find(Role::Label, "当前路径不是 SVN 工作副本").is_none());
+}
