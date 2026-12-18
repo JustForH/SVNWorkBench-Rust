@@ -3781,50 +3781,49 @@ impl WorkbenchApp {
     fn draw_commit_composer(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let checked = self.changes.checked_count();
         let total = self.changes.len();
-        ui.row()
+        ui.column()
             .w_fill()
             .bg(color(palette.head_bg))
             .rounded(10.0)
             .p(10.0)
-            .gap(10.0)
-            .items_center()
+            .gap(2.0)
             .children(|ui| {
-                ui.column().w_fill().gap(2.0).children(|ui| {
-                    ui.text("提交说明")
-                        .text_size(13.0)
-                        .text_color(color(palette.muted));
+                ui.text("提交说明")
+                    .text_size(13.0)
+                    .text_color(color(palette.muted));
+                ui.row().w_fill().gap(10.0).items_center().children(|ui| {
                     let _ = ui
                         .text_input(&mut self.commit_message)
                         .w_fill()
                         .aria_label("提交说明")
                         .placeholder("描述本次提交（必填）…");
-                });
-                ui.text(format!("已勾选 {checked} / {total}"))
-                    .text_size(13.5)
-                    .text_color(color(palette.muted));
-                if ui
-                    .button("提交")
-                    .icon(IconName::Commit)
-                    .primary()
-                    .w(94.0)
-                    .clicked()
-                {
-                    if self.preview_data {
-                        if checked == 0 {
-                            self.notify(
-                                NoticeKind::Warn,
-                                "请先勾选要提交的条目（默认一条都不勾选）",
-                            );
-                        } else if self.commit_message.trim().is_empty() {
-                            self.notify(NoticeKind::Error, "请填写提交说明");
+                    ui.text(format!("已勾选 {checked} / {total}"))
+                        .text_size(13.5)
+                        .text_color(color(palette.muted));
+                    if ui
+                        .button("提交")
+                        .icon(IconName::Commit)
+                        .primary()
+                        .w(94.0)
+                        .clicked()
+                    {
+                        if self.preview_data {
+                            if checked == 0 {
+                                self.notify(
+                                    NoticeKind::Warn,
+                                    "请先勾选要提交的条目（默认一条都不勾选）",
+                                );
+                            } else if self.commit_message.trim().is_empty() {
+                                self.notify(NoticeKind::Error, "请填写提交说明");
+                            } else {
+                                self.commit_dialog_open = true;
+                                ui.open_dialog("commit_confirm");
+                            }
                         } else {
-                            self.commit_dialog_open = true;
-                            ui.open_dialog("commit_confirm");
+                            self.on_commit_clicked();
                         }
-                    } else {
-                        self.on_commit_clicked();
                     }
-                }
+                });
             });
     }
 
