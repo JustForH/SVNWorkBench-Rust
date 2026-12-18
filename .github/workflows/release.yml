@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (for example v0.9.9)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BASELINE_IMAGE: ubuntu:16.04
+
+jobs:
+  build:
+    name: build packages (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            appimage_arch: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            appimage_arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Check tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::tag $RELEASE_TAG does not match Cargo.toml version v$version"
+            exit 1
+          fi
+
+      - name: Prefetch AppImage tool and host CA bundle
+        run: |
+          set -euo pipefail
+          mkdir -p target/tools
+          cp /etc/ssl/certs/ca-certificates.crt target/tools/host-ca-certificates.crt
+          tool="target/tools/appimagetool-${{ matrix.appimage_arch }}.AppImage"
+          curl -fL --retry 3 --retry-delay 2 -o "$tool" \
+            "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage"
+          chmod +x "$tool"
+
+      - name: Build .deb and AppImage in glibc 2.23 baseline container
+        env:
+          SVNWB_DEB_ARCH: ${{ matrix.arch }}
+          SVNWB_APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/release-container/cargo target/release-container/rustup
+          docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$PWD:/work" \
+            -w /work \
+            -e SVNWB_DEB_ARCH="$SVNWB_DEB_ARCH" \
+            -e SVNWB_APPIMAGE_ARCH="$SVNWB_APPIMAGE_ARCH" \
+            -e CARGO_HOME=/work/target/release-container/cargo \
+            -e RUSTUP_HOME=/work/target/release-container/rustup \
+            "$BASELINE_IMAGE" bash scripts/release-baseline-build.sh
+          sudo chown -R "$(id -u):$(id -g)" target/release-container dist target/tools
+
+      - name: Inspect packages
+        env:
+          SVNWB_DEB_ARCH: ${{ matrix.arch }}
+          SVNWB_APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          deb="dist/svnworkbench_${version}-1_${SVNWB_DEB_ARCH}.deb"
+          appimage="dist/SVNWorkBench-${version}-${SVNWB_APPIMAGE_ARCH}.AppImage"
+          ls -lh "$deb" "$appimage"
+          dpkg-deb -f "$deb" Package Version Architecture Depends Recommends
+          test -x "$appimage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare checksums and right-menu archive
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          cd release-assets
+          tar -czf "svnworkbench-right-menu-${version}.tar.gz" \
+            -C "$GITHUB_WORKSPACE/scripts" right-menu
+          sha256sum ./*.deb ./*.AppImage ./*.tar.gz > SHA256SUMS
+          ls -lh
+          cat SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "SVNWorkBench ${RELEASE_TAG#v}" \
+              --generate-notes \
+              --verify-tag
+          fi

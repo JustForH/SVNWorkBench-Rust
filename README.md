@@ -88,7 +88,7 @@
 
 ## 运行
 
-环境要求：Linux x86_64（或 ARM64）、glibc ≥ 2.28、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行（测试还需 `svnadmin`）。
+环境要求：Linux x86_64 或 ARM64（amd64 / arm64）、glibc ≥ 2.23、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行，仓库集合根网页索引需要 `curl`，`meld` 与 `zenity` / `kdialog` 为可选图形工具（测试还需 `svnadmin`）。
 
 ```bash
 cargo run -p svnwb --bin svnworkbench
@@ -111,11 +111,31 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 ./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-<arch>.AppImage
 ```
 
-- `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
+- `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `meld` 与 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
 - 打包脚本同时把右键菜单脚本复制到 `dist/right-menu/`（与 `.deb` / AppImage 同目录）；AppImage 用户可把 AppImage 路径作为脚本第一个参数传入。
-- AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标与许可文档；未内嵌 Subversion 客户端，仍调用系统 `svn`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 本机已生成并冒烟：`dist/svnworkbench_0.9.9-1_amd64.deb`、`dist/SVNWorkBench-0.9.9-x86_64.AppImage`。
+- AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc、Subversion 或 meld，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
+- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench_0.9.9-1_amd64.deb`、`dist/SVNWorkBench-0.9.9-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench_0.9.9-1_arm64.deb`、`dist/SVNWorkBench-0.9.9-aarch64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
+
+### GitHub Release 自动构建
+
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.9.9`）时运行：
+
+1. 校验 tag 与 `Cargo.toml` 的 workspace 版本一致（`v<version>`）。
+2. 在 `ubuntu-24.04`（amd64）与 `ubuntu-24.04-arm`（arm64）runner 上，用原生架构的 `ubuntu:16.04` 容器调用 `scripts/release-baseline-build.sh`，以 glibc 2.23 为基线构建 `.deb` 与 AppImage；旧版 Ubuntu 16.04 根证书过期时使用 runner 提供的最新 CA 证书。
+3. 自动校验：二进制最高 GLIBC 符号版本 ≤ 2.23、`--version` 输出、`.deb` 内三套右键菜单、`desktop-file-validate`、`dpkg -i` 安装与命令检查，以及 AppImage 解包运行 `--version` 与 Xvfb 无头首帧冒烟。
+4. 汇总 `amd64` / `arm64` 产物，生成 `svnworkbench-right-menu-<version>.tar.gz` 与 `SHA256SUMS`，创建或更新 GitHub Release。
+
+Release 资产：
+
+- `svnworkbench_<version>-1_amd64.deb`
+- `svnworkbench_<version>-1_arm64.deb`
+- `SVNWorkBench-<version>-x86_64.AppImage`
+- `SVNWorkBench-<version>-aarch64.AppImage`
+- `svnworkbench-right-menu-<version>.tar.gz`（完整 `right-menu/` 脚本树）
+- `SHA256SUMS`
+
+说明：同一份 amd64 / arm64 产物以 glibc 2.23 为下限构建，可直接用于 Kylin V10（glibc 2.23、libxcb 1.11）与 UOS 20（glibc 2.28、libxcb 1.13）；目标机仍需外部 `svn`、`curl` 与可选 `meld` / `zenity` / `kdialog`。
 
 ## 配置与自定义主题
 
@@ -171,9 +191,11 @@ cargo test --workspace --locked
 ├── dist/               打包脚本输出（.deb / .AppImage，已被 .gitignore 忽略）
 ├── docs/images/        当前界面截图
 ├── examples/themes/    JSON 自定义主题示例
-├── vendor/cpui/        本地补丁的 CPUI 0.3.0（Dialog::w 宽度与标题字号，见 PATCHES.md）
+├── vendor/cpui/        本地补丁的 CPUI 0.3.0（Dialog/DropdownMenu 宽度与标题字号，见 PATCHES.md）
+├── vendor/cpui-render/ 本地补丁的 cpui-render 0.3.0（Wayland memfd 改用 SYS_memfd_create 兼容 glibc 2.23）
+├── vendor/x11rb/       本地补丁的 x11rb 0.13.2（旧版 libxcb 缺少 FD 传递符号时回退 xcb_send_fd + xcb_send_request64）
 ├── NOTICE              MIT + 第三方许可声明
-└── .github/workflows/  CI：x86_64 + ARM64 测试、X11/Wayland 冒烟、打包上传
+└── .github/workflows/  CI（测试、X11/Wayland 冒烟、打包）与 Release（glibc 2.23 基线发布）
 ```
 
 ## 许可证

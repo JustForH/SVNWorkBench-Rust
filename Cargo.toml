@@ -1,5 +1,7 @@
 [patch.crates-io]
 cpui = { path = "vendor/cpui" }
+cpui-render = { path = "vendor/cpui-render" }
+x11rb = { path = "vendor/x11rb" }
 
 [workspace]
 resolver = "3"

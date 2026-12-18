@@ -66,6 +66,15 @@ if [ -z "$AI_BIN" ]; then
             (cd "$TOOL_DIR" && "$DL" --appimage-extract >/dev/null)
             mv "$TOOL_DIR/squashfs-root" "$EXTRACTED"
         fi
+        # AppImageKit continuous aarch64 bundle (2023-03-08) ships libgcrypt
+        # built against GLIBC 2.25 and desktop-file-validate built against a
+        # newer GLib. On glibc < 2.25 hosts (Ubuntu 16.04 / Kylin V10) drop
+        # those bundled copies so the system libgcrypt20 and
+        # desktop-file-validate are used instead.
+        HOST_GLIBC=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)
+        if [ -n "$HOST_GLIBC" ] && [ "$(printf '%s\n' "$HOST_GLIBC" 2.25 | sort -V | head -n1)" != "2.25" ]; then
+            rm -f "$EXTRACTED"/usr/lib/libgcrypt.so* "$EXTRACTED"/usr/bin/desktop-file-validate
+        fi
         AI_BIN="$EXTRACTED/AppRun"
     fi
 fi

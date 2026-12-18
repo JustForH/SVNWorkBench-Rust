@@ -6,9 +6,12 @@ This product includes software developed by third parties:
 
 - CPUI 0.3.0 and its companion crates (cpui, cpui-render, cpui-icons, cpui-test)
   Copyright (c) CPUI contributors, licensed under the Apache License 2.0.
-- Rust crates listed in Cargo.lock, including winit, softbuffer, fontdb,
+- Rust crates listed in Cargo.lock, including x11rb, winit, softbuffer, fontdb,
   cosmic-text, rustybuzz, xml-rs, url and serde, under their respective
   permissive licenses (MIT, Apache-2.0, BSD-3-Clause, ISC, Zlib).
+- Locally patched copies of cpui 0.3.0, cpui-render 0.3.0 and x11rb 0.13.2 are
+  kept under vendor/ with their upstream license files; local changes are
+  documented in each vendor/*/PATCHES.md.
 
 SVNWorkBench invokes the system `svn` command-line client (Apache Subversion)
 at runtime. Apache Subversion is a trademark of the Apache Software Foundation.
