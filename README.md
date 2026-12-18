@@ -4,7 +4,7 @@
 
 面向 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，支持 X11 与 Wayland）构建。界面提供四套内置明暗主题、圆角卡片布局与图标化工作流；所有 SVN 操作均调用系统 `svn` 命令行。
 
-当前版本 **v0.9.5**：提交历史改动文件支持右键菜单直接对比及修改/记住对比方式；本地改动列表右键菜单新增快速操作（更新/添加/还原/删除），左侧快速操作区保留。
+当前版本 **v0.9.6**：meld 对比改用清晰左右标签（旧版/新版 + 版本或 BASE/本地状态），临时文件名缩短为文件短名，窗口不再被长路径和长标题占满。
 
 ## 功能
 
@@ -37,6 +37,7 @@
 - 内置差异视图：新增/删除行数与变更块统计、虚拟化等宽彩色差异行（`+` 绿 / `-` 红 / `@@` 蓝）、2 万行截断提示、复制全部、Esc/关闭。
 - 整版本对比（`svn diff --internal-diff -c N`，始终内置）与单文件对比（按仓库地址对比，避免本地节点缺失报错）。
 - meld 对比：`svn cat -r N-1@N-1` / `-r N@N` 导出两版原始内容到临时文件（缺失侧写空文件），后台启动 meld；改动列表新增/未版本控制文件走内置 `+` 行差异或「左空文件」meld；对比方式 `ask` / `meld` / `builtin` 与「记住我的选择」持久化。
+- meld 窗口通过 `--label` 明确标注左右两侧：历史对比为「旧版 rN-1 · 文件名」对「新版 rN · 文件名」；工作副本为「旧版（BASE）/旧版（空）」对「新版（本地）/新版（本地缺失）」。临时对比文件名只保留文件短名（最长 48 字符），不再拼接整条路径或长标题。
 
 ### TortoiseSVN 风格工作流
 
@@ -101,7 +102,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 
 - `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）与 hicolor 图标。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标与许可文档；未内嵌 Subversion 客户端，仍调用系统 `svn`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 本机已生成并冒烟：`dist/svnworkbench_0.9.5-1_amd64.deb`、`dist/SVNWorkBench-0.9.5-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.9.6-1_amd64.deb`、`dist/SVNWorkBench-0.9.6-x86_64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
 ## 配置与自定义主题
@@ -140,7 +141,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前共 **178 项自动化测试**，覆盖核心逻辑、配置读写、SVN 命令参数与真实 `svn` 集成，以及无窗口 UI 和真实仓库工作流。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前共 **179 项自动化测试**，覆盖核心逻辑、配置读写、SVN 命令参数与真实 `svn` 集成，以及无窗口 UI 和真实仓库工作流。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 

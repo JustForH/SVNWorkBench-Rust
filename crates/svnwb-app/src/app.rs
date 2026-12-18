@@ -319,6 +319,8 @@ enum PendingKind {
     },
     MeldPair {
         title: String,
+        left_label: String,
+        right_label: String,
     },
     UpdateToRevision {
         rev: String,
@@ -1604,15 +1606,26 @@ impl WorkbenchApp {
                 self.open_diff_view(title, lines, stats);
             }
             (Some(PendingKind::MeldBaseline { path }), TaskResult::Cat { path: left }) => {
-                let right = match self.current_wc() {
-                    Some(wc) if wc.join(&path).is_file() => wc.join(&path),
-                    _ => {
+                let local = self
+                    .current_wc()
+                    .map(|wc| wc.join(&path))
+                    .filter(|file| file.is_file());
+                let (right, has_local) = match local {
+                    Some(file) => (file, true),
+                    None => {
                         let empty = self.temp_file("empty", &path);
                         let _ = std::fs::write(&empty, b"");
-                        empty
+                        (empty, false)
                     }
                 };
-                self.launch_meld(left, right, &path);
+                let name = meld_file_name(&path);
+                let left_label = format!("旧版（BASE）· {name}");
+                let right_label = if has_local {
+                    format!("新版（本地）· {name}")
+                } else {
+                    format!("新版（本地缺失）· {name}")
+                };
+                self.launch_meld(left, right, &path, &left_label, &right_label);
             }
             (
                 Some(PendingKind::Log {
@@ -1645,8 +1658,15 @@ impl WorkbenchApp {
                 self.status_text = format!("就绪 · 差异对比：{title}");
                 self.open_diff_view(title, lines, stats);
             }
-            (Some(PendingKind::MeldPair { title }), TaskResult::Pair { left, right }) => {
-                self.launch_meld(left, right, &title);
+            (
+                Some(PendingKind::MeldPair {
+                    title,
+                    left_label,
+                    right_label,
+                }),
+                TaskResult::Pair { left, right },
+            ) => {
+                self.launch_meld(left, right, &title, &left_label, &right_label);
             }
             (
                 Some(PendingKind::Download { dst, url, excludes }),
@@ -2442,7 +2462,7 @@ impl WorkbenchApp {
             svnwb_core::paths::current_user()
         ));
         let _ = std::fs::create_dir_all(&dir);
-        let safe = svnwb_core::urlutil::safe_filename(name);
+        let safe = temp_file_basename(name);
         dir.join(format!(
             "{tag}-{}-{}-{safe}",
             std::process::id(),
@@ -2709,15 +2729,16 @@ impl WorkbenchApp {
         self.open_diff_view(format!("{path}（新增文件）"), lines, stats);
     }
 
-    fn launch_meld(&mut self, left: PathBuf, right: PathBuf, title: &str) {
-        match std::process::Command::new("meld")
-            .arg(&left)
-            .arg(&right)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+    fn launch_meld(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        title: &str,
+        left_label: &str,
+        right_label: &str,
+    ) {
+        let mut command = meld_command(&left, &right, left_label, right_label);
+        match command.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || {
                     let _ = child.wait();
@@ -2725,7 +2746,7 @@ impl WorkbenchApp {
                 self.append_log(
                     LogKind::Info,
                     format!(
-                        "启动 meld 对比: {} <-> {}（{title}）",
+                        "启动 meld 对比: [{left_label}] {} <-> [{right_label}] {}（{title}）",
                         left.display(),
                         right.display()
                     ),
@@ -2769,14 +2790,21 @@ impl WorkbenchApp {
             if is_new {
                 let left = self.temp_file("empty", &entry.path);
                 let _ = std::fs::write(&left, b"");
-                let right = if local.is_file() {
-                    local
+                let (right, has_local) = if local.is_file() {
+                    (local, true)
                 } else {
                     let empty = self.temp_file("empty", &entry.path);
                     let _ = std::fs::write(&empty, b"");
-                    empty
+                    (empty, false)
                 };
-                self.launch_meld(left, right, &entry.path);
+                let name = meld_file_name(&entry.path);
+                let left_label = format!("旧版（空）· {name}");
+                let right_label = if has_local {
+                    format!("新版（本地）· {name}")
+                } else {
+                    format!("新版（本地缺失）· {name}")
+                };
+                self.launch_meld(left, right, &entry.path, &left_label, &right_label);
             } else {
                 if self.busy_block() {
                     return;
@@ -2919,8 +2947,11 @@ impl WorkbenchApp {
                 .parse::<u64>()
                 .map(|n| n.saturating_sub(1).to_string())
                 .unwrap_or_else(|_| "0".into());
-            let left = self.temp_file(&format!("r{prev}"), &title);
-            let right = self.temp_file(&format!("r{rev}"), &title);
+            let name = short_url(&file_url);
+            let left_label = format!("旧版 r{prev} · {name}");
+            let right_label = format!("新版 r{rev} · {name}");
+            let left = self.temp_file(&format!("r{prev}"), &name);
+            let right = self.temp_file(&format!("r{rev}"), &name);
             let _ = self.start_op(
                 SvnOp::MeldPair {
                     url: file_url,
@@ -2928,7 +2959,11 @@ impl WorkbenchApp {
                     left,
                     right,
                 },
-                PendingKind::MeldPair { title },
+                PendingKind::MeldPair {
+                    title,
+                    left_label,
+                    right_label,
+                },
             );
         } else {
             let _ = self.start_op(
@@ -7260,6 +7295,57 @@ pub fn options(theme: Theme) -> Options {
         .mono_font(cpui::FontSpec::Name("Liberation Mono".into()))
 }
 
+/// meld 显示用简短文件名（只取路径最后一段，避免整条路径/长标题占满窗口）。
+fn meld_file_name(path: &str) -> String {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(path);
+    let decoded = decode_svn_url(base);
+    if decoded.is_empty() {
+        path.to_owned()
+    } else {
+        decoded
+    }
+}
+
+/// 临时对比文件的安全短文件名：只保留文件名本体并限制长度。
+fn temp_file_basename(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or("file");
+    let safe = svnwb_core::urlutil::safe_filename(base);
+    if safe.chars().count() > 48 {
+        safe.chars().take(48).collect()
+    } else {
+        safe
+    }
+}
+
+/// 构造带左右标签的 meld 文件对比命令，明确标出旧版/新版。
+fn meld_command(
+    left: &std::path::Path,
+    right: &std::path::Path,
+    left_label: &str,
+    right_label: &str,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("meld");
+    command
+        .arg("--label")
+        .arg(left_label)
+        .arg("--label")
+        .arg(right_label)
+        .arg(left)
+        .arg(right)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
 /// 内嵌窗口/任务栏图标（128×128 PNG，同一套图标也用于桌面文件与打包产物）。
 fn app_icon() -> cpui::Bitmap {
     cpui::Bitmap::from_png(include_bytes!("../../../assets/svnworkbench-128.png"))
@@ -7412,6 +7498,33 @@ mod tests {
     #[test]
     fn app_icon_is_embedded_128px_png() {
         assert_eq!(app_icon().size(), (128, 128));
+    }
+
+    #[test]
+    fn meld_labels_identify_old_and_new_and_temp_name_is_short() {
+        let args: Vec<String> = meld_command(
+            std::path::Path::new("/tmp/old-a.txt"),
+            std::path::Path::new("/tmp/new-a.txt"),
+            "旧版（BASE）· a.txt",
+            "新版（本地）· a.txt",
+        )
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--label",
+                "旧版（BASE）· a.txt",
+                "--label",
+                "新版（本地）· a.txt",
+                "/tmp/old-a.txt",
+                "/tmp/new-a.txt",
+            ]
+        );
+        assert_eq!(temp_file_basename("crates/svnwb-app/src/app.rs"), "app.rs");
+        let long = format!("{}.txt", "非常长的文件名".repeat(20));
+        assert!(temp_file_basename(&long).chars().count() <= 48);
     }
 
     #[test]
