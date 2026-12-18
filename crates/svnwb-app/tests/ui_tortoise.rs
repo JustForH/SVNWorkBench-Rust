@@ -450,6 +450,64 @@ fn changing_working_copy_refreshes_sidebar_topbar_and_open_repository_browser() 
         ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
     assert_eq!(saved.settings().dst, wc2.display().to_string());
     assert_eq!(saved.settings().svn_url, url2);
+    let wc1_str = wc1.display().to_string();
+    let wc2_str = wc2.display().to_string();
+    assert_eq!(
+        saved.settings().recent_wc_paths,
+        vec![wc2_str.clone(), wc1_str.clone()]
+    );
+
+    // 工作副本页页头“最近”按钮：快速切换回 wc1。
+    h.click(Role::Button, "工作副本");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::Button, "最近");
+    h.advance(Duration::from_millis(160));
+    assert!(h.find(Role::MenuItem, wc1_str.as_str()).is_some());
+    assert!(h.find(Role::MenuItem, wc2_str.as_str()).is_some());
+    h.click(Role::MenuItem, wc1_str.as_str());
+    pump_until(&mut h, "recent quick switch to wc1", |app| {
+        app.wc_path() == wc1_str && app.svn_url() == url1 && !app.hub_busy()
+    });
+    assert_eq!(h.app.recent_wc_paths()[0], wc1_str);
+
+    // 设置弹窗内“最近使用”按钮：选中后填充路径并清空旧地址，保存后切换。
+    h.click(Role::Button, "工作副本设置");
+    wait_find(
+        &mut h,
+        Role::Dialog,
+        "工作副本与仓库",
+        "workspace dialog for recent",
+    );
+    h.click(Role::Button, "最近使用");
+    h.advance(Duration::from_millis(160));
+    assert!(h.find(Role::MenuItem, wc2_str.as_str()).is_some());
+    h.click(Role::MenuItem, wc2_str.as_str());
+    h.advance(Duration::from_millis(140));
+    assert_eq!(
+        h.get(Role::TextInput, "工作副本").node.value(),
+        Some(wc2_str.as_str())
+    );
+    assert_eq!(h.get(Role::TextInput, "SVN 地址").node.value(), Some(""));
+    h.click(Role::Button, "保存并刷新");
+    pump_until(&mut h, "dialog recent switch to wc2", |app| {
+        app.wc_path() == wc2_str && app.svn_url() == url2 && !app.hub_busy()
+    });
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert_eq!(
+        saved.settings().recent_wc_paths,
+        vec![wc2_str.clone(), wc1_str.clone()]
+    );
+
+    // 清除最近工作副本记录
+    h.click(Role::Button, "最近");
+    h.advance(Duration::from_millis(160));
+    h.click(Role::MenuItem, "清除最近记录");
+    h.advance(Duration::from_millis(140));
+    assert!(h.app.recent_wc_paths().is_empty());
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert!(saved.settings().recent_wc_paths.is_empty());
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 面向 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，支持 X11 与 Wayland）构建。界面提供四套内置明暗主题、圆角卡片布局与图标化工作流；所有 SVN 操作均调用系统 `svn` 命令行。
 
-当前版本 **v0.9.7**：修复切换到非 SVN 工作副本路径后本地改动列表仍残留旧内容的问题——立即清空旧列表并显示“当前路径不是 SVN 工作副本”提示，切回有效工作副本后自动恢复刷新。
+当前版本 **v0.9.8**：新增最近使用工作副本记录与快速切换——工作副本页头「最近」按钮、设置弹窗「最近使用」下拉，持久化保存最近 10 个成功使用的路径。
 
 ## 功能
 
@@ -12,6 +12,7 @@
 
 - 启动后自动通过 `svn info` 反查工作副本地址，并以 `svn status --xml --no-ignore` 刷新本地改动；失效的工作副本配置会自动清理回写，也支持命令行直接传入工作副本目录。
 - 切换工作副本路径时立即清空旧改动列表、勾选/选区与右键菜单状态；若新路径不是 SVN 工作副本，`svn info` 探测失败后显示「当前路径不是 SVN 工作副本」提示与错误详情，不再残留上一个工作副本的改动；切回有效工作副本后自动恢复刷新。
+- 最近使用的工作副本：成功探测工作副本或检出完成后自动记录到 `recent_wc_paths`（最新在前、去重、最多 10 条并持久化）；工作副本页头「最近」按钮和设置弹窗「最近使用」按钮提供下拉快速切换，当前路径带勾选标记，菜单内可清除最近记录；设置弹窗内选中后自动填入路径并清空旧 SVN 地址，保存后执行探测与刷新。
 - 改动列表按状态图标 + 标签显示修改、新增、删除、替换、冲突、缺失、未版本控制、忽略等状态，并按文件类型显示图标；勾选与高亮选区完全独立，支持 Ctrl/Shift 多选、空格勾选、键盘导航与右键菜单。
 - 页头「快速勾选」下拉菜单：全部勾选、全部取消、反选，以及按当前列表实际存在的状态动态勾选（例如「勾选修改（1 项）」「勾选未版本控制（1 项）」）。
 - 提交输入条整合提交说明与已勾选计数；添加、提交、还原、删除、更新仅操作已勾选条目，并提供可滚动确认框、危险操作确认、空勾选/空说明拦截与提交成功结果常驻。
@@ -103,7 +104,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 
 - `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）与 hicolor 图标。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标与许可文档；未内嵌 Subversion 客户端，仍调用系统 `svn`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 本机已生成并冒烟：`dist/svnworkbench_0.9.7-1_amd64.deb`、`dist/SVNWorkBench-0.9.7-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.9.8-1_amd64.deb`、`dist/SVNWorkBench-0.9.8-x86_64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
 ## 配置与自定义主题
@@ -119,6 +120,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
   "diff_tool": "ask",
   "theme": "晴昼",
   "recent_repo_urls": [],
+  "recent_wc_paths": [],
   "migrated": true
 }
 ```
@@ -142,7 +144,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-当前共 **180 项自动化测试**，覆盖核心逻辑、配置读写、SVN 命令参数与真实 `svn` 集成，以及无窗口 UI 和真实仓库工作流。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
+当前共 **181 项自动化测试**，覆盖核心逻辑、配置读写、SVN 命令参数与真实 `svn` 集成，以及无窗口 UI 和真实仓库工作流。真实 SVN 测试在缺少 `svn`/`svnadmin` 时会打印跳过；CI 已安装 `subversion`。
 
 ## 目录结构
 

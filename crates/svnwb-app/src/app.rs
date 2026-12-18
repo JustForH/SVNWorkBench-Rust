@@ -11,7 +11,7 @@ use cpui::{
     Align, App, Color, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key, Locale,
     Options, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, accesskit::Role,
 };
-use svnwb_config::ConfigStore;
+use svnwb_config::{ConfigStore, RECENT_WC_LIMIT, push_recent_wc_path};
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::download::LocalKind;
@@ -526,6 +526,7 @@ pub struct WorkbenchApp {
 
     wc_path: String,
     svn_url: String,
+    recent_wc_paths: Vec<String>,
     wc_probe_error: Option<String>,
     commit_message: String,
     trust_cert: bool,
@@ -677,6 +678,10 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().recent_repo_urls.clone())
             .unwrap_or_default();
+        let recent_wc_paths = config
+            .as_ref()
+            .map(|store| store.settings().recent_wc_paths.clone())
+            .unwrap_or_default();
 
         Self {
             started_at,
@@ -704,6 +709,7 @@ impl WorkbenchApp {
             pending_theme: None,
             wc_path,
             svn_url,
+            recent_wc_paths,
             wc_probe_error: None,
             commit_message: String::new(),
             trust_cert,
@@ -923,6 +929,11 @@ impl WorkbenchApp {
         &self.wc_path
     }
 
+    /// 最近使用的工作副本路径（最新在前）。
+    pub fn recent_wc_paths(&self) -> &[String] {
+        &self.recent_wc_paths
+    }
+
     /// 后台任务是否正在运行。
     pub fn hub_busy(&self) -> bool {
         self.hub.is_busy() || self.pending.is_some()
@@ -1073,6 +1084,64 @@ impl WorkbenchApp {
         self.last_list_response = None;
         self.context_row = None;
         self.context_target = None;
+    }
+
+    fn record_recent_wc(&mut self, path: &str) {
+        let next = push_recent_wc_path(&self.recent_wc_paths, path, RECENT_WC_LIMIT);
+        if next == self.recent_wc_paths {
+            return;
+        }
+        self.recent_wc_paths = next.clone();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_recent_wc_paths(&next)
+        {
+            self.append_log(LogKind::Warn, format!("保存最近工作副本记录失败: {err}"));
+        }
+    }
+
+    fn clear_recent_wc_history(&mut self) {
+        self.recent_wc_paths.clear();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.clear_recent_wc_paths()
+        {
+            self.append_log(LogKind::Warn, format!("清除最近工作副本记录失败: {err}"));
+        }
+        self.status_text = "已清除最近工作副本记录".into();
+    }
+
+    /// 从最近工作副本列表快速切换：清空旧地址/改动列表后重新探测并刷新。
+    fn switch_working_copy_to_recent(&mut self, path: String) {
+        if self.preview_data {
+            self.notify(NoticeKind::Info, format!("预览：切换到最近工作副本 {path}"));
+            return;
+        }
+        if self.busy_block() {
+            return;
+        }
+        let abs = resolve_wc_path(&path);
+        if !abs.is_dir() {
+            self.notify(NoticeKind::Warn, format!("工作副本目录不存在: {path}"));
+            let remaining: Vec<String> = self
+                .recent_wc_paths
+                .iter()
+                .filter(|recent| recent.as_str() != path.as_str())
+                .cloned()
+                .collect();
+            self.recent_wc_paths = remaining.clone();
+            if let Some(config) = &mut self.config {
+                let _ = config.set_recent_wc_paths(&remaining);
+            }
+            return;
+        }
+        self.wc_path = path;
+        self.svn_url.clear();
+        self.url_auto = None;
+        self.wc_ok_path = None;
+        self.wc_probe_error = None;
+        self.clear_workspace_changes();
+        self.save_wc_fields();
+        self.reset_browser_for_wc_change();
+        self.start_probe(ProbeOrigin::Manual);
     }
 
     fn save_wc_fields(&mut self) {
@@ -1703,6 +1772,8 @@ impl WorkbenchApp {
                 {
                     self.append_log(LogKind::Warn, format!("保存配置失败: {err}"));
                 }
+                let recent_path = resolve_wc_path(&ws).to_string_lossy().into_owned();
+                self.record_recent_wc(&recent_path);
                 self.notify(
                     NoticeKind::Ok,
                     if updated {
@@ -1803,8 +1874,9 @@ impl WorkbenchApp {
                 format!("工作副本地址为 {}（已保留你填写的地址）", fetched),
             );
         }
-        self.wc_ok_path = Some(path);
+        self.wc_ok_path = Some(path.clone());
         self.wc_probe_error = None;
+        self.record_recent_wc(&path);
         self.save_wc_fields();
         // 工作副本/地址变化（设置保存、切换、重定位、清理配置等）后，仓库浏览必须换到新地址并重新读取。
         if origin != ProbeOrigin::Startup || self.svn_url != previous_url {
@@ -3770,6 +3842,8 @@ impl WorkbenchApp {
                     .collect()
             };
             let mut quick_action: Option<QuickCheckAction> = None;
+            let mut recent_wc_switch: Option<String> = None;
+            let mut clear_recent_wc = false;
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 ui.column().w_fill().gap(2.0).children(|ui| {
                     ui.text("本地改动")
@@ -3787,6 +3861,39 @@ impl WorkbenchApp {
                         .text_color(color(palette.muted))
                         .truncate();
                 });
+                let recent_wc_list = self.recent_wc_paths.clone();
+                let current_wc = self.wc_path.trim().to_owned();
+                let recent_wc_btn = ui
+                    .button("最近")
+                    .icon(IconName::History)
+                    .outline()
+                    .small()
+                    .tooltip("最近使用的工作副本")
+                    .response();
+                let _ = ui
+                    .dropdown_menu(&recent_wc_btn)
+                    .align(Align::End)
+                    .children(|ui| {
+                        if recent_wc_list.is_empty() {
+                            ui.menu_item("（没有最近记录）").disabled(true);
+                        } else {
+                            for path in &recent_wc_list {
+                                let is_current = path.trim() == current_wc;
+                                let item = ui.menu_item(path.as_str()).icon(if is_current {
+                                    IconName::Check
+                                } else {
+                                    IconName::FolderOpen
+                                });
+                                if item.clicked() {
+                                    recent_wc_switch = Some(path.clone());
+                                }
+                            }
+                            ui.menu_separator();
+                            if ui.menu_item("清除最近记录").icon(IconName::Trash).clicked() {
+                                clear_recent_wc = true;
+                            }
+                        }
+                    });
                 let quick_btn = ui
                     .button("快速勾选")
                     .icon(IconName::SquareCheck)
@@ -3843,6 +3950,12 @@ impl WorkbenchApp {
                         }
                     });
             });
+            if clear_recent_wc {
+                self.clear_recent_wc_history();
+            }
+            if let Some(path) = recent_wc_switch {
+                self.switch_working_copy_to_recent(path);
+            }
             if let Some(action) = quick_action {
                 match action {
                     QuickCheckAction::All => {
@@ -6104,6 +6217,10 @@ impl WorkbenchApp {
         let mut cancel = false;
         let mut submit = false;
         let mut browse = false;
+        let mut clear_recent_wc = false;
+        let mut pick_recent_wc: Option<String> = None;
+        let mut recent_btn_resp: Option<Response> = None;
+        let recent_wc_list = self.recent_wc_paths.clone();
         let _ = ui
             .dialog(key)
             .w(620.0)
@@ -6115,23 +6232,71 @@ impl WorkbenchApp {
                 ui.text("工作副本路径")
                     .text_size(13.5)
                     .text_color(color(palette.muted));
-                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                let ((), wc_row) = ui
+                    .row()
+                    .w_fill()
+                    .gap(6.0)
+                    .items_center()
+                    .children_with_response(|ui| {
+                        let _ = ui
+                            .text_input(&mut state.wc)
+                            .w_fill()
+                            .aria_label("工作副本")
+                            .placeholder("/path/to/working-copy")
+                            .autofocus();
+                        if ui
+                            .button("浏览")
+                            .icon(IconName::FolderOpen)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            browse = true;
+                        }
+                        recent_btn_resp = Some(
+                            ui.button("最近使用")
+                                .icon(IconName::History)
+                                .outline()
+                                .small()
+                                .tooltip("选择最近使用的工作副本")
+                                .response(),
+                        );
+                    });
+                if let Some(recent_btn) = recent_btn_resp {
+                    let menu_width = (recent_btn.rect().right() - wc_row.rect().x).max(192.0);
+                    let current_wc = state.wc.trim().to_owned();
                     let _ = ui
-                        .text_input(&mut state.wc)
-                        .w_fill()
-                        .aria_label("工作副本")
-                        .placeholder("/path/to/working-copy")
-                        .autofocus();
-                    if ui
-                        .button("浏览")
-                        .icon(IconName::FolderOpen)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        browse = true;
-                    }
-                });
+                        .dropdown_menu(&recent_btn)
+                        .align(Align::End)
+                        .w(menu_width)
+                        .children(|ui| {
+                            if recent_wc_list.is_empty() {
+                                ui.menu_item("（没有最近记录）").disabled(true);
+                            } else {
+                                for path in &recent_wc_list {
+                                    let is_current = path.trim() == current_wc;
+                                    let item = ui.menu_item(path.as_str()).icon(if is_current {
+                                        IconName::Check
+                                    } else {
+                                        IconName::FolderOpen
+                                    });
+                                    if item.clicked() {
+                                        pick_recent_wc = Some(path.clone());
+                                    }
+                                }
+                                ui.menu_separator();
+                                if ui.menu_item("清除最近记录").icon(IconName::Trash).clicked()
+                                {
+                                    clear_recent_wc = true;
+                                }
+                            }
+                        });
+                }
+                if let Some(path) = pick_recent_wc {
+                    state.wc = path;
+                    state.url.clear();
+                    ui.request_repaint();
+                }
                 ui.text("SVN 地址（留空则由工作副本自动读取）")
                     .text_size(13.5)
                     .text_color(color(palette.muted));
@@ -6150,6 +6315,12 @@ impl WorkbenchApp {
                 });
             });
         let dismissed = ui.dialog_dismissed(key);
+        if clear_recent_wc {
+            self.clear_recent_wc_history();
+            self.workspace_dialog = Some(state);
+            ui.request_repaint();
+            return;
+        }
         if browse {
             ui.show_file_dialog(
                 "wc_folder",

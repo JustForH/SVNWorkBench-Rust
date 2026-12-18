@@ -3,6 +3,7 @@
 //! 与原 SVNWorkBench 兼容：字段名、默认值、规范化规则、旧版 `configs/_settings.json`
 //! 一次性迁移（只补空字段、旧文件原样保留），写入采用“同目录临时文件 + fsync + rename”原子替换。
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -17,6 +18,45 @@ use svnwb_core::urlutil::{
 
 /// 配置文件名。
 pub const SETTINGS_FILE: &str = "_settings.json";
+
+/// 最近使用的工作副本路径最多保留条数。
+pub const RECENT_WC_LIMIT: usize = 10;
+
+/// 规范化最近工作副本路径：去空、去尾部斜杠、去重并限制条数。
+pub fn normalize_recent_wc_paths(values: &[String], limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in values {
+        let mut path = raw.trim();
+        while path.len() > 1 && path.ends_with('/') {
+            path = &path[..path.len() - 1];
+        }
+        if path.is_empty() || !seen.insert(path.to_owned()) {
+            continue;
+        }
+        out.push(path.to_owned());
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// 把最近使用的工作副本路径放到最前并截断。
+pub fn push_recent_wc_path(values: &[String], path: &str, limit: usize) -> Vec<String> {
+    let current = normalize_recent_wc_paths(values, limit);
+    let mut normalized = path.trim().to_owned();
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if normalized.is_empty() {
+        return current;
+    }
+    let mut next = Vec::with_capacity(current.len() + 1);
+    next.push(normalized);
+    next.extend(current);
+    normalize_recent_wc_paths(&next, limit)
+}
 
 /// 配置错误（仅 I/O）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +88,7 @@ pub struct Settings {
     pub diff_tool: String,
     pub theme: String,
     pub recent_repo_urls: Vec<String>,
+    pub recent_wc_paths: Vec<String>,
     pub migrated: bool,
 }
 
@@ -61,6 +102,7 @@ impl Default for Settings {
             diff_tool: "ask".to_owned(),
             theme: THEME_DEFAULT.to_owned(),
             recent_repo_urls: Vec::new(),
+            recent_wc_paths: Vec::new(),
             migrated: false,
         }
     }
@@ -90,6 +132,7 @@ impl Settings {
         };
         self.theme = normalize_theme_setting(&self.theme);
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
+        self.recent_wc_paths = normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT);
     }
 }
 
@@ -148,6 +191,12 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(items) = value.get("recent_repo_urls").and_then(|v| v.as_array()) {
         settings.recent_repo_urls = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(items) = value.get("recent_wc_paths").and_then(|v| v.as_array()) {
+        settings.recent_wc_paths = items
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
@@ -328,6 +377,25 @@ impl ConfigStore {
         self.settings.recent_repo_urls.clear();
         self.save()
     }
+
+    /// 设置最近使用的工作副本路径并落盘。
+    pub fn set_recent_wc_paths(&mut self, paths: &[String]) -> Result<(), ConfigError> {
+        self.settings.recent_wc_paths = normalize_recent_wc_paths(paths, RECENT_WC_LIMIT);
+        self.save()
+    }
+
+    /// 把一次成功切换的工作副本路径放到最近列表最前并落盘。
+    pub fn push_recent_wc_path(&mut self, path: &str) -> Result<(), ConfigError> {
+        self.settings.recent_wc_paths =
+            push_recent_wc_path(&self.settings.recent_wc_paths, path, RECENT_WC_LIMIT);
+        self.save()
+    }
+
+    /// 清空最近使用的工作副本路径并落盘。
+    pub fn clear_recent_wc_paths(&mut self) -> Result<(), ConfigError> {
+        self.settings.recent_wc_paths.clear();
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -376,6 +444,7 @@ mod tests {
         assert_eq!(settings.diff_tool, "ask");
         assert_eq!(settings.theme, "晴昼");
         assert!(settings.recent_repo_urls.is_empty());
+        assert!(settings.recent_wc_paths.is_empty());
         assert!(!settings.migrated);
     }
 
@@ -445,6 +514,7 @@ mod tests {
             diff_tool: "weird".into(),
             theme: "   ".into(),
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
+            recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
             migrated: true,
         };
         settings.normalize();
@@ -455,6 +525,8 @@ mod tests {
         assert_eq!(settings.theme, "晴昼");
         assert_eq!(settings.recent_repo_urls.len(), 10);
         assert_eq!(settings.recent_repo_urls[0], "https://x/0");
+        assert_eq!(settings.recent_wc_paths.len(), 10);
+        assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
     }
 
     #[test]
@@ -548,6 +620,26 @@ mod tests {
             "夜航"
         );
         assert!(!store.settings().trust_server_cert);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_wc_paths_push_clear_and_truncate() {
+        let dir = temp_dir("recent-wc");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        for i in 0..12 {
+            store.push_recent_wc_path(&format!("/tmp/wc{i}/")).unwrap();
+        }
+        assert_eq!(store.settings().recent_wc_paths.len(), 10);
+        assert_eq!(store.settings().recent_wc_paths[0], "/tmp/wc11");
+        store.push_recent_wc_path("/tmp/wc5").unwrap();
+        assert_eq!(store.settings().recent_wc_paths[0], "/tmp/wc5");
+        assert_eq!(store.settings().recent_wc_paths.len(), 10);
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(loaded.settings().recent_wc_paths[0], "/tmp/wc5");
+        store.clear_recent_wc_paths().unwrap();
+        assert!(store.settings().recent_wc_paths.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
