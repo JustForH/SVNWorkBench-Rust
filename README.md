@@ -4,7 +4,7 @@
 
 面向 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，支持 X11 与 Wayland）构建。界面提供四套内置明暗主题、圆角卡片布局与图标化工作流；所有 SVN 操作均调用系统 `svn` 命令行。
 
-当前版本 **v0.9.8**：新增最近使用工作副本记录与快速切换——工作副本页头「最近」按钮、设置弹窗「最近使用」下拉，持久化保存最近 10 个成功使用的路径。
+当前版本 **v0.9.9**：新增 Linux 文件管理器右键集成——提供 UOS / deepin（dde-file-manager）、Kylin V10 / MATE（Caja）、Kylin V10 SP1（Peony 原生插件）三套安装/卸载脚本，右键目录、文件或空白处即可用对应目录启动 SVNWorkBench。
 
 ## 功能
 
@@ -50,6 +50,15 @@
 - **创建分支 / 标签**：仓库内 URL 复制 `svn copy --parents FROM TO -m MESSAGE`，可选创建后自动切换工作副本。
 - **撤销版本改动**：提交历史中选中版本后反向合并 `svn merge --accept postpone -c -N URL`，仅修改本地工作副本并提示待提交。
 - **工作副本与仓库设置**：选择/填写工作副本目录与 SVN 地址，保存后自动执行 `svn info` 反查并刷新；更改工作副本时同步刷新侧栏、顶栏摘要、配置与仓库浏览页。
+
+### 系统文件管理器右键菜单
+
+- 三套互相独立的文件管理器集成脚本位于 `scripts/right-menu/`：
+  - **UOS / deepin（dde-file-manager）**：写入两个系统级菜单扩展（右键文件夹 `SingleDir` + 右键空白处 `EmptyArea`），支持 `%F` / `%p`；
+  - **Kylin V10 / MATE（Caja）**：写入用户级脚本 `使用SVNWorkBench打开`，在 右键 → 脚本 中使用；
+  - **Kylin V10 SP1（Peony / UKUI）**：现场编译 Qt5 原生菜单插件 `libsvnworkbench-peony-plugin.so`，挂载到文件/桌面视图右键菜单，不提供预编译 `.so`。
+- 右键目录打开该目录；右键普通文件（Caja / Peony）打开其所在目录；右键空白处打开当前目录；启动参数即工作副本目录。
+- 安装脚本自动查找已安装的 `svnworkbench`（`.deb` 安装后直接命中）、工程 `target/{release,debug}/svnworkbench` 或 `dist` 中较新的 AppImage，也支持 `SVNWB_BIN` 或第一个参数显式指定程序路径；每个系统脚本均提供配套卸载脚本。
 
 ### 界面、主题与运行日志
 
@@ -102,9 +111,10 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 ./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-<arch>.AppImage
 ```
 
-- `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）与 hicolor 图标。
+- `.deb` 依赖系统 `svn`/`subversion`、glibc ≥ 2.28 与 X11/Wayland/fontconfig 运行库；安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
+- 打包脚本同时把右键菜单脚本复制到 `dist/right-menu/`（与 `.deb` / AppImage 同目录）；AppImage 用户可把 AppImage 路径作为脚本第一个参数传入。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标与许可文档；未内嵌 Subversion 客户端，仍调用系统 `svn`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 本机已生成并冒烟：`dist/svnworkbench_0.9.8-1_amd64.deb`、`dist/SVNWorkBench-0.9.8-x86_64.AppImage`。
+- 本机已生成并冒烟：`dist/svnworkbench_0.9.9-1_amd64.deb`、`dist/SVNWorkBench-0.9.9-x86_64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
 ## 配置与自定义主题
@@ -157,7 +167,7 @@ cargo test --workspace --locked
 │   ├── svnwb-app/      CPUI 应用：内置主题/图标体系、侧栏+卡片外壳、工作副本/仓库/历史/差异/命令面板/弹窗
 │   └── svnwb/          可执行入口（二进制名 svnworkbench）
 ├── assets/             SVG/PNG 应用图标与 desktop 元数据
-├── scripts/            .deb / AppImage 打包脚本
+├── scripts/            .deb / AppImage 打包脚本与 right-menu/ 文件管理器右键集成
 ├── dist/               打包脚本输出（.deb / .AppImage，已被 .gitignore 忽略）
 ├── docs/images/        当前界面截图
 ├── examples/themes/    JSON 自定义主题示例

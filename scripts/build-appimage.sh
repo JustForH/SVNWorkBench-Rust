@@ -19,6 +19,7 @@ mkdir -p "$APPDIR/usr/bin" \
     "$APPDIR/usr/share/applications" \
     "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
     "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+    "$APPDIR/usr/share/svnworkbench/right-menu" \
     "$APPDIR/usr/share/doc/svnworkbench"
 
 install -m 0755 "$BIN" "$APPDIR/usr/bin/svnworkbench"
@@ -26,6 +27,8 @@ install -m 0644 assets/svnworkbench.desktop "$APPDIR/svnworkbench.desktop"
 install -m 0644 assets/svnworkbench.svg "$APPDIR/svnworkbench.svg"
 install -m 0644 assets/svnworkbench.desktop "$APPDIR/usr/share/applications/svnworkbench.desktop"
 install -m 0644 assets/svnworkbench.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/svnworkbench.svg"
+cp -a scripts/right-menu/. "$APPDIR/usr/share/svnworkbench/right-menu/"
+find "$APPDIR/usr/share/svnworkbench/right-menu" -type f -name '*.sh' -exec chmod 0755 {} +
 if command -v rsvg-convert >/dev/null 2>&1; then
     rsvg-convert -w 256 -h 256 assets/svnworkbench.svg -o "$APPDIR/svnworkbench.png"
     cp "$APPDIR/svnworkbench.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/svnworkbench.png"
@@ -68,6 +71,10 @@ if [ -z "$AI_BIN" ]; then
 fi
 
 OUT="$ROOT/dist/SVNWorkBench-${VERSION}-${AI_ARCH}.AppImage"
+rm -rf "$ROOT/dist/right-menu"
+mkdir -p "$ROOT/dist/right-menu"
+cp -a "$ROOT/scripts/right-menu/." "$ROOT/dist/right-menu/"
+find "$ROOT/dist/right-menu" -type f -name '*.sh' -exec chmod 0755 {} +
 ARCH="$AI_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 ARCH="$AI_ARCH" "$AI_BIN" "$APPDIR" "$OUT"
 chmod +x "$OUT"
 rm -rf "$APPDIR"

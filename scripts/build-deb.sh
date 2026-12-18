@@ -14,6 +14,7 @@ mkdir -p "$STAGE/DEBIAN" \
     "$STAGE/usr/share/applications" \
     "$STAGE/usr/share/icons/hicolor/scalable/apps" \
     "$STAGE/usr/share/icons/hicolor/256x256/apps" \
+    "$STAGE/usr/share/svnworkbench/right-menu" \
     "$STAGE/usr/share/doc/svnworkbench"
 
 install -m 0755 "$BIN" "$STAGE/usr/bin/svnworkbench"
@@ -22,6 +23,8 @@ install -m 0644 assets/svnworkbench.svg "$STAGE/usr/share/icons/hicolor/scalable
 if command -v rsvg-convert >/dev/null 2>&1; then
     rsvg-convert -w 256 -h 256 assets/svnworkbench.svg -o "$STAGE/usr/share/icons/hicolor/256x256/apps/svnworkbench.png"
 fi
+cp -a scripts/right-menu/. "$STAGE/usr/share/svnworkbench/right-menu/"
+find "$STAGE/usr/share/svnworkbench/right-menu" -type f -name '*.sh' -exec chmod 0755 {} +
 install -m 0644 LICENSE "$STAGE/usr/share/doc/svnworkbench/LICENSE"
 install -m 0644 NOTICE "$STAGE/usr/share/doc/svnworkbench/NOTICE"
 cat > "$STAGE/usr/share/doc/svnworkbench/copyright" <<'EOF'
@@ -55,6 +58,10 @@ Description: Subversion working copy workbench and repository browser
  It invokes the system svn command-line client for all repository operations.
 EOF
 mkdir -p "$ROOT/dist"
+rm -rf "$ROOT/dist/right-menu"
+mkdir -p "$ROOT/dist/right-menu"
+cp -a "$ROOT/scripts/right-menu/." "$ROOT/dist/right-menu/"
+find "$ROOT/dist/right-menu" -type f -name '*.sh' -exec chmod 0755 {} +
 OUT="$ROOT/dist/svnworkbench_${VERSION}-1_${ARCH}.deb"
 if dpkg-deb --help 2>/dev/null | grep -q -- '--root-owner-group'; then
     dpkg-deb --build --root-owner-group "$STAGE" "$OUT" >/dev/null
