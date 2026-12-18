@@ -18,7 +18,6 @@ use svnwb_core::download::LocalKind;
 use svnwb_core::encoding::{
     CAT_ENCODING_CHOICES, DiffStats, cat_display, decode_text, diff_stats, truncate_lines,
 };
-use svnwb_core::paths::APP_NAME;
 use svnwb_core::revert::{RevertPlan, plan_revert};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
 use svnwb_core::urlutil::{
@@ -46,6 +45,8 @@ use crate::widgets::change_list::{self, ChangeListFrame, RowClick};
 const WINDOW_WIDTH: f32 = 1120.0;
 const WINDOW_HEIGHT: f32 = 780.0;
 const WINDOW_TITLE: &str = "SVNWorkBench";
+/// 桌面/任务栏应用标识（与 svnworkbench.desktop 文件名一致，配置目录仍用 APP_NAME）。
+const APP_ID: &str = "svnworkbench";
 
 /// 结果提示的语义类型（对应状态栏右下角常驻结果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1633,12 +1634,10 @@ impl WorkbenchApp {
                 self.status_text = format!("就绪 · 已读取 {count} 条提交历史");
             }
             (Some(PendingKind::LogDiff { title }), TaskResult::Diff { lines, stats }) => {
-                self.log_view = None;
                 self.status_text = format!("就绪 · 差异对比：{title}");
                 self.open_diff_view(title, lines, stats);
             }
             (Some(PendingKind::MeldPair { title }), TaskResult::Pair { left, right }) => {
-                self.log_view = None;
                 self.launch_meld(left, right, &title);
             }
             (
@@ -2894,7 +2893,6 @@ impl WorkbenchApp {
         if self.busy_block() {
             return;
         }
-        self.log_view = None;
         let _ = self.start_op(
             SvnOp::LogDiff { rev, target },
             PendingKind::LogDiff {
@@ -2914,7 +2912,6 @@ impl WorkbenchApp {
                 .unwrap_or_else(|_| "0".into());
             let left = self.temp_file(&format!("r{prev}"), &title);
             let right = self.temp_file(&format!("r{rev}"), &title);
-            self.log_view = None;
             let _ = self.start_op(
                 SvnOp::MeldPair {
                     url: file_url,
@@ -2925,7 +2922,6 @@ impl WorkbenchApp {
                 PendingKind::MeldPair { title },
             );
         } else {
-            self.log_view = None;
             let _ = self.start_op(
                 SvnOp::LogDiff {
                     rev,
@@ -4122,33 +4118,46 @@ impl WorkbenchApp {
             let mut go = false;
             let mut go_from_recent: Option<String> = None;
             let mut clear_recent = false;
-            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                let input = ui
-                    .text_input(&mut self.browser_url_input)
-                    .icon(IconName::FolderOpen)
-                    .w_fill()
-                    .aria_label("仓库地址")
-                    .placeholder("https://svn.example.com/repos/project/trunk");
-                if input.response().submitted() {
-                    go = true;
-                }
-                if ui
-                    .button("转到")
-                    .icon(IconName::ArrowRight)
-                    .primary()
-                    .clicked()
-                {
-                    go = true;
-                }
-                let recent_btn = ui
-                    .button("最近")
-                    .icon(IconName::History)
-                    .outline()
-                    .response();
+            let mut recent_btn_resp: Option<Response> = None;
+            let ((), address_row) = ui
+                .row()
+                .w_fill()
+                .gap(6.0)
+                .items_center()
+                .children_with_response(|ui| {
+                    let input = ui
+                        .text_input(&mut self.browser_url_input)
+                        .icon(IconName::FolderOpen)
+                        .w_fill()
+                        .aria_label("仓库地址")
+                        .placeholder("https://svn.example.com/repos/project/trunk");
+                    if input.response().submitted() {
+                        go = true;
+                    }
+                    if ui
+                        .button("转到")
+                        .icon(IconName::ArrowRight)
+                        .primary()
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    recent_btn_resp = Some(
+                        ui.button("最近")
+                            .icon(IconName::History)
+                            .outline()
+                            .response(),
+                    );
+                });
+            if let Some(recent_btn) = recent_btn_resp {
+                // 下拉框左缘与地址输入框外框（整行起点）对齐，右缘与「最近」按钮对齐。
+                let recent_menu_width =
+                    (recent_btn.rect().right() - address_row.rect().x).max(192.0);
                 let recent = self.browser_recent.clone();
                 let _ = ui
                     .dropdown_menu(&recent_btn)
                     .align(Align::End)
+                    .w(recent_menu_width)
                     .children(|ui| {
                         if recent.is_empty() {
                             ui.menu_item("（没有最近记录）").disabled(true);
@@ -4168,7 +4177,7 @@ impl WorkbenchApp {
                             }
                         }
                     });
-            });
+            }
             if go {
                 let url = self.browser_url_input.clone();
                 self.browser_go(url, true);
@@ -5495,6 +5504,15 @@ impl WorkbenchApp {
     }
 
     fn draw_log_dialog(&mut self, ui: &mut Ui<'_>) {
+        // 从提交历史打开对比时保留历史弹窗状态；对比窗口/选择对比方式显示期间暂不绘制，
+        // 关闭对比窗口后历史弹窗自动恢复，并保留原选中项。
+        let log_compare_pending = matches!(
+            self.pending,
+            Some(PendingKind::LogDiff { .. } | PendingKind::MeldPair { .. })
+        );
+        if self.diff_view.is_some() || self.diff_ask.is_some() || log_compare_pending {
+            return;
+        }
         let Some(mut log) = self.log_view.take() else {
             return;
         };
@@ -5769,18 +5787,20 @@ impl WorkbenchApp {
             return;
         }
         if compare_whole {
-            ui.close_dialog(key);
-            self.log_view = None;
             if let Some(idx) = log.selected {
-                self.start_log_whole_diff(&log, idx);
+                let log_snapshot = log.clone();
+                self.log_view = Some(log);
+                self.start_log_whole_diff(&log_snapshot, idx);
+            } else {
+                self.log_view = Some(log);
+                self.notify(NoticeKind::Warn, "请先选中要对比的版本");
             }
             ui.request_repaint();
             return;
         }
         if compare_file {
-            ui.close_dialog(key);
             let log_snapshot = log.clone();
-            self.log_view = None;
+            self.log_view = Some(log);
             self.compare_log_selected(&log_snapshot, true);
             ui.request_repaint();
             return;
@@ -7132,7 +7152,8 @@ pub fn options(theme: Theme) -> Options {
     Options::new(WINDOW_TITLE)
         .size(WINDOW_WIDTH, WINDOW_HEIGHT)
         .min_size(780.0, 560.0)
-        .app_id(APP_NAME)
+        .app_id(APP_ID)
+        .icon(app_icon())
         .locale(Locale::zh_cn())
         .themes(theme, theme)
         .mono_font(cpui::FontSpec::Name("Noto Sans Mono CJK SC".into()))
@@ -7141,6 +7162,12 @@ pub fn options(theme: Theme) -> Options {
         .mono_font(cpui::FontSpec::Name("DejaVu Sans Mono".into()))
         .mono_font(cpui::FontSpec::Name("Noto Sans Mono".into()))
         .mono_font(cpui::FontSpec::Name("Liberation Mono".into()))
+}
+
+/// 内嵌窗口/任务栏图标（128×128 PNG，同一套图标也用于桌面文件与打包产物）。
+fn app_icon() -> cpui::Bitmap {
+    cpui::Bitmap::from_png(include_bytes!("../../../assets/svnworkbench-128.png"))
+        .expect("embedded application icon is a valid PNG")
 }
 
 fn notice_color(kind: NoticeKind, palette: &Palette) -> Rgb {
@@ -7281,8 +7308,14 @@ mod tests {
         let p = svnwb_core::theme::palette_for("晴昼");
         let opts = options(cpui_theme(&p));
         assert_eq!(opts.title, "SVNWorkBench");
-        assert_eq!(opts.app_id.as_deref(), Some("SVNWorkBench"));
+        assert_eq!(opts.app_id.as_deref(), Some(APP_ID));
+        assert_eq!(opts.icon.as_ref().map(|icon| icon.size()), Some((128, 128)));
         assert!(opts.fonts.mono.len() >= 4);
+    }
+
+    #[test]
+    fn app_icon_is_embedded_128px_png() {
+        assert_eq!(app_icon().size(), (128, 128));
     }
 
     #[test]

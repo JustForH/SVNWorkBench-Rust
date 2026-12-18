@@ -405,6 +405,7 @@ impl<'a> Ui<'a> {
             trigger: *trigger,
             side: Side::Bottom,
             align: Align::Start,
+            width: None,
         }
     }
 
@@ -1343,6 +1344,7 @@ pub struct DropdownMenu<'u, 'a> {
     trigger: Response,
     side: Side,
     align: Align,
+    width: Option<Sizing>,
 }
 
 impl<'a> DropdownMenu<'_, 'a> {
@@ -1384,6 +1386,12 @@ impl<'a> DropdownMenu<'_, 'a> {
         self
     }
 
+    /// The width of the dropdown panel; by default it fits its content with a minimum width.
+    pub fn w(mut self, width: impl Into<Sizing>) -> Self {
+        self.width = Some(width.into());
+        self
+    }
+
     /// Declares the items with `f` while open.
     ///
     /// Returns the result of `f`, or `None` when closed. Once closed, it fades out: `f` still
@@ -1418,7 +1426,15 @@ impl<'a> DropdownMenu<'_, 'a> {
             side: self.side,
             align: self.align,
         };
-        let style = |s: Style| s.min_w(MENU_MIN_WIDTH).opacity(shown);
+        let width = self.width;
+        let style = |s: Style| {
+            let s = s.min_w(MENU_MIN_WIDTH);
+            match width {
+                Some(width) => s.w(width),
+                None => s,
+            }
+            .opacity(shown)
+        };
         let (result, outcome) = ui.inert_unless(open, |ui| {
             ui.menu_panel(place, style, accesskit::Role::Menu, f)
         });

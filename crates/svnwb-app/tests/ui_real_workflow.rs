@@ -632,6 +632,24 @@ fn repo_browser_parent_row_blank_and_tree_context_actions() {
         app.browser_open() && app.browser_item_names().len() == 3
     });
     assert!(h.find(Role::Label, "返回上一层").is_some());
+
+    // “最近”下拉框左缘对齐地址输入框外框，右缘对齐“最近”按钮。
+    let title_rect = h.get(Role::Label, "仓库浏览").rect();
+    let recent_rect = h.get(Role::Button, "最近").rect();
+    h.click(Role::Button, "最近");
+    h.advance(Duration::from_millis(160));
+    let recent_item = h.get(Role::MenuItem, "（没有最近记录）").rect();
+    assert!(
+        (recent_item.x - (title_rect.x + 4.0)).abs() <= 4.0,
+        "最近下拉左缘应和地址输入框外框对齐: item={recent_item:?} title={title_rect:?}"
+    );
+    assert!(
+        (recent_item.right() - (recent_rect.right() - 4.0)).abs() <= 1.5,
+        "最近下拉右缘应和最近按钮对齐: item={recent_item:?} recent={recent_rect:?}"
+    );
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(120));
+
     // 浏览根处双击“返回上一层”不应越出当前浏览根。
     h.double_click(Role::Label, "返回上一层");
     h.advance(Duration::from_millis(80));
@@ -874,7 +892,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     // 未选文件时“对比改动” → 整版本 r2 相比 r1（始终内置）
     harness.click(Role::Button, "对比改动");
     pump_until(&mut harness, "whole log diff", |app| {
-        app.diff_view_open() && !app.log_open() && !app.hub_busy()
+        app.diff_view_open() && app.log_open() && !app.hub_busy()
     });
     let title = harness.app.diff_view_title().unwrap_or_default().to_owned();
     assert!(title.contains("r2 相比上一版本 r1"), "{title}");
@@ -883,12 +901,14 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(!harness.app.diff_view_open());
+    assert!(harness.app.log_open(), "关闭对比窗口后提交历史状态应保留");
+    harness.advance(Duration::from_millis(140));
+    assert!(
+        harness.find(Role::Dialog, "提交历史 · wc").is_some(),
+        "关闭对比窗口后应恢复提交历史弹窗"
+    );
 
-    // 重新打开日志 → 选中 r2 的文件行 → “对比改动”走单文件对比
-    harness.click(Role::Button, "显示日志");
-    pump_until(&mut harness, "log dialog again", |app| {
-        app.log_open() && app.log_revisions().len() == 2
-    });
+    // 历史弹窗恢复后直接选中 r2 的文件行 → “对比改动”走单文件对比
     let path_label = harness
         .all(Role::Label)
         .into_iter()
@@ -914,6 +934,13 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(!harness.app.diff_view_open());
+    assert!(
+        harness.app.log_open(),
+        "关闭单文件对比窗口后提交历史状态也应保留"
+    );
+    harness.advance(Duration::from_millis(140));
+    assert!(harness.find(Role::Dialog, "提交历史 · wc").is_some());
+    assert_eq!(harness.app.log_selected_path().as_deref(), Some("/a.txt"));
 }
 
 #[test]

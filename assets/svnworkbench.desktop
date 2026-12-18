@@ -10,4 +10,4 @@ Terminal=false
 Categories=Development;RevisionControl;
 Keywords=svn;subversion;revision;diff;checkout;commit;
 StartupNotify=true
-StartupWMClass=SVNWorkBench
+StartupWMClass=svnworkbench
