@@ -73,7 +73,7 @@ jobs:
           EOF
 
           plutil -lint "$app/Contents/Info.plist"
-          lipo -verify_arch "$MAC_ARCH" "$binary"
+          lipo "$binary" -verify_arch "$MAC_ARCH"
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --strict "$app"
           "$binary" --version
