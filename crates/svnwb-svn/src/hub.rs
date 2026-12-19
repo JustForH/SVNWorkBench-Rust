@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::binary::resolve_svn_bin;
 use crate::command::SvnOp;
 use crate::runner::Runner;
 use crate::types::{Event, Reply, StartError};
@@ -15,7 +16,7 @@ use crate::types::{Event, Reply, StartError};
 pub struct HubOptions {
     /// 是否默认信任服务器证书（来自配置 `trust_server_cert`）。
     pub trust_server_cert: bool,
-    /// svn 可执行文件（默认 `svn`；测试可注入假脚本）。
+    /// svn 可执行文件（默认优先使用内置客户端，回退系统 `svn`；测试可注入假脚本）。
     pub svn_bin: String,
 }
 
@@ -23,7 +24,7 @@ impl Default for HubOptions {
     fn default() -> Self {
         Self {
             trust_server_cert: false,
-            svn_bin: "svn".to_owned(),
+            svn_bin: resolve_svn_bin(),
         }
     }
 }

@@ -28,7 +28,7 @@ use svnwb_svn::command::{ConflictChoice, LogDiffTarget, UpdateDepth};
 use svnwb_svn::local::{read_local_kind, read_status_have};
 use svnwb_svn::{
     Event as SvnEvent, Hub, HubOptions, LogKind as SvnLogKind, Reply, SvnOp, TaskError,
-    TaskErrorKind, TaskResult,
+    TaskErrorKind, TaskResult, resolve_svn_bin,
 };
 
 use crate::browser::{
@@ -668,9 +668,10 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| DiffMode::from_key(&store.settings().diff_tool))
             .unwrap_or(DiffMode::Ask);
+        let svn_bin = resolve_svn_bin();
         let hub = Hub::new(HubOptions {
             trust_server_cert: trust_cert,
-            svn_bin: "svn".to_owned(),
+            svn_bin: svn_bin.clone(),
         });
         let startup_pending = !wc_path.is_empty();
         let startup_from_config = cli_wc.is_none() && !wc_path.is_empty();
@@ -719,7 +720,7 @@ impl WorkbenchApp {
             context_target: None,
             diff_mode,
             commit_dialog_open: false,
-            browser: BrowserService::new(),
+            browser: BrowserService::with_svn_bin(svn_bin),
             browser_open: false,
             browser_url_input: String::new(),
             browser_root_url: String::new(),
@@ -772,7 +773,9 @@ impl WorkbenchApp {
 
     /// 注入自定义 Hub（测试用假/真实 svn）。
     pub fn with_hub(mut self, hub: Hub) -> Self {
+        let svn_bin = hub.options().svn_bin.clone();
         self.hub = hub;
+        self.browser = BrowserService::with_svn_bin(svn_bin);
         self
     }
 
@@ -2407,12 +2410,13 @@ impl WorkbenchApp {
             return;
         }
         let path = resolve_wc_path(&dst);
-        let kind = read_local_kind(&state.url, &path, "svn");
+        let svn_bin = self.hub.options().svn_bin.as_str();
+        let kind = read_local_kind(&state.url, &path, svn_bin);
         state.local_kind = kind;
         state.notice = match kind {
             LocalKind::None => "目标目录不存在，将开始首次检出".into(),
             LocalKind::Fresh => "目标目录为空，将开始首次检出".into(),
-            LocalKind::Same => match read_status_have(&path, "svn") {
+            LocalKind::Same => match read_status_have(&path, svn_bin) {
                 Some(have) => {
                     state.have = have;
                     // 已加载节点按本地是否存在重算勾选。

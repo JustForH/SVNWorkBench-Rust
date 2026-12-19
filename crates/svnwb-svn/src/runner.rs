@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -20,6 +20,7 @@ use svnwb_core::xml::{
     parse_log_xml, parse_status_xml,
 };
 
+use crate::binary::svn_command;
 use crate::command::{LogDiffTarget, LogSource, SvnOp};
 use crate::local;
 use crate::types::{Event, LogKind, Reply, TaskError, TaskResult};
@@ -292,7 +293,7 @@ impl Runner {
             return cached.clone();
         }
         let flags = if self.trust_cert {
-            let has_new_flag = Command::new(&self.svn_bin)
+            let has_new_flag = svn_command(&self.svn_bin)
                 .args(["help", "checkout"])
                 .stdin(Stdio::null())
                 .output()
@@ -378,7 +379,7 @@ impl Runner {
     }
 
     fn spawn_command(&self, real: &[String], cwd: Option<&Path>) -> Result<Child, TaskError> {
-        let mut cmd = Command::new(&self.svn_bin);
+        let mut cmd = svn_command(&self.svn_bin);
         if real.len() > 1 {
             cmd.args(&real[1..]);
         }
@@ -661,7 +662,7 @@ impl Runner {
                 format!("本地目录路径已被文件占用: {}", dst.display()),
             )),
             LocalKind::Other => {
-                let existing = Command::new(&self.svn_bin)
+                let existing = svn_command(&self.svn_bin)
                     .args(["info", "--xml", "--non-interactive"])
                     .arg(dst)
                     .stdin(Stdio::null())
