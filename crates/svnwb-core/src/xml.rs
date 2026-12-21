@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use roxmltree::{Document, Node};
+use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::status::{ChangeEntry, ItemStatus};
 use crate::urlutil::decode_svn_url;
@@ -256,7 +256,16 @@ pub fn parse_repo_index(data: &[u8], base_url: &str) -> Option<Vec<RepoIndexEntr
     let text = std::str::from_utf8(data)
         .ok()?
         .trim_start_matches('\u{FEFF}');
-    let doc = Document::parse(text).ok()?;
+    // mod_dav_svn 的索引页自带 `<!DOCTYPE svn [...]>` 内部子集（VisualSVN 等也一样），
+    // roxmltree 默认拒绝 DTD，这里显式放开。
+    let doc = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            allow_dtd: true,
+            ..ParsingOptions::default()
+        },
+    )
+    .ok()?;
     let root = doc.root().children().find(|n| n.is_element())?;
     if root.tag_name().name() != "svn" {
         return None;
@@ -680,6 +689,41 @@ mod tests {
         assert!(parse_repo_index(b"<html></html>", "https://example.com/svn").is_none());
         assert!(parse_repo_index(b"<svn><index>", "https://example.com/svn").is_none());
         assert!(parse_repo_index(xml, "").is_none());
+    }
+
+    #[test]
+    fn repo_index_accepts_mod_dav_svn_doctype() {
+        // 真实 mod_dav_svn / VisualSVN 集合根索引带 DOCTYPE 内部子集与样式表 PI。
+        let xml = br#"<?xml version="1.0"?>
+<?xml-stylesheet type="text/xsl" href="/svnindex.xsl"?>
+<!DOCTYPE svn [
+  <!ELEMENT svn   (index)>
+  <!ATTLIST svn   version CDATA #REQUIRED
+                  href    CDATA #REQUIRED>
+  <!ELEMENT index (updir?, (file | dir)*)>
+  <!ATTLIST index name    CDATA #IMPLIED
+                  path    CDATA #IMPLIED
+                  rev     CDATA #IMPLIED
+                  base    CDATA #IMPLIED>
+  <!ELEMENT updir EMPTY>
+  <!ATTLIST updir href    CDATA #REQUIRED>
+  <!ELEMENT file  EMPTY>
+  <!ATTLIST file  name    CDATA #REQUIRED
+                  href    CDATA #REQUIRED>
+  <!ELEMENT dir   EMPTY>
+  <!ATTLIST dir   name    CDATA #REQUIRED
+                  href    CDATA #REQUIRED>
+]>
+<svn version="1.8.8 (r1568071)" href="http://subversion.apache.org/">
+  <index rev="0" path="Collection of Repositories">
+    <dir name="DesignChange" href="DesignChange/" />
+    <dir name="ProjectShare" href="ProjectShare/" />
+  </index>
+</svn>"#;
+        let entries = parse_repo_index(xml, "https://192.168.30.21/svn").unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["DesignChange", "ProjectShare"]);
+        assert_eq!(entries[1].url, "https://192.168.30.21/svn/ProjectShare");
     }
 
     #[test]
