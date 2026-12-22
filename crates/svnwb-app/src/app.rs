@@ -5364,7 +5364,7 @@ impl WorkbenchApp {
                     .px(7.0)
                     .gap(4.0)
                     .items_center()
-                    .bg(color(palette.tree_bg.added))
+                    .bg(color(palette.diff.added_bg))
                     .rounded(5.0)
                     .children(|ui| {
                         ui.icon(IconName::Plus)
@@ -5380,16 +5380,16 @@ impl WorkbenchApp {
                     .px(7.0)
                     .gap(4.0)
                     .items_center()
-                    .bg(color(palette.tree_bg.deleted))
+                    .bg(color(palette.diff.deleted_bg))
                     .rounded(5.0)
                     .children(|ui| {
                         ui.icon(IconName::Minus)
                             .size(12.0)
-                            .text_color(color(palette.tree.deleted));
+                            .text_color(color(palette.diff.deleted_fg));
                         ui.text(format!("-{}", diff.stats.removed))
                             .mono()
                             .text_size(13.5)
-                            .text_color(color(palette.tree.deleted));
+                            .text_color(color(palette.diff.deleted_fg));
                     });
                 ui.text(format!("{} 个变更块", diff.stats.hunks))
                     .text_size(13.5)
@@ -7336,12 +7336,12 @@ fn diff_cell_colors(
             palette.diff.added_fg,
         ),
         DiffRowKind::Modified if left => (
-            palette.tree_bg.deleted,
+            palette.diff.deleted_bg,
             palette.diff.deleted_fg,
             palette.diff.deleted_fg,
         ),
         DiffRowKind::Modified => (
-            palette.tree_bg.added,
+            palette.diff.added_bg,
             palette.diff.added_fg,
             palette.diff.added_fg,
         ),
@@ -7410,8 +7410,8 @@ fn draw_diff_row(
     match_bg: Color,
     current_bg: Color,
 ) {
-    let deleted_inline_bg = color(palette.tree.deleted).alpha(0.38);
-    let added_inline_bg = color(palette.tree.added).alpha(0.38);
+    let deleted_inline_bg = color(palette.diff.deleted_inline_bg);
+    let added_inline_bg = color(palette.diff.added_inline_bg);
     if row.is_full_width() {
         let (bg, fg) = match row.kind {
             DiffRowKind::FileHeader => (palette.head_bg, palette.diff.meta_fg),

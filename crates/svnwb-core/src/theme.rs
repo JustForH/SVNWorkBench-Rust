@@ -261,6 +261,14 @@ pub fn migrate_legacy_theme_name(name: &str) -> Option<&'static str> {
     }
 }
 
+/// 差异行的柔和底色、行内高亮底色与文字色。
+#[derive(Debug, Clone, Copy)]
+struct DiffTone {
+    bg: Rgb,
+    inline_bg: Rgb,
+    fg: Rgb,
+}
+
 /// 内置主题原始令牌。
 #[derive(Debug, Clone, Copy)]
 struct ThemeTokens {
@@ -278,6 +286,9 @@ struct ThemeTokens {
     warning: Rgb,
     /// 修改、新增、删除、冲突、未跟踪/忽略（状态语义色）。
     git: [Rgb; 5],
+    /// 差异视图专用的柔和绿/红（降低饱和度，避免刺眼）。
+    diff_added: DiffTone,
+    diff_deleted: DiffTone,
 }
 
 const fn hex(value: u32) -> Rgb {
@@ -304,6 +315,16 @@ const DAY_TOKENS: ThemeTokens = ThemeTokens {
         hex(0xA43F98),
         hex(0x16805F),
     ],
+    diff_added: DiffTone {
+        bg: hex(0xE7F2EB),
+        inline_bg: hex(0xC5E0D2),
+        fg: hex(0x2F6654),
+    },
+    diff_deleted: DiffTone {
+        bg: hex(0xF8EAE8),
+        inline_bg: hex(0xECC8C2),
+        fg: hex(0x8E4740),
+    },
 };
 
 const PAPER_TOKENS: ThemeTokens = ThemeTokens {
@@ -326,6 +347,16 @@ const PAPER_TOKENS: ThemeTokens = ThemeTokens {
         hex(0x9D3B92),
         hex(0x157A5A),
     ],
+    diff_added: DiffTone {
+        bg: hex(0xE9F1E8),
+        inline_bg: hex(0xC7DEC9),
+        fg: hex(0x356653),
+    },
+    diff_deleted: DiffTone {
+        bg: hex(0xF6E7E2),
+        inline_bg: hex(0xE9C8BE),
+        fg: hex(0x8D473B),
+    },
 };
 
 const NIGHT_TOKENS: ThemeTokens = ThemeTokens {
@@ -348,6 +379,16 @@ const NIGHT_TOKENS: ThemeTokens = ThemeTokens {
         hex(0xD898E0),
         hex(0x5FBFA0),
     ],
+    diff_added: DiffTone {
+        bg: hex(0x20332E),
+        inline_bg: hex(0x315247),
+        fg: hex(0xA6CDBD),
+    },
+    diff_deleted: DiffTone {
+        bg: hex(0x372827),
+        inline_bg: hex(0x583D3A),
+        fg: hex(0xDFAFA6),
+    },
 };
 
 const SLATE_TOKENS: ThemeTokens = ThemeTokens {
@@ -370,6 +411,16 @@ const SLATE_TOKENS: ThemeTokens = ThemeTokens {
         hex(0xDA9DE2),
         hex(0x66C2A5),
     ],
+    diff_added: DiffTone {
+        bg: hex(0x263830),
+        inline_bg: hex(0x36554A),
+        fg: hex(0xA9CFBF),
+    },
+    diff_deleted: DiffTone {
+        bg: hex(0x3A2B2A),
+        inline_bg: hex(0x5C413E),
+        fg: hex(0xE1B3AA),
+    },
 };
 
 fn tokens_for(name: &str) -> &'static ThemeTokens {
@@ -415,7 +466,9 @@ pub struct LogColors {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffColors {
     pub added_bg: Rgb,
+    pub added_inline_bg: Rgb,
     pub deleted_bg: Rgb,
+    pub deleted_inline_bg: Rgb,
     pub added_fg: Rgb,
     pub deleted_fg: Rgb,
     pub hunk_fg: Rgb,
@@ -490,6 +543,8 @@ struct PaletteSeed {
     error: Rgb,
     warning: Rgb,
     git: [Rgb; 5],
+    diff_added: DiffTone,
+    diff_deleted: DiffTone,
     border: Rgb,
     accent_alt: Rgb,
 }
@@ -511,6 +566,8 @@ fn build_palette(seed: PaletteSeed) -> Palette {
         error,
         warning,
         git,
+        diff_added,
+        diff_deleted,
         border,
         accent_alt,
     } = seed;
@@ -527,8 +584,6 @@ fn build_palette(seed: PaletteSeed) -> Palette {
     } else {
         accent_fill.readable_on()
     };
-    let added_bg = card.mix(git[1], mix_amt(0.14, 0.20));
-    let deleted_bg = card.mix(git[2], mix_amt(0.14, 0.20));
     let tree_bg = TreeBackgrounds {
         modified: card.mix(git[0], mix_amt(0.10, 0.16)),
         added: card.mix(git[1], mix_amt(0.10, 0.16)),
@@ -590,10 +645,12 @@ fn build_palette(seed: PaletteSeed) -> Palette {
         },
         tree_bg,
         diff: DiffColors {
-            added_bg,
-            deleted_bg,
-            added_fg: ensure_contrast(git[1], added_bg, 4.0),
-            deleted_fg: ensure_contrast(git[2], deleted_bg, 4.0),
+            added_bg: diff_added.bg,
+            added_inline_bg: diff_added.inline_bg,
+            deleted_bg: diff_deleted.bg,
+            deleted_inline_bg: diff_deleted.inline_bg,
+            added_fg: diff_added.fg,
+            deleted_fg: diff_deleted.fg,
             hunk_fg: ensure_contrast(accent, card, 3.5),
             meta_fg: muted,
             header_fg: muted,
@@ -623,6 +680,8 @@ fn palette_for_builtin(name: &str) -> Palette {
         error: t.error,
         warning: t.warning,
         git: t.git,
+        diff_added: t.diff_added,
+        diff_deleted: t.diff_deleted,
         border,
         accent_alt: t.accent,
     })
@@ -648,6 +707,8 @@ pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
     let warning = ensure_contrast(Rgb::new(0x9a, 0x62, 0x00), panel, 3.0);
     let error = ensure_contrast(spec.primary, panel, 3.0);
     let dim = spec.text_dim.mix(panel, 0.25);
+    let diff_added = soft_diff_tone(status_add, panel, spec.text, dark);
+    let diff_deleted = soft_diff_tone(status_del, panel, spec.text, dark);
     build_palette(PaletteSeed {
         dark,
         frame,
@@ -664,9 +725,20 @@ pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
         error,
         warning,
         git: [status_mod, status_add, status_del, status_conf, status_add],
+        diff_added,
+        diff_deleted,
         border: spec.border,
         accent_alt: spec.accent,
     })
+}
+
+/// 自定义主题按状态色向正文色靠拢，生成低饱和的差异红/绿与同色系底色。
+fn soft_diff_tone(accent: Rgb, card: Rgb, text: Rgb, dark: bool) -> DiffTone {
+    let soft = accent.mix(text, if dark { 0.30 } else { 0.25 });
+    let bg = card.mix(soft, if dark { 0.18 } else { 0.14 });
+    let inline_bg = bg.mix(soft, if dark { 0.28 } else { 0.24 });
+    let fg = ensure_contrast(ensure_contrast(soft, bg, 4.0), inline_bg, 4.0);
+    DiffTone { bg, inline_bg, fg }
 }
 
 #[cfg(test)]
@@ -774,13 +846,21 @@ mod tests {
                     "{name} {label} 对比度不足"
                 );
             }
+            for (label, fg, bg) in [
+                ("新增差异行", p.diff.added_fg, p.diff.added_bg),
+                ("新增行内", p.diff.added_fg, p.diff.added_inline_bg),
+                ("删除差异行", p.diff.deleted_fg, p.diff.deleted_bg),
+                ("删除行内", p.diff.deleted_fg, p.diff.deleted_inline_bg),
+            ] {
+                assert!(contrast_ratio(fg, bg) >= 4.0, "{name} {label}对比度不足");
+            }
             assert!(
-                contrast_ratio(p.diff.added_fg, p.diff.added_bg) >= 4.0,
-                "{name} 新增差异文字对比度不足"
+                p.diff.added_fg.g > p.diff.added_fg.r,
+                "{name} 新增差异应保持绿色倾向"
             );
             assert!(
-                contrast_ratio(p.diff.deleted_fg, p.diff.deleted_bg) >= 4.0,
-                "{name} 删除差异文字对比度不足"
+                p.diff.deleted_fg.r > p.diff.deleted_fg.g,
+                "{name} 删除差异应保持红色倾向"
             );
         }
     }
