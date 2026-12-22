@@ -82,27 +82,39 @@ fn preflight_gui_libs() -> Result<(), String> {
         // 没有图形会话时交给窗口库自己报错，这里不猜测。
         return Ok(());
     }
-    let required: &[&str] = if has_wayland && !has_x11 {
-        &["libxkbcommon.so.0"]
-    } else {
-        &[
-            "libxkbcommon-x11.so.0",
-            "libxcb-xkb.so.1",
-            "libxkbcommon.so.0",
-        ]
-    };
     let cache = std::fs::read("/etc/ld.so.cache").unwrap_or_default();
     let search_dirs = library_search_dirs();
-    let missing: Vec<&str> = required
-        .iter()
-        .copied()
-        .filter(|name| !soname_available(name, &cache, &search_dirs))
-        .collect();
+    let missing = missing_gui_libs(has_wayland && !has_x11, |name| {
+        soname_available(name, &cache, &search_dirs)
+    });
     if missing.is_empty() {
         Ok(())
     } else {
         Err(missing_libs_message(&missing))
     }
+}
+
+/// 哪些图形库缺失到会让窗口库 panic。
+///
+/// X11 下实测的崩溃形态是 `libxkbcommon-x11` 本身存在、但它的依赖
+/// `libxcb-xkb` 缺失，动态加载时失败并 panic；若 `libxkbcommon-x11`
+/// 整体不存在，窗口库反而能降级运行（CI 的 Xvfb 冒烟即如此），
+/// 因此只在前者存在时才检查其依赖，避免误拦能正常启动的环境。
+fn missing_gui_libs(wayland_only: bool, available: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    if wayland_only {
+        return if available("libxkbcommon.so.0") {
+            Vec::new()
+        } else {
+            vec!["libxkbcommon.so.0"]
+        };
+    }
+    if !available("libxkbcommon-x11.so.0") {
+        return Vec::new();
+    }
+    ["libxcb-xkb.so.1", "libxkbcommon.so.0"]
+        .into_iter()
+        .filter(|name| !available(name))
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -180,6 +192,28 @@ mod tests {
             std::slice::from_ref(&dir)
         ));
         assert!(!soname_available("libxcb-xkb.so.1", &[], &[dir]));
+    }
+
+    #[test]
+    fn x11_lib_present_but_dependency_missing_is_reported() {
+        let missing = missing_gui_libs(false, |name| name != "libxcb-xkb.so.1");
+        assert_eq!(missing, vec!["libxcb-xkb.so.1"]);
+    }
+
+    #[test]
+    fn x11_lib_absent_entirely_is_not_blocked() {
+        // CI 的 Xvfb 环境没有 libxkbcommon-x11，窗口库可降级运行。
+        let missing = missing_gui_libs(false, |name| name == "libxkbcommon.so.0");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn wayland_requires_libxkbcommon() {
+        assert_eq!(
+            missing_gui_libs(true, |_| false),
+            vec!["libxkbcommon.so.0"]
+        );
+        assert!(missing_gui_libs(true, |_| true).is_empty());
     }
 
     #[test]
