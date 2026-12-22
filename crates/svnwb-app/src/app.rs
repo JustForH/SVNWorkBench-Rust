@@ -5483,7 +5483,7 @@ impl WorkbenchApp {
                     .text_sm()
                     .text_color(color(palette.muted))
                     .truncate();
-                let enc_btn = ui.button("编码").outline().small().response();
+                let enc_btn = ui.button("编码").outline().small().w(84.0).response();
                 let current = cat.encoding;
                 let _ = ui.dropdown_menu(&enc_btn).align(Align::End).children(|ui| {
                     let auto = ui.menu_item("自动识别");
@@ -5517,11 +5517,19 @@ impl WorkbenchApp {
                     .icon(expand_icon)
                     .outline()
                     .small()
+                    .w(84.0)
                     .clicked()
                 {
                     cat.expanded = !cat.expanded;
                 }
-                if ui.button("关闭").primary().small().clicked() {
+                if ui
+                    .button("关闭")
+                    .icon(IconName::Close)
+                    .primary()
+                    .small()
+                    .w(84.0)
+                    .clicked()
+                {
                     close = true;
                 }
             });
@@ -5556,12 +5564,10 @@ impl WorkbenchApp {
             ui.open_dialog(key);
         }
         let palette = self.current_palette();
-        let lines = diff.lines.clone();
-        let total = lines.len();
+        let total = diff.lines.len();
         let truncated = total > 20_000;
         let document = Rc::clone(&diff.document);
         let mut close = false;
-        let mut copy = false;
         let mut search_dirty = false;
         let mut change_dirty = false;
         let mut jump_line = diff.pending_jump.take();
@@ -5875,7 +5881,7 @@ impl WorkbenchApp {
                     .text_color(color(palette.tree.conflicted));
             }
             ui.row().w_fill().items_center().gap(8.0).children(|ui| {
-                ui.text("只读双栏对比 · Alt+Up / Alt+Down 切换修改点")
+                ui.text("只读双栏对比 · Alt+↑ / Alt+↓ 切换修改点")
                     .text_size(13.0)
                     .text_color(color(palette.dim));
                 ui.spacer();
@@ -5888,27 +5894,22 @@ impl WorkbenchApp {
                     .button(expand_label)
                     .icon(expand_icon)
                     .outline()
+                    .w(96.0)
                     .clicked()
                 {
                     diff.expanded = !diff.expanded;
                 }
                 if ui
-                    .button("复制全部")
-                    .icon(IconName::Copy)
-                    .outline()
+                    .button("关闭")
+                    .icon(IconName::Close)
+                    .primary()
+                    .w(96.0)
                     .clicked()
                 {
-                    copy = true;
-                }
-                if ui.button("关闭").icon(IconName::Close).primary().clicked() {
                     close = true;
                 }
             });
         });
-        if copy {
-            ui.copy_text(lines.join("\n"));
-            self.status_text = "已复制差异内容".into();
-        }
         let dismissed = ui.dialog_dismissed(key);
         if close || dismissed {
             ui.close_dialog(key);
@@ -5916,7 +5917,7 @@ impl WorkbenchApp {
             ui.request_repaint();
         } else {
             self.diff_view = Some(diff);
-            if copy || search_dirty || change_dirty {
+            if search_dirty || change_dirty {
                 ui.request_repaint();
             }
         }

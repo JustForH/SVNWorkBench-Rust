@@ -88,6 +88,19 @@ fn make_harness(app: WorkbenchApp) -> Harness<WorkbenchApp> {
     Harness::with(setup, app)
 }
 
+/// 同一行操作按钮应保持一致的宽高。
+fn assert_buttons_same_size(harness: &Harness<WorkbenchApp>, names: &[&str]) {
+    let first = harness.get(Role::Button, names[0]).rect();
+    for name in &names[1..] {
+        let rect = harness.get(Role::Button, name).rect();
+        assert!(
+            (rect.w - first.w).abs() < 0.5 && (rect.h - first.h).abs() < 0.5,
+            "按钮“{name}”尺寸应与“{}”一致：{rect:?} vs {first:?}",
+            names[0]
+        );
+    }
+}
+
 /// 统计查看内容弹窗只读文本框内接近某个 token 语义色的像素数。
 fn syntax_pixels_in_textarea(
     harness: &Harness<WorkbenchApp>,
@@ -546,12 +559,14 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     );
     assert!(harness.find(Role::Label, "共 2 行").is_some());
     assert!(harness.find(Role::Button, "编码").is_some());
+    assert_buttons_same_size(&harness, &["编码", "放大", "关闭"]);
 
     // 查看内容弹窗同样支持放大/还原，放大后底部按钮不被裁切，并随窗口尺寸变化。
     let normal_cat_rect = cat_dialog.rect();
     harness.click(Role::Button, "放大");
     harness.advance(Duration::from_millis(30));
     assert!(harness.find(Role::Button, "还原").is_some());
+    assert_buttons_same_size(&harness, &["编码", "还原", "关闭"]);
     let expanded_cat_rect = harness
         .find(Role::Dialog, "查看内容 · guide.md")
         .expect("expanded cat dialog")
@@ -1599,6 +1614,8 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     );
 
     // 放大/还原差异窗口：大窗口下使用几乎整个应用窗口，并随窗口尺寸变化。
+    assert!(harness.find(Role::Button, "复制全部").is_none());
+    assert_buttons_same_size(&harness, &["放大", "关闭"]);
     harness.resize(1440, 900);
     let normal_rect = harness
         .find(Role::Dialog, "差异对比 · a.txt")
@@ -1607,6 +1624,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.click(Role::Button, "放大");
     harness.advance(Duration::from_millis(30));
     assert!(harness.find(Role::Button, "还原").is_some());
+    assert_buttons_same_size(&harness, &["还原", "关闭"]);
     let expanded_rect = harness
         .find(Role::Dialog, "差异对比 · a.txt")
         .expect("expanded diff dialog")
@@ -1626,7 +1644,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
             && expanded_rect.y + expanded_rect.h <= 900.0,
         "放大的差异窗口应位于窗口内：{expanded_rect:?}"
     );
-    for name in ["还原", "复制全部", "关闭"] {
+    for name in ["还原", "关闭"] {
         let button = harness.get(Role::Button, name).rect();
         assert!(
             button.x >= expanded_rect.x
@@ -1645,7 +1663,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         larger_rect.w > expanded_rect.w + 150.0 && larger_rect.h > expanded_rect.h + 80.0,
         "放大状态应随应用窗口继续扩展：{expanded_rect:?} -> {larger_rect:?}"
     );
-    for name in ["还原", "复制全部", "关闭"] {
+    for name in ["还原", "关闭"] {
         let button = harness.get(Role::Button, name).rect();
         assert!(
             button.x >= larger_rect.x
