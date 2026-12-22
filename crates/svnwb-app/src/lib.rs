@@ -4,6 +4,7 @@ pub mod app;
 pub mod browser;
 pub mod icons;
 pub mod sample;
+pub mod search;
 pub mod theme;
 pub mod theme_registry;
 pub mod widgets;

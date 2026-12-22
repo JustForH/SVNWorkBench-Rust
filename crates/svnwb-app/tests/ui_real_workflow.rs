@@ -505,6 +505,41 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     );
     assert!(harness.find(Role::Label, "共 2 行").is_some());
     assert!(harness.find(Role::Button, "编码").is_some());
+    // 查看内容搜索：Ctrl+F 聚焦搜索框，大小写不敏感匹配与计数/上下跳转
+    harness.shortcut(cpui::Shortcut::command('f'));
+    harness.advance(Duration::from_millis(30));
+    let focused = harness.focused().expect("搜索框应获得焦点");
+    assert_eq!(focused.name(), Some("搜索内容"));
+    harness.type_text("i");
+    harness.advance(Duration::from_millis(30));
+    assert!(
+        harness.find(Role::Label, "第 1/2 处").is_some(),
+        "应找到 guide 与 line2 中的两个 i"
+    );
+    harness.key(cpui::Key::Enter);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 2/2 处").is_some());
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Enter).shift());
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 1/2 处").is_some());
+    harness.click(Role::Button, "下一个");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 2/2 处").is_some());
+    harness.click(Role::Button, "上一个");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 1/2 处").is_some());
+    // 替换查询：ASCII 大小写不敏感匹配，无匹配时给出提示
+    let search_center = harness.get(Role::TextInput, "搜索内容").center();
+    harness.click_at(search_center);
+    harness.advance(Duration::from_millis(30));
+    harness.shortcut(cpui::Shortcut::command('a'));
+    harness.advance(Duration::from_millis(20));
+    harness.type_text("LINE");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 1/1 处").is_some());
+    harness.type_text("zz");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "无匹配").is_some());
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(harness.find(Role::Dialog, "查看内容 · guide.md").is_none());
@@ -870,6 +905,31 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         "差异对比弹窗应加宽，实际 {}",
         diff_dialog.rect().w
     );
+    // 差异搜索：匹配计数、上一个/下一个与匹配行定位
+    let diff_search = harness.get(Role::TextInput, "搜索差异").center();
+    harness.click_at(diff_search);
+    harness.advance(Duration::from_millis(30));
+    harness.type_text("LINE");
+    harness.advance(Duration::from_millis(30));
+    assert!(
+        harness.find(Role::Label, "第 1/2 处").is_some(),
+        "差异中应大小写不敏感匹配 line1/line2"
+    );
+    harness.key(cpui::Key::Enter);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 2/2 处").is_some());
+    harness.click(Role::Button, "下一个");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 1/2 处").is_some());
+    harness.click(Role::Button, "上一个");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 2/2 处").is_some());
+    let diff_search = harness.get(Role::TextInput, "搜索差异").center();
+    harness.click_at(diff_search);
+    harness.advance(Duration::from_millis(30));
+    harness.type_text("zz");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "无匹配").is_some());
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(!harness.app.diff_view_open());

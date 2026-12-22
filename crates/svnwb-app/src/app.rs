@@ -38,6 +38,9 @@ use crate::browser::{
 use crate::icons::{checkout_row_icon, file_icon, status_icon, theme_icon};
 
 use crate::sample::sample_changes;
+use crate::search::{
+    LineMatches, SearchState, find_matches, line_segments, match_counter_label, step_match,
+};
 use crate::theme::{color, cpui_theme};
 use crate::theme_registry::ThemeRegistry;
 use crate::widgets::change_list::{self, ChangeListFrame, RowClick};
@@ -162,6 +165,7 @@ struct DiffViewState {
     title: String,
     lines: Vec<String>,
     stats: DiffStats,
+    search: SearchState,
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +459,7 @@ struct CatState {
     raw: Vec<u8>,
     encoding: Option<&'static str>,
     loading: bool,
+    search: SearchState,
 }
 
 #[derive(Debug, Clone)]
@@ -2287,6 +2292,7 @@ impl WorkbenchApp {
             raw: Vec::new(),
             encoding: None,
             loading: true,
+            search: SearchState::default(),
         });
         self.browser_pending += 1;
         self.browser.cat(&url, self.trust_cert);
@@ -2781,6 +2787,7 @@ impl WorkbenchApp {
             title,
             lines,
             stats,
+            search: SearchState::default(),
         });
     }
 
@@ -5404,29 +5411,118 @@ impl WorkbenchApp {
             ui.open_dialog(key);
         }
         let palette = self.current_palette();
-        let (text, _enc, note, _binary) = cat_display(&cat.raw, cat.encoding);
-        let mut shown = if cat.loading {
+        let (text, _enc, note, binary) = cat_display(&cat.raw, cat.encoding);
+        let loading = cat.loading;
+        let searchable = !loading && !binary;
+        let mut shown = if loading {
             "正在读取…".to_owned()
         } else {
             text
         };
         let mut close = false;
         let mut encoding_choice: Option<Option<&'static str>> = None;
+        let mut search_dirty = false;
+        let mut jump_to: Option<std::ops::Range<usize>> = None;
         let tail = short_url(&cat.url);
         let title = format!("查看内容 · {tail}");
+        let match_bg = color(palette.warning).alpha(0.30);
+        let current_bg = color(palette.accent).alpha(0.55);
         let _ = ui.dialog(key).w(880.0).title(title).children(|ui| {
             ui.text(decode_svn_url(&cat.url))
                 .mono()
                 .text_size(14.0)
                 .text_color(color(palette.muted))
                 .truncate();
-            let _ = ui
+            let mut matches = Vec::new();
+            if searchable {
+                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                    let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
+                    let input = ui
+                        .text_input(&mut cat.search.query)
+                        .w_fill()
+                        .small()
+                        .aria_label("搜索内容")
+                        .placeholder("搜索内容（Enter 下一个，Shift+Enter 上一个）")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .response();
+                    if focus_search {
+                        ui.focus(&input);
+                    }
+                    let query_changed = input.changed();
+                    matches = find_matches(&shown, &cat.search.query);
+                    let total = matches.len();
+                    cat.search.normalize(total, query_changed);
+                    if query_changed && !matches.is_empty() {
+                        jump_to = matches.first().cloned();
+                    }
+                    let mut step = None;
+                    if input.submitted() {
+                        step = Some(!ui.input().shift);
+                    }
+                    if !cat.search.query.is_empty() {
+                        let label =
+                            match_counter_label(&cat.search.query, total, cat.search.current);
+                        ui.text(label.as_str())
+                            .text_sm()
+                            .text_color(color(if total == 0 {
+                                palette.error
+                            } else {
+                                palette.muted
+                            }));
+                    }
+                    if ui
+                        .button("上一个")
+                        .icon(IconName::ArrowUp)
+                        .outline()
+                        .small()
+                        .disabled(total == 0)
+                        .clicked()
+                    {
+                        step = Some(false);
+                    }
+                    if ui
+                        .button("下一个")
+                        .icon(IconName::ArrowDown)
+                        .outline()
+                        .small()
+                        .disabled(total == 0)
+                        .clicked()
+                    {
+                        step = Some(true);
+                    }
+                    if let Some(forward) = step
+                        && let Some(next) = step_match(total, cat.search.current, forward)
+                    {
+                        cat.search.current = next;
+                        jump_to = matches.get(next).cloned();
+                    }
+                    if query_changed || step.is_some() {
+                        search_dirty = true;
+                    }
+                });
+            }
+            let mut area = ui
                 .textarea(&mut shown)
                 .read_only()
                 .mono()
                 .no_wrap()
                 .multiline(20)
                 .w_fill();
+            if searchable {
+                for (index, range) in matches.iter().enumerate() {
+                    let highlight = if index == cat.search.current {
+                        current_bg
+                    } else {
+                        match_bg
+                    };
+                    area = area.highlight(range.clone(), highlight);
+                }
+            }
+            let area = area.response();
+            if let Some(range) = jump_to.take() {
+                ui.select_text(&area, range);
+            }
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 ui.text(note.as_str())
                     .text_sm()
@@ -5468,15 +5564,19 @@ impl WorkbenchApp {
             ui.request_repaint();
             return;
         }
+        if search_dirty {
+            ui.request_repaint();
+        }
         if let Some(choice) = encoding_choice {
             cat.encoding = choice;
+            cat.search.current = 0;
             ui.request_repaint();
         }
         self.cat = Some(cat);
     }
 
     fn draw_diff_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(diff) = self.diff_view.take() else {
+        let Some(mut diff) = self.diff_view.take() else {
             return;
         };
         let key = "diff_view";
@@ -5490,7 +5590,11 @@ impl WorkbenchApp {
         let truncated = total > shown.len();
         let mut close = false;
         let mut copy = false;
+        let mut search_dirty = false;
+        let mut jump_line: Option<usize> = None;
         let title = format!("差异对比 · {}", diff.title);
+        let match_bg = color(palette.warning).alpha(0.30);
+        let current_bg = color(palette.accent).alpha(0.55);
         let _ = ui.dialog(key).w(920.0).title(title).children(|ui| {
             ui.row().w_fill().gap(10.0).items_center().children(|ui| {
                 ui.row()
@@ -5533,6 +5637,80 @@ impl WorkbenchApp {
                     .text_size(13.0)
                     .text_color(color(palette.dim));
             });
+            let mut matches = LineMatches::default();
+            if !shown.is_empty() {
+                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                    let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
+                    let input = ui
+                        .text_input(&mut diff.search.query)
+                        .w_fill()
+                        .small()
+                        .aria_label("搜索差异")
+                        .placeholder("搜索差异内容（Enter 下一个，Shift+Enter 上一个）")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .response();
+                    if focus_search {
+                        ui.focus(&input);
+                    }
+                    let query_changed = input.changed();
+                    matches = LineMatches::new(&shown, &diff.search.query);
+                    let total_matches = matches.len();
+                    diff.search.normalize(total_matches, query_changed);
+                    if query_changed && let Some(first) = matches.get(0) {
+                        jump_line = Some(first.line);
+                    }
+                    let mut step = None;
+                    if input.submitted() {
+                        step = Some(!ui.input().shift);
+                    }
+                    if !diff.search.query.is_empty() {
+                        let label = match_counter_label(
+                            &diff.search.query,
+                            total_matches,
+                            diff.search.current,
+                        );
+                        ui.text(label.as_str()).text_sm().text_color(color(
+                            if total_matches == 0 {
+                                palette.error
+                            } else {
+                                palette.muted
+                            },
+                        ));
+                    }
+                    if ui
+                        .button("上一个")
+                        .icon(IconName::ArrowUp)
+                        .outline()
+                        .small()
+                        .disabled(total_matches == 0)
+                        .clicked()
+                    {
+                        step = Some(false);
+                    }
+                    if ui
+                        .button("下一个")
+                        .icon(IconName::ArrowDown)
+                        .outline()
+                        .small()
+                        .disabled(total_matches == 0)
+                        .clicked()
+                    {
+                        step = Some(true);
+                    }
+                    if let Some(forward) = step
+                        && let Some(next) = step_match(total_matches, diff.search.current, forward)
+                    {
+                        diff.search.current = next;
+                        if let Some(m) = matches.get(next) {
+                            jump_line = Some(m.line);
+                        }
+                    }
+                    if query_changed || step.is_some() {
+                        search_dirty = true;
+                    }
+                });
+            }
             if shown.is_empty() {
                 ui.container(
                     Style::column()
@@ -5552,14 +5730,19 @@ impl WorkbenchApp {
             } else {
                 let shown_for = shown.clone();
                 let palette_rows = palette.clone();
-                ui.column()
+                let matches_for = matches;
+                let current_index = diff.search.current;
+                let list_resp = ui
+                    .column()
                     .w_fill()
                     .bg(color(palette.head_bg))
                     .border(1.0, color(palette.border))
                     .rounded(8.0)
                     .children(|ui| {
-                        let _ = ui.list(shown_for.len()).row_height(24.0).h(440.0).show(
-                            move |ui, row| {
+                        ui.list(shown_for.len())
+                            .row_height(24.0)
+                            .h(440.0)
+                            .show(move |ui, row| {
                                 let line = &shown_for[row];
                                 let is_meta = line.starts_with("+++")
                                     || line.starts_with("---")
@@ -5577,6 +5760,7 @@ impl WorkbenchApp {
                                 } else {
                                     (palette_rows.head_bg, palette_rows.text)
                                 };
+                                let ranges = matches_for.line_entries(row);
                                 ui.row()
                                     .w_fill()
                                     .h(24.0)
@@ -5584,15 +5768,39 @@ impl WorkbenchApp {
                                     .items_center()
                                     .bg(color(bg))
                                     .children(|ui| {
-                                        ui.text(line.as_str())
-                                            .mono()
-                                            .text_size(13.5)
-                                            .text_color(color(fg))
-                                            .truncate();
+                                        if ranges.is_empty() {
+                                            ui.text(line.as_str())
+                                                .mono()
+                                                .text_size(13.5)
+                                                .text_color(color(fg))
+                                                .truncate();
+                                        } else {
+                                            ui.rich_text::<()>(|t| {
+                                                for segment in
+                                                    line_segments(line, &ranges, current_index)
+                                                {
+                                                    let text = &line[segment.range];
+                                                    let run =
+                                                        t.text(text).mono().text_color(color(fg));
+                                                    if let Some(is_current) = segment.highlight {
+                                                        run.bg(if is_current {
+                                                            current_bg
+                                                        } else {
+                                                            match_bg
+                                                        });
+                                                    }
+                                                }
+                                            })
+                                            .w_fill()
+                                            .truncate()
+                                            .text_size(13.5);
+                                        }
                                     });
-                            },
-                        );
+                            })
                     });
+                if let Some(row) = jump_line.take() {
+                    ui.scroll_to_row(&list_resp, row);
+                }
             }
             if truncated {
                 ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
@@ -5628,7 +5836,7 @@ impl WorkbenchApp {
             ui.request_repaint();
         } else {
             self.diff_view = Some(diff);
-            if copy {
+            if copy || search_dirty {
                 ui.request_repaint();
             }
         }
