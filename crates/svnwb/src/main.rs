@@ -96,23 +96,22 @@ fn preflight_gui_libs() -> Result<(), String> {
 
 /// 哪些图形库缺失到会让窗口库 panic。
 ///
-/// X11 下实测的崩溃形态是 `libxkbcommon-x11` 本身存在、但它的依赖
-/// `libxcb-xkb` 缺失，动态加载时失败并 panic；若 `libxkbcommon-x11`
-/// 整体不存在，窗口库反而能降级运行（CI 的 Xvfb 冒烟即如此），
-/// 因此只在前者存在时才检查其依赖，避免误拦能正常启动的环境。
+/// 本地实测两种形态都会在加载 `libxkbcommon-x11.so` 时 panic：
+/// 该库整体不存在，或它存在但依赖 `libxcb-xkb` 缺失。因此 X11 下
+/// 三个库缺一不可，提前报出来比崩溃堆栈友好。
 fn missing_gui_libs(wayland_only: bool, available: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    if wayland_only {
-        return if available("libxkbcommon.so.0") {
-            Vec::new()
-        } else {
-            vec!["libxkbcommon.so.0"]
-        };
-    }
-    if !available("libxkbcommon-x11.so.0") {
-        return Vec::new();
-    }
-    ["libxcb-xkb.so.1", "libxkbcommon.so.0"]
-        .into_iter()
+    let required: &[&'static str] = if wayland_only {
+        &["libxkbcommon.so.0"]
+    } else {
+        &[
+            "libxkbcommon-x11.so.0",
+            "libxcb-xkb.so.1",
+            "libxkbcommon.so.0",
+        ]
+    };
+    required
+        .iter()
+        .copied()
         .filter(|name| !available(name))
         .collect()
 }
@@ -201,10 +200,10 @@ mod tests {
     }
 
     #[test]
-    fn x11_lib_absent_entirely_is_not_blocked() {
-        // CI 的 Xvfb 环境没有 libxkbcommon-x11，窗口库可降级运行。
+    fn x11_lib_absent_entirely_is_reported() {
+        // 本地实测：libxkbcommon-x11 整体不存在同样会 panic。
         let missing = missing_gui_libs(false, |name| name == "libxkbcommon.so.0");
-        assert!(missing.is_empty());
+        assert_eq!(missing, vec!["libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]);
     }
 
     #[test]
