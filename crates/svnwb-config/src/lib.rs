@@ -84,8 +84,6 @@ pub struct Settings {
     pub dst: String,
     pub excludes: Vec<String>,
     pub trust_server_cert: bool,
-    /// `ask` / `meld` / `builtin`
-    pub diff_tool: String,
     pub theme: String,
     pub recent_repo_urls: Vec<String>,
     pub recent_wc_paths: Vec<String>,
@@ -99,7 +97,6 @@ impl Default for Settings {
             dst: String::new(),
             excludes: Vec::new(),
             trust_server_cert: false,
-            diff_tool: "ask".to_owned(),
             theme: THEME_DEFAULT.to_owned(),
             recent_repo_urls: Vec::new(),
             recent_wc_paths: Vec::new(),
@@ -125,11 +122,6 @@ impl Settings {
         self.svn_url = decode_svn_url(self.svn_url.trim());
         self.dst = self.dst.trim().to_owned();
         self.excludes = clean_excludes(&self.excludes);
-        let diff_tool = self.diff_tool.trim();
-        self.diff_tool = match diff_tool {
-            "ask" | "meld" | "builtin" => diff_tool.to_owned(),
-            _ => "ask".to_owned(),
-        };
         self.theme = normalize_theme_setting(&self.theme);
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
         self.recent_wc_paths = normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT);
@@ -182,9 +174,6 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(v) = value.get("trust_server_cert").and_then(|v| v.as_bool()) {
         settings.trust_server_cert = v;
-    }
-    if let Some(v) = value.get("diff_tool").and_then(|v| v.as_str()) {
-        settings.diff_tool = v.to_owned();
     }
     if let Some(v) = value.get("theme").and_then(|v| v.as_str()) {
         settings.theme = v.to_owned();
@@ -343,16 +332,6 @@ impl ConfigStore {
         self.save()
     }
 
-    /// 设置对比方式（ask / meld / builtin）并落盘。
-    pub fn set_diff_tool(&mut self, tool: &str) -> Result<(), ConfigError> {
-        self.settings.diff_tool = match tool.trim() {
-            "meld" => "meld".to_owned(),
-            "builtin" => "builtin".to_owned(),
-            _ => "ask".to_owned(),
-        };
-        self.save()
-    }
-
     /// 设置是否信任服务器证书并落盘。
     pub fn set_trust_server_cert(&mut self, trust: bool) -> Result<(), ConfigError> {
         self.settings.trust_server_cert = trust;
@@ -441,7 +420,6 @@ mod tests {
         assert_eq!(settings.dst, "");
         assert!(settings.excludes.is_empty());
         assert!(!settings.trust_server_cert);
-        assert_eq!(settings.diff_tool, "ask");
         assert_eq!(settings.theme, "晴昼");
         assert!(settings.recent_repo_urls.is_empty());
         assert!(settings.recent_wc_paths.is_empty());
@@ -457,7 +435,7 @@ mod tests {
         assert!(store.settings().migrated);
         let raw = fs::read_to_string(store.settings_path()).unwrap();
         assert!(raw.contains("\"theme\": \"晴昼\""));
-        assert!(raw.contains("\"diff_tool\": \"ask\""));
+        assert!(!raw.contains("diff_tool"));
         assert!(!dir.join("_settings.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -475,7 +453,6 @@ mod tests {
             )
             .unwrap();
         store.set_theme("深空").unwrap(); // 旧内置名迁移为 夜航
-        store.set_diff_tool("meld").unwrap();
         store.set_trust_server_cert(true).unwrap();
         store
             .set_recent_urls(&[
@@ -491,7 +468,6 @@ mod tests {
         assert_eq!(s.dst, "/home/u/wc");
         assert_eq!(s.excludes, vec!["lib/Win"]);
         assert_eq!(s.theme, "夜航");
-        assert_eq!(s.diff_tool, "meld");
         assert!(s.trust_server_cert);
         assert_eq!(
             s.recent_repo_urls,
@@ -511,7 +487,6 @@ mod tests {
             dst: "  /w  ".into(),
             excludes: vec![" a//b/ ".into(), "a/b".into()],
             trust_server_cert: false,
-            diff_tool: "weird".into(),
             theme: "   ".into(),
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
             recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
@@ -521,7 +496,6 @@ mod tests {
         assert_eq!(settings.svn_url, "https://x/中/");
         assert_eq!(settings.dst, "/w");
         assert_eq!(settings.excludes, vec!["a/b"]);
-        assert_eq!(settings.diff_tool, "ask");
         assert_eq!(settings.theme, "晴昼");
         assert_eq!(settings.recent_repo_urls.len(), 10);
         assert_eq!(settings.recent_repo_urls[0], "https://x/0");
@@ -590,7 +564,7 @@ mod tests {
 
         fs::write(dir.join(SETTINGS_FILE), "[1,2,3]").unwrap();
         let store = ConfigStore::load_from(&dir, &legacy).unwrap();
-        assert_eq!(store.settings().diff_tool, "ask");
+        assert_eq!(store.settings().theme, "晴昼");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -605,7 +579,6 @@ mod tests {
         .unwrap();
         let store = ConfigStore::load_from(&dir, &legacy).unwrap();
         assert_eq!(store.settings().theme, "晴昼");
-        assert_eq!(store.settings().diff_tool, "ask");
         // 旧版暗色名迁移为 夜航；新主题名原样保留。
         fs::write(
             dir.join(SETTINGS_FILE),
@@ -620,6 +593,37 @@ mod tests {
             "夜航"
         );
         assert!(!store.settings().trust_server_cert);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_with_diff_tool_loads_and_ignores_removed_field() {
+        let dir = temp_dir("legacy-diff-tool");
+        let legacy = dir.join("legacy.json");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"svn_url":"https://x/repo","dst":"/wc","trust_server_cert":true,"diff_tool":"meld","theme":"夜航","migrated":true}"#,
+        )
+        .unwrap();
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        let s = store.settings();
+        assert_eq!(s.svn_url, "https://x/repo");
+        assert_eq!(s.dst, "/wc");
+        assert!(s.trust_server_cert);
+        assert_eq!(s.theme, "夜航");
+        assert!(s.migrated);
+
+        // 再次保存不再写回已移除的 diff_tool 字段。
+        store.set_trust_server_cert(false).unwrap();
+        let raw = fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+        assert!(!raw.contains("diff_tool"), "{raw}");
+        assert_eq!(
+            ConfigStore::load_from(&dir, &legacy)
+                .unwrap()
+                .settings()
+                .theme,
+            "夜航"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

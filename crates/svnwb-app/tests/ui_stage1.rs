@@ -285,7 +285,7 @@ fn log_panel_starts_collapsed_and_toggles_without_blocking() {
 }
 
 #[test]
-fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
+fn theme_and_trust_persist_in_config_and_reload_on_restart() {
     let dir = std::env::temp_dir().join(format!(
         "svnwb-app-ui-config-persist-{}",
         std::process::id()
@@ -295,7 +295,7 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     let legacy = dir.join("legacy.json");
     let config_dir = dir.join("cfg");
 
-    // 第一次启动：配置为空 → 默认晴昼、未信任证书、ask。
+    // 第一次启动：配置为空 → 默认晴昼、未信任证书。
     let store = ConfigStore::load_from(&config_dir, &legacy).unwrap();
     let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
     let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store))
@@ -304,7 +304,7 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     assert_eq!(harness.app.theme_name(), "晴昼");
     assert_eq!(harness.app.toast_text(), None);
 
-    // 切换主题、信任证书、切换对比方式。
+    // 切换主题并信任证书。
     harness.click(Role::Button, "主题 · 晴昼");
     harness.click(Role::MenuItem, "宣纸");
     harness.frame();
@@ -314,27 +314,26 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
     harness.click(Role::CheckBox, "信任自签名证书");
     harness.frame();
 
-    // 右键改动列表行 → 对比方式 → 总是用内置窗口
+    // 右键改动列表行：单一“对比改动”入口，不再有对比方式子菜单。
     let row = harness.get(Role::ListItem, APP_RS).center();
     harness.move_to(row);
     harness.frame();
     harness.secondary_click_at(row);
     harness.advance(Duration::from_millis(140));
     assert!(
-        harness.find(Role::MenuItem, "用内置窗口对比").is_some(),
+        harness.find(Role::MenuItem, "对比改动").is_some(),
         "右键应弹出改动列表菜单"
     );
-    harness.click(Role::MenuItem, "对比方式");
+    assert!(harness.find(Role::MenuItem, "对比方式").is_none());
+    assert!(harness.find(Role::MenuItem, "用 meld 对比").is_none());
+    assert!(harness.find(Role::MenuItem, "用内置窗口对比").is_none());
+    harness.key(cpui::Key::Escape);
     harness.advance(Duration::from_millis(120));
-    harness.click(Role::MenuItem, "总是用内置窗口");
-    harness.frame();
-    assert_eq!(harness.app.diff_tool(), "builtin");
 
     // 重新从磁盘读取配置。
     let saved = ConfigStore::load_from(&config_dir, &legacy).unwrap();
     assert_eq!(saved.settings().theme, "宣纸");
     assert!(saved.settings().trust_server_cert);
-    assert_eq!(saved.settings().diff_tool, "builtin");
 
     // 模拟重启：用磁盘配置重建应用。
     let registry2 = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
@@ -343,7 +342,6 @@ fn theme_trust_and_diff_mode_persist_in_config_and_reload_on_restart() {
             .with_preview_data();
     let harness2 = self::harness(app2);
     assert_eq!(harness2.app.theme_name(), "宣纸");
-    assert_eq!(harness2.app.diff_tool(), "builtin");
     let trust = harness2.get(Role::CheckBox, "信任自签名证书");
     assert_eq!(trust.node.toggled(), Some(cpui::accesskit::Toggled::True));
 

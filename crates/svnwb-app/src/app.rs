@@ -4,7 +4,9 @@
 //! 仅为测试/嵌入保留 `preview_data` 模式（示例改动、不调用 svn）。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cpui::{
@@ -14,6 +16,7 @@ use cpui::{
 use svnwb_config::{ConfigStore, RECENT_WC_LIMIT, push_recent_wc_path};
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
+use svnwb_core::diff_view::{DiffCell, DiffDocument, DiffRow, DiffRowKind};
 use svnwb_core::download::LocalKind;
 use svnwb_core::encoding::{
     CAT_ENCODING_CHOICES, DiffStats, cat_display, decode_text, diff_stats, truncate_lines,
@@ -39,7 +42,7 @@ use crate::icons::{checkout_row_icon, file_icon, status_icon, theme_icon};
 
 use crate::sample::sample_changes;
 use crate::search::{
-    LineMatches, SearchState, find_matches, line_segments, match_counter_label, step_match,
+    DiffMatchCell, DiffMatches, SearchState, find_matches, match_counter_label, step_match,
 };
 use crate::syntax::{Token, for_each_visible_token, language_for_url, tokenize};
 use crate::theme::{color, cpui_theme, syntax_colors};
@@ -76,46 +79,6 @@ enum LogKind {
 struct LogLine {
     text: String,
     kind: LogKind,
-}
-
-/// 对比方式（`ask` / `meld` / `builtin`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiffMode {
-    Ask,
-    Meld,
-    Builtin,
-}
-
-impl DiffMode {
-    const ALL: [(Self, &'static str); 3] = [
-        (Self::Ask, "每次询问"),
-        (Self::Meld, "总是用 meld"),
-        (Self::Builtin, "总是用内置窗口"),
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "每次询问",
-            Self::Meld => "meld",
-            Self::Builtin => "内置窗口",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Meld => "meld",
-            Self::Builtin => "builtin",
-        }
-    }
-
-    fn from_key(value: &str) -> Self {
-        match value {
-            "meld" => Self::Meld,
-            "builtin" => Self::Builtin,
-            _ => Self::Ask,
-        }
-    }
 }
 
 enum ThemeAction {
@@ -166,6 +129,9 @@ struct DiffViewState {
     title: String,
     lines: Vec<String>,
     stats: DiffStats,
+    document: Rc<DiffDocument>,
+    selected_change: Option<usize>,
+    pending_jump: Option<usize>,
     search: SearchState,
 }
 
@@ -269,22 +235,6 @@ impl PaletteCommand {
     ];
 }
 
-#[derive(Debug, Clone)]
-enum DiffAskAction {
-    WorkCopy(String),
-    LogFile {
-        file_url: String,
-        rev: String,
-        title: String,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct DiffAskState {
-    action: DiffAskAction,
-    remember: bool,
-}
-
 /// 正在等待结果的任务类型（用于把 Done 事件路由回界面状态）。
 #[derive(Debug, Clone)]
 enum PendingKind {
@@ -311,9 +261,6 @@ enum PendingKind {
     Diff {
         title: String,
     },
-    MeldBaseline {
-        path: String,
-    },
     Log {
         target: LogRequestTarget,
         label: String,
@@ -321,11 +268,6 @@ enum PendingKind {
     },
     LogDiff {
         title: String,
-    },
-    MeldPair {
-        title: String,
-        left_label: String,
-        right_label: String,
     },
     UpdateToRevision {
         rev: String,
@@ -548,7 +490,6 @@ pub struct WorkbenchApp {
     last_list_response: Option<Response>,
     context_row: Option<usize>,
     context_target: Option<Response>,
-    diff_mode: DiffMode,
     commit_dialog_open: bool,
 
     browser: BrowserService,
@@ -582,9 +523,7 @@ pub struct WorkbenchApp {
     log_view: Option<LogViewState>,
     log_ctx_path: Option<usize>,
     diff_view: Option<DiffViewState>,
-    diff_ask: Option<DiffAskState>,
     log_limit: String,
-    temp_counter: u64,
     credentials: Option<CredentialsState>,
     auth_dir: PathBuf,
     update_to_rev: Option<UpdateToRevState>,
@@ -677,10 +616,6 @@ impl WorkbenchApp {
         let trust_cert = config
             .as_ref()
             .is_some_and(|store| store.settings().trust_server_cert);
-        let diff_mode = config
-            .as_ref()
-            .map(|store| DiffMode::from_key(&store.settings().diff_tool))
-            .unwrap_or(DiffMode::Ask);
         let hub = Hub::new(HubOptions {
             trust_server_cert: trust_cert,
             svn_bin: "svn".to_owned(),
@@ -730,7 +665,6 @@ impl WorkbenchApp {
             last_list_response: None,
             context_row: None,
             context_target: None,
-            diff_mode,
             commit_dialog_open: false,
             browser: BrowserService::new(),
             browser_open: false,
@@ -763,9 +697,7 @@ impl WorkbenchApp {
             log_view: None,
             log_ctx_path: None,
             diff_view: None,
-            diff_ask: None,
             log_limit: "50".into(),
-            temp_counter: 0,
             credentials: None,
             auth_dir: default_auth_dir(),
             update_to_rev: None,
@@ -854,11 +786,6 @@ impl WorkbenchApp {
         self.toast.as_ref().map(|(message, _)| message.as_str())
     }
 
-    /// 当前对比方式（`ask` / `meld` / `builtin`）。
-    pub fn diff_tool(&self) -> &'static str {
-        self.diff_mode.key()
-    }
-
     fn persist_theme(&mut self) {
         let name = self.theme_name.clone();
         if let Some(config) = &mut self.config
@@ -877,21 +804,6 @@ impl WorkbenchApp {
             self.append_log(LogKind::Warn, format!("保存证书信任设置失败: {err}"));
             self.toast = Some((format!("保存证书信任设置失败：{err}"), NoticeKind::Warn));
         }
-    }
-
-    fn persist_diff_tool(&mut self, tool: &str) {
-        if let Some(config) = &mut self.config
-            && let Err(err) = config.set_diff_tool(tool)
-        {
-            self.append_log(LogKind::Warn, format!("保存对比方式失败: {err}"));
-            self.toast = Some((format!("保存对比方式失败：{err}"), NoticeKind::Warn));
-        }
-    }
-
-    fn apply_diff_mode(&mut self, mode: DiffMode) {
-        self.diff_mode = mode;
-        self.persist_diff_tool(mode.key());
-        self.status_text = format!("对比方式：{}", mode.label());
     }
 
     /// 按当前主题生成 CPUI 主题（用于启动 `Options::themes`）。
@@ -1009,7 +921,7 @@ impl WorkbenchApp {
         self.diff_view.as_ref().map(|view| view.title.as_str())
     }
 
-    /// 内置差异窗口内容行。
+    /// 内置差异窗口内容行（原始统一 diff 行）。
     pub fn diff_lines(&self) -> Vec<String> {
         self.diff_view
             .as_ref()
@@ -1017,9 +929,16 @@ impl WorkbenchApp {
             .unwrap_or_default()
     }
 
-    /// 对比方式询问弹窗是否打开。
-    pub fn diff_ask_open(&self) -> bool {
-        self.diff_ask.is_some()
+    /// 内置差异窗口的结构化双栏文档。
+    pub fn diff_document(&self) -> Option<&DiffDocument> {
+        self.diff_view.as_ref().map(|view| view.document.as_ref())
+    }
+
+    /// 内置差异窗口当前选中的修改点下标。
+    pub fn diff_selected_change(&self) -> Option<usize> {
+        self.diff_view
+            .as_ref()
+            .and_then(|view| view.selected_change)
     }
 
     /// 登录凭据弹窗是否打开。
@@ -1701,28 +1620,6 @@ impl WorkbenchApp {
                 self.status_text = format!("就绪 · 差异对比：{title}");
                 self.open_diff_view(title, lines, stats);
             }
-            (Some(PendingKind::MeldBaseline { path }), TaskResult::Cat { path: left }) => {
-                let local = self
-                    .current_wc()
-                    .map(|wc| wc.join(&path))
-                    .filter(|file| file.is_file());
-                let (right, has_local) = match local {
-                    Some(file) => (file, true),
-                    None => {
-                        let empty = self.temp_file("empty", &path);
-                        let _ = std::fs::write(&empty, b"");
-                        (empty, false)
-                    }
-                };
-                let name = meld_file_name(&path);
-                let left_label = format!("旧版（BASE）· {name}");
-                let right_label = if has_local {
-                    format!("新版（本地）· {name}")
-                } else {
-                    format!("新版（本地缺失）· {name}")
-                };
-                self.launch_meld(left, right, &path, &left_label, &right_label);
-            }
             (
                 Some(PendingKind::Log {
                     target,
@@ -1753,16 +1650,6 @@ impl WorkbenchApp {
             (Some(PendingKind::LogDiff { title }), TaskResult::Diff { lines, stats }) => {
                 self.status_text = format!("就绪 · 差异对比：{title}");
                 self.open_diff_view(title, lines, stats);
-            }
-            (
-                Some(PendingKind::MeldPair {
-                    title,
-                    left_label,
-                    right_label,
-                }),
-                TaskResult::Pair { left, right },
-            ) => {
-                self.launch_meld(left, right, &title, &left_label, &right_label);
             }
             (
                 Some(PendingKind::Download { dst, url, excludes }),
@@ -2549,49 +2436,7 @@ impl WorkbenchApp {
         }
     }
 
-    // ---------------- 提交历史 / 差异 / meld ----------------
-
-    fn find_meld() -> Option<PathBuf> {
-        let paths = std::env::var_os("PATH")?;
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("meld"))
-            .find(|candidate| candidate.is_file())
-    }
-
-    fn temp_file(&mut self, tag: &str, name: &str) -> PathBuf {
-        self.temp_counter += 1;
-        let dir = std::env::temp_dir().join(format!(
-            "SVNWorkBench-{}-tmp",
-            svnwb_core::paths::current_user()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let safe = temp_file_basename(name);
-        dir.join(format!(
-            "{tag}-{}-{}-{safe}",
-            std::process::id(),
-            self.temp_counter
-        ))
-    }
-
-    fn effective_diff_tool(&self) -> &'static str {
-        match self.diff_mode {
-            DiffMode::Builtin => "builtin",
-            DiffMode::Meld => {
-                if Self::find_meld().is_some() {
-                    "meld"
-                } else {
-                    "builtin"
-                }
-            }
-            DiffMode::Ask => {
-                if Self::find_meld().is_some() {
-                    "ask"
-                } else {
-                    "builtin"
-                }
-            }
-        }
-    }
+    // ---------------- 提交历史 / 差异 ----------------
 
     fn parse_log_limit(&self) -> u32 {
         self.log_limit
@@ -2793,10 +2638,17 @@ impl WorkbenchApp {
     }
 
     fn open_diff_view(&mut self, title: String, lines: Vec<String>, stats: DiffStats) {
+        let (shown, _) = truncate_lines(&lines, 20_000);
+        let document = DiffDocument::parse(shown);
+        let selected_change = document.initial_change();
+        let pending_jump = selected_change.and_then(|index| document.change_row(index));
         self.diff_view = Some(DiffViewState {
             title,
             lines,
             stats,
+            document: Rc::new(document),
+            selected_change,
+            pending_jump,
             search: SearchState::default(),
         });
     }
@@ -2833,100 +2685,17 @@ impl WorkbenchApp {
         self.open_diff_view(format!("{path}（新增文件）"), lines, stats);
     }
 
-    fn launch_meld(
-        &mut self,
-        left: PathBuf,
-        right: PathBuf,
-        title: &str,
-        left_label: &str,
-        right_label: &str,
-    ) {
-        let mut command = meld_command(&left, &right, left_label, right_label);
-        match command.spawn() {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                self.append_log(
-                    LogKind::Info,
-                    format!(
-                        "启动 meld 对比: [{left_label}] {} <-> [{right_label}] {}（{title}）",
-                        left.display(),
-                        right.display()
-                    ),
-                );
-                self.notify(NoticeKind::Ok, "已启动 meld 对比");
-            }
-            Err(err) => {
-                self.notify(NoticeKind::Error, format!("启动 meld 失败：{err}"));
-            }
-        }
-    }
-
-    /// 改动列表某一行的对比入口：mode_override = Some("meld") / Some("builtin") 或按配置决定。
-    fn start_workcopy_diff(&mut self, row: usize, mode_override: Option<&str>) {
+    /// 改动列表某一行的对比入口：新增/未版本控制文件用本地内容合成差异，其余走 svn diff。
+    fn start_workcopy_diff(&mut self, row: usize) {
         let Some(entry) = self.changes.items().get(row).cloned() else {
             return;
         };
-        let tool = match mode_override {
-            Some(mode) => mode,
-            None => self.effective_diff_tool(),
-        };
-        if tool == "ask" {
-            self.diff_ask = Some(DiffAskState {
-                action: DiffAskAction::WorkCopy(entry.path),
-                remember: false,
-            });
-            return;
-        }
         let is_new = matches!(
             entry.status,
             svnwb_core::status::ItemStatus::Unversioned
                 | svnwb_core::status::ItemStatus::Ignored
                 | svnwb_core::status::ItemStatus::Added
         );
-        if tool == "meld" && Self::find_meld().is_some() {
-            let Some(wc) = self.current_wc() else {
-                self.notify(NoticeKind::Warn, "请先填写工作副本路径");
-                return;
-            };
-            let local = wc.join(&entry.path);
-            if is_new {
-                let left = self.temp_file("empty", &entry.path);
-                let _ = std::fs::write(&left, b"");
-                let (right, has_local) = if local.is_file() {
-                    (local, true)
-                } else {
-                    let empty = self.temp_file("empty", &entry.path);
-                    let _ = std::fs::write(&empty, b"");
-                    (empty, false)
-                };
-                let name = meld_file_name(&entry.path);
-                let left_label = format!("旧版（空）· {name}");
-                let right_label = if has_local {
-                    format!("新版（本地）· {name}")
-                } else {
-                    format!("新版（本地缺失）· {name}")
-                };
-                self.launch_meld(left, right, &entry.path, &left_label, &right_label);
-            } else {
-                if self.busy_block() {
-                    return;
-                }
-                let out = self.temp_file("base", &entry.path);
-                let _ = self.start_op(
-                    SvnOp::Cat {
-                        wc,
-                        path: entry.path.clone(),
-                        out,
-                    },
-                    PendingKind::MeldBaseline {
-                        path: entry.path.clone(),
-                    },
-                );
-            }
-            return;
-        }
         if is_new {
             self.open_new_file_diff(&entry.path);
             return;
@@ -3042,50 +2811,20 @@ impl WorkbenchApp {
         );
     }
 
-    fn start_log_file_diff(&mut self, file_url: String, rev: String, title: String, mode: &str) {
+    fn start_log_file_diff(&mut self, file_url: String, rev: String, title: String) {
         if self.busy_block() {
             return;
         }
-        if mode == "meld" && Self::find_meld().is_some() {
-            let prev = rev
-                .parse::<u64>()
-                .map(|n| n.saturating_sub(1).to_string())
-                .unwrap_or_else(|_| "0".into());
-            let name = short_url(&file_url);
-            let left_label = format!("旧版 r{prev} · {name}");
-            let right_label = format!("新版 r{rev} · {name}");
-            let left = self.temp_file(&format!("r{prev}"), &name);
-            let right = self.temp_file(&format!("r{rev}"), &name);
-            let _ = self.start_op(
-                SvnOp::MeldPair {
-                    url: file_url,
-                    rev,
-                    left,
-                    right,
-                },
-                PendingKind::MeldPair {
-                    title,
-                    left_label,
-                    right_label,
-                },
-            );
-        } else {
-            let _ = self.start_op(
-                SvnOp::LogDiff {
-                    rev,
-                    target: LogDiffTarget::File(file_url),
-                },
-                PendingKind::LogDiff { title },
-            );
-        }
+        let _ = self.start_op(
+            SvnOp::LogDiff {
+                rev,
+                target: LogDiffTarget::File(file_url),
+            },
+            PendingKind::LogDiff { title },
+        );
     }
 
-    fn compare_log_selected(
-        &mut self,
-        log: &LogViewState,
-        file_clicked: bool,
-        tool_override: Option<&str>,
-    ) {
+    fn compare_log_selected(&mut self, log: &LogViewState, file_clicked: bool) {
         let Some(entry_idx) = log.selected else {
             self.notify(NoticeKind::Warn, "请先选中要对比的版本");
             return;
@@ -3111,24 +2850,10 @@ impl WorkbenchApp {
                 entry.revision,
                 path.path.trim_start_matches('/')
             );
-            let tool = tool_override.unwrap_or_else(|| self.effective_diff_tool());
-            match tool {
-                "meld" => self.start_log_file_diff(file_url, entry.revision.clone(), title, "meld"),
-                "ask" => {
-                    self.diff_ask = Some(DiffAskState {
-                        action: DiffAskAction::LogFile {
-                            file_url,
-                            rev: entry.revision.clone(),
-                            title,
-                        },
-                        remember: false,
-                    });
-                }
-                _ => self.start_log_file_diff(file_url, entry.revision.clone(), title, "builtin"),
-            }
+            self.start_log_file_diff(file_url, entry.revision.clone(), title);
             return;
         }
-        // 整版本对比始终用内置差异窗口，不询问 meld。
+        // 整版本对比。
         self.start_log_whole_diff(log, entry_idx);
     }
 
@@ -4101,7 +3826,7 @@ impl WorkbenchApp {
                     );
                 }
             } else {
-                self.start_workcopy_diff(row, None);
+                self.start_workcopy_diff(row);
             }
         }
         if let Some((row, response)) = frame.secondary {
@@ -4142,24 +3867,18 @@ impl WorkbenchApp {
         let preview = self.preview_data;
         ui.context_menu(response)
             .children(|ui| {
-                if ui.menu_item("用 meld 对比").clicked() {
+                if ui
+                    .menu_item("对比改动")
+                    .icon(IconName::ArrowLeftRight)
+                    .clicked()
+                {
                     if preview {
                         self.notify(
                             NoticeKind::Info,
-                            format!("阶段 1 预览：用 meld 对比“{path}”（阶段 5 接入）"),
+                            format!("阶段 1 预览：对比“{path}”（阶段 5 接入）"),
                         );
                     } else {
-                        self.start_workcopy_diff(row, Some("meld"));
-                    }
-                }
-                if ui.menu_item("用内置窗口对比").clicked() {
-                    if preview {
-                        self.notify(
-                            NoticeKind::Info,
-                            format!("阶段 1 预览：用内置窗口对比“{path}”（阶段 5 接入）"),
-                        );
-                    } else {
-                        self.start_workcopy_diff(row, Some("builtin"));
+                        self.start_workcopy_diff(row);
                     }
                 }
                 if ui.menu_item("查看提交历史").clicked() {
@@ -4193,20 +3912,6 @@ impl WorkbenchApp {
                 if ui.menu_item("删除").icon(IconName::Trash).clicked() {
                     self.on_delete_clicked();
                 }
-                ui.menu_separator();
-                let _ = ui.submenu("对比方式").children(|ui| {
-                    for (mode, label) in DiffMode::ALL {
-                        let item = ui.menu_item(label);
-                        let item = if self.diff_mode == mode {
-                            item.icon(IconName::Check)
-                        } else {
-                            item
-                        };
-                        if item.clicked() {
-                            self.apply_diff_mode(mode);
-                        }
-                    }
-                });
             })
             .is_some()
     }
@@ -5626,17 +5331,34 @@ impl WorkbenchApp {
         }
         let palette = self.current_palette();
         let lines = diff.lines.clone();
-        let (shown, total) = truncate_lines(&lines, 20_000);
-        let shown: Vec<String> = shown.to_vec();
-        let truncated = total > shown.len();
+        let total = lines.len();
+        let truncated = total > 20_000;
+        let document = Rc::clone(&diff.document);
         let mut close = false;
         let mut copy = false;
         let mut search_dirty = false;
-        let mut jump_line: Option<usize> = None;
+        let mut change_dirty = false;
+        let mut jump_line = diff.pending_jump.take();
         let title = format!("差异对比 · {}", diff.title);
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
-        let _ = ui.dialog(key).w(920.0).title(title).children(|ui| {
+        let inline_bg = color(palette.accent).alpha(0.34);
+        let _ = ui.dialog(key).w(1080.0).title(title).children(|ui| {
+            let change_count = document.change_count();
+            let selected_change = diff.selected_change;
+            let change_label = if change_count == 0 {
+                "无修改点".to_owned()
+            } else {
+                format!(
+                    "修改点 {}/{}",
+                    selected_change.map_or(0, |index| index + 1),
+                    change_count
+                )
+            };
+            let can_prev = selected_change.is_some_and(|index| index > 0);
+            let can_next =
+                change_count > 0 && selected_change.is_none_or(|index| index + 1 < change_count);
+            let mut change_step: Option<bool> = None;
             ui.row().w_fill().gap(10.0).items_center().children(|ui| {
                 ui.row()
                     .h(22.0)
@@ -5674,12 +5396,35 @@ impl WorkbenchApp {
                     .text_size(13.5)
                     .text_color(color(palette.muted));
                 ui.spacer();
-                ui.text(format!("共 {} 行", total))
+                ui.text(change_label.as_str())
+                    .text_size(13.0)
+                    .text_color(color(palette.muted));
+                if ui
+                    .button("上一个修改点")
+                    .icon(IconName::ArrowUp)
+                    .outline()
+                    .small()
+                    .disabled(!can_prev)
+                    .clicked()
+                {
+                    change_step = Some(false);
+                }
+                if ui
+                    .button("下一个修改点")
+                    .icon(IconName::ArrowDown)
+                    .outline()
+                    .small()
+                    .disabled(!can_next)
+                    .clicked()
+                {
+                    change_step = Some(true);
+                }
+                ui.text(format!("共 {total} 行"))
                     .text_size(13.0)
                     .text_color(color(palette.dim));
             });
-            let mut matches = LineMatches::default();
-            if !shown.is_empty() {
+            let mut matches = DiffMatches::default();
+            if !document.rows.is_empty() {
                 ui.row().w_fill().gap(6.0).items_center().children(|ui| {
                     let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
                     let input = ui
@@ -5695,11 +5440,11 @@ impl WorkbenchApp {
                         ui.focus(&input);
                     }
                     let query_changed = input.changed();
-                    matches = LineMatches::new(&shown, &diff.search.query);
+                    matches = DiffMatches::new(&document, &diff.search.query);
                     let total_matches = matches.len();
                     diff.search.normalize(total_matches, query_changed);
                     if query_changed && let Some(first) = matches.get(0) {
-                        jump_line = Some(first.line);
+                        jump_line = Some(first.row);
                     }
                     let mut step = None;
                     if input.submitted() {
@@ -5744,7 +5489,7 @@ impl WorkbenchApp {
                     {
                         diff.search.current = next;
                         if let Some(m) = matches.get(next) {
-                            jump_line = Some(m.line);
+                            jump_line = Some(m.row);
                         }
                     }
                     if query_changed || step.is_some() {
@@ -5752,7 +5497,22 @@ impl WorkbenchApp {
                     }
                 });
             }
-            if shown.is_empty() {
+            if ui.shortcut_pressed(Shortcut::new(Key::Up).alt()) {
+                change_step = Some(false);
+            }
+            if ui.shortcut_pressed(Shortcut::new(Key::Down).alt()) {
+                change_step = Some(true);
+            }
+            if let Some(forward) = change_step
+                && let Some(next) = document.step_change(diff.selected_change, forward)
+            {
+                diff.selected_change = Some(next);
+                if let Some(row) = document.change_row(next) {
+                    jump_line = Some(row);
+                }
+                change_dirty = true;
+            }
+            if document.rows.is_empty() {
                 ui.container(
                     Style::column()
                         .w_fill()
@@ -5769,77 +5529,39 @@ impl WorkbenchApp {
                         .text_color(color(palette.muted));
                 });
             } else {
-                let shown_for = shown.clone();
-                let palette_rows = palette.clone();
+                let rows_for = Rc::clone(&document);
                 let matches_for = matches;
+                let palette_rows = palette.clone();
                 let current_index = diff.search.current;
+                let selected_change_row = diff.selected_change;
                 let list_resp = ui
                     .column()
                     .w_fill()
-                    .bg(color(palette.head_bg))
+                    .bg(color(palette.card_bg))
                     .border(1.0, color(palette.border))
                     .rounded(8.0)
                     .children(|ui| {
-                        ui.list(shown_for.len())
-                            .row_height(24.0)
-                            .h(440.0)
-                            .show(move |ui, row| {
-                                let line = &shown_for[row];
-                                let is_meta = line.starts_with("+++")
-                                    || line.starts_with("---")
-                                    || line.starts_with("Index:")
-                                    || line.starts_with("====")
-                                    || line.starts_with("Property changes");
-                                let (bg, fg) = if is_meta {
-                                    (palette_rows.head_bg, palette_rows.diff.meta_fg)
-                                } else if line.starts_with("@@") {
-                                    (palette_rows.head_bg, palette_rows.diff.hunk_fg)
-                                } else if line.starts_with('+') {
-                                    (palette_rows.diff.added_bg, palette_rows.diff.added_fg)
-                                } else if line.starts_with('-') {
-                                    (palette_rows.diff.deleted_bg, palette_rows.diff.deleted_fg)
-                                } else {
-                                    (palette_rows.head_bg, palette_rows.text)
-                                };
-                                let ranges = matches_for.line_entries(row);
-                                ui.row()
-                                    .w_fill()
-                                    .h(24.0)
-                                    .px(8.0)
-                                    .items_center()
-                                    .bg(color(bg))
-                                    .children(|ui| {
-                                        if ranges.is_empty() {
-                                            ui.text(line.as_str())
-                                                .mono()
-                                                .text_size(13.5)
-                                                .text_color(color(fg))
-                                                .truncate();
-                                        } else {
-                                            ui.rich_text::<()>(|t| {
-                                                for segment in
-                                                    line_segments(line, &ranges, current_index)
-                                                {
-                                                    let text = &line[segment.range];
-                                                    let run =
-                                                        t.text(text).mono().text_color(color(fg));
-                                                    if let Some(is_current) = segment.highlight {
-                                                        run.bg(if is_current {
-                                                            current_bg
-                                                        } else {
-                                                            match_bg
-                                                        });
-                                                    }
-                                                }
-                                            })
-                                            .w_fill()
-                                            .truncate()
-                                            .text_size(13.5);
-                                        }
-                                    });
-                            })
+                        draw_diff_column_header(ui, &palette_rows);
+                        ui.list(rows_for.rows.len()).row_height(24.0).h(440.0).show(
+                            move |ui, row_index| {
+                                let row = &rows_for.rows[row_index];
+                                draw_diff_row(
+                                    ui,
+                                    row_index,
+                                    row,
+                                    &matches_for,
+                                    current_index,
+                                    selected_change_row,
+                                    &palette_rows,
+                                    inline_bg,
+                                    match_bg,
+                                    current_bg,
+                                );
+                            },
+                        )
                     });
                 if let Some(row) = jump_line.take() {
+                    let row = row.min(document.rows.len().saturating_sub(1));
                     ui.scroll_to_row(&list_resp, row);
                 }
             }
@@ -5849,7 +5571,7 @@ impl WorkbenchApp {
                     .text_color(color(palette.tree.conflicted));
             }
             ui.row().w_fill().items_center().gap(8.0).children(|ui| {
-                ui.text("差异正文按文件段自动识别编码")
+                ui.text("只读双栏对比 · Alt+Up / Alt+Down 切换修改点")
                     .text_size(13.0)
                     .text_color(color(palette.dim));
                 ui.spacer();
@@ -5877,93 +5599,17 @@ impl WorkbenchApp {
             ui.request_repaint();
         } else {
             self.diff_view = Some(diff);
-            if copy || search_dirty {
+            if copy || search_dirty || change_dirty {
                 ui.request_repaint();
             }
         }
     }
 
-    fn draw_diff_ask_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(mut ask) = self.diff_ask.take() else {
-            return;
-        };
-        let key = "diff_ask";
-        if !ui.is_dialog_open(key) {
-            ui.open_dialog(key);
-        }
-        let mut choice: Option<&'static str> = None;
-        let mut cancel = false;
-        let _ = ui
-            .dialog(key)
-            .w(560.0)
-            .title("选择对比方式")
-            .children(|ui| {
-                ui.text("检测到已安装 meld，请选择本次对比方式：");
-                ui.checkbox(&mut ask.remember, "记住我的选择");
-                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
-                    if ui.button("取消").outline().clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("用内置窗口对比").outline().clicked() {
-                        choice = Some("builtin");
-                    }
-                    if ui.button("用 meld 对比").primary().clicked() {
-                        choice = Some("meld");
-                    }
-                });
-            });
-        let dismissed = ui.dialog_dismissed(key);
-        if cancel || dismissed {
-            ui.close_dialog(key);
-            self.status_text = "已取消对比".into();
-            ui.request_repaint();
-            return;
-        }
-        if let Some(chosen) = choice {
-            ui.close_dialog(key);
-            if ask.remember {
-                self.diff_mode = if chosen == "meld" {
-                    DiffMode::Meld
-                } else {
-                    DiffMode::Builtin
-                };
-                self.persist_diff_tool(self.diff_mode.key());
-            }
-            match &ask.action {
-                DiffAskAction::WorkCopy(path) => {
-                    let path = path.clone();
-                    if let Some(row) = self
-                        .changes
-                        .items()
-                        .iter()
-                        .position(|item| item.path == path)
-                    {
-                        self.start_workcopy_diff(row, Some(chosen));
-                    }
-                }
-                DiffAskAction::LogFile {
-                    file_url,
-                    rev,
-                    title,
-                } => {
-                    let (file_url, rev, title) = (file_url.clone(), rev.clone(), title.clone());
-                    self.start_log_file_diff(file_url, rev, title, chosen);
-                }
-            }
-            ui.request_repaint();
-        } else {
-            self.diff_ask = Some(ask);
-        }
-    }
-
     fn draw_log_dialog(&mut self, ui: &mut Ui<'_>) {
-        // 从提交历史打开对比时保留历史弹窗状态；对比窗口/选择对比方式显示期间暂不绘制，
+        // 从提交历史打开对比时保留历史弹窗状态；对比窗口/请求等待期间暂不绘制，
         // 关闭对比窗口后历史弹窗自动恢复，并保留原选中项。
-        let log_compare_pending = matches!(
-            self.pending,
-            Some(PendingKind::LogDiff { .. } | PendingKind::MeldPair { .. })
-        );
-        if self.diff_view.is_some() || self.diff_ask.is_some() || log_compare_pending {
+        let log_compare_pending = matches!(self.pending, Some(PendingKind::LogDiff { .. }));
+        if self.diff_view.is_some() || log_compare_pending {
             return;
         }
         let Some(mut log) = self.log_view.take() else {
@@ -5987,8 +5633,7 @@ impl WorkbenchApp {
         let mut revert_selected = false;
         let mut path_resp_map: BTreeMap<usize, Response> = BTreeMap::new();
         let mut path_ctx_new: Option<usize> = None;
-        let mut ctx_tool_override: Option<&'static str> = None;
-        let mut ctx_mode_pick: Option<DiffMode> = None;
+        let mut ctx_compare_file = false;
         let title = format!("提交历史 · {}", log.label);
         let source_url = log.wc_url.clone();
         let _ = ui.dialog(key).w(880.0).title(title).children(|ui| {
@@ -6196,7 +5841,7 @@ impl WorkbenchApp {
                 }
             });
             ui.text(
-                "双击版本对比上一版本；选中文件行双击或点“对比改动”按对比方式比较单文件；也可更新到该版本或撤销该版本改动",
+                "双击版本对比上一版本；选中文件行双击或点“对比改动”比较单文件；也可更新到该版本或撤销该版本改动",
             )
             .text_size(13.0)
             .text_color(color(palette.muted))
@@ -6216,55 +5861,27 @@ impl WorkbenchApp {
             self.log_ctx_path = Some(row);
             log.selected_path = Some(row);
         }
-        // 改动文件行右键菜单：可直接对比，或修改并记住全局对比方式。
+        // 改动文件行右键菜单：直接对比所选文件的该版本改动。
         if let Some(row) = self.log_ctx_path {
             if let Some(resp) = path_resp_map.get(&row).copied() {
-                let current_mode = self.diff_mode;
-                let menu = ui.context_menu(&resp).children(|ui| {
+                let _ = ui.context_menu(&resp).children(|ui| {
                     if ui
-                        .menu_item("用 meld 对比")
+                        .menu_item("对比改动")
                         .icon(IconName::ArrowLeftRight)
                         .clicked()
                     {
-                        ctx_tool_override = Some("meld");
+                        ctx_compare_file = true;
                     }
-                    if ui.menu_item("用内置窗口对比").icon(IconName::Eye).clicked() {
-                        ctx_tool_override = Some("builtin");
-                    }
-                    ui.menu_separator();
-                    let _ = ui.submenu("对比方式").children(|ui| {
-                        for (mode, label) in DiffMode::ALL {
-                            let item = ui.menu_item(label);
-                            let item = if current_mode == mode {
-                                item.icon(IconName::Check)
-                            } else {
-                                item
-                            };
-                            if item.clicked() {
-                                ctx_mode_pick = Some(mode);
-                            }
-                        }
-                    });
                 });
-                if ctx_mode_pick.is_none() && ctx_tool_override.is_none() {
-                    let _ = menu;
-                }
             } else {
                 self.log_ctx_path = None;
             }
         }
-        if let Some(mode) = ctx_mode_pick {
-            self.apply_diff_mode(mode);
-            self.log_ctx_path = None;
-            self.log_view = Some(log);
-            ui.request_repaint();
-            return;
-        }
-        if let Some(tool) = ctx_tool_override {
+        if ctx_compare_file {
             self.log_ctx_path = None;
             let log_snapshot = log.clone();
             self.log_view = Some(log);
-            self.compare_log_selected(&log_snapshot, true, Some(tool));
+            self.compare_log_selected(&log_snapshot, true);
             ui.request_repaint();
             return;
         }
@@ -6324,7 +5941,7 @@ impl WorkbenchApp {
             self.log_ctx_path = None;
             let log_snapshot = log.clone();
             self.log_view = Some(log);
-            self.compare_log_selected(&log_snapshot, true, None);
+            self.compare_log_selected(&log_snapshot, true);
             ui.request_repaint();
             return;
         }
@@ -7482,7 +7099,6 @@ impl WorkbenchApp {
             || self.cat.is_some()
             || self.log_view.is_some()
             || self.diff_view.is_some()
-            || self.diff_ask.is_some()
             || self.credentials.is_some()
             || self.update_to_rev.is_some()
             || self.cleanup_dialog.is_some()
@@ -7596,6 +7212,314 @@ impl WorkbenchApp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffSpan {
+    range: Range<usize>,
+    inline: bool,
+    search: Option<bool>,
+}
+
+fn push_span_bounds(bounds: &mut Vec<usize>, text: &str, range: &Range<usize>) {
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len());
+    if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+        bounds.push(start);
+        bounds.push(end);
+    }
+}
+
+fn diff_cell_spans(
+    text: &str,
+    inline: &[Range<usize>],
+    entries: &[(usize, Range<usize>)],
+    current: usize,
+) -> Vec<DiffSpan> {
+    let mut bounds = vec![0, text.len()];
+    for range in inline {
+        push_span_bounds(&mut bounds, text, range);
+    }
+    for (_, range) in entries {
+        push_span_bounds(&mut bounds, text, range);
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut spans: Vec<DiffSpan> = Vec::new();
+    for pair in bounds.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let inline_hit = inline
+            .iter()
+            .any(|range| range.start <= start && end <= range.end);
+        let search_hit = entries
+            .iter()
+            .find(|(_, range)| range.start <= start && end <= range.end)
+            .map(|(index, _)| *index == current);
+        if let Some(last) = spans.last_mut()
+            && last.range.end == start
+            && last.inline == inline_hit
+            && last.search == search_hit
+        {
+            last.range.end = end;
+            continue;
+        }
+        spans.push(DiffSpan {
+            range: start..end,
+            inline: inline_hit,
+            search: search_hit,
+        });
+    }
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_diff_text(
+    ui: &mut Ui<'_>,
+    text: &str,
+    inline: &[Range<usize>],
+    entries: &[(usize, Range<usize>)],
+    current_match: usize,
+    fg: Rgb,
+    inline_bg: Color,
+    match_bg: Color,
+    current_bg: Color,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if inline.is_empty() && entries.is_empty() {
+        ui.text(text)
+            .mono()
+            .text_size(13.5)
+            .text_color(color(fg))
+            .truncate()
+            .w_fill();
+        return;
+    }
+    let spans = diff_cell_spans(text, inline, entries, current_match);
+    ui.rich_text::<()>(|t| {
+        for span in &spans {
+            let run = t
+                .text(&text[span.range.clone()])
+                .mono()
+                .text_color(color(fg));
+            if let Some(is_current) = span.search {
+                run.bg(if is_current { current_bg } else { match_bg });
+            } else if span.inline {
+                run.bg(inline_bg);
+            }
+        }
+    })
+    .w_fill()
+    .truncate()
+    .text_size(13.5);
+}
+
+fn diff_cell_colors(
+    kind: DiffRowKind,
+    left: bool,
+    present: bool,
+    palette: &Palette,
+) -> (Rgb, Rgb, Rgb) {
+    let base = (palette.card_bg, palette.text, palette.dim);
+    if !present {
+        return base;
+    }
+    match kind {
+        DiffRowKind::Deleted if left => (
+            palette.diff.deleted_bg,
+            palette.diff.deleted_fg,
+            palette.diff.deleted_fg,
+        ),
+        DiffRowKind::Added if !left => (
+            palette.diff.added_bg,
+            palette.diff.added_fg,
+            palette.diff.added_fg,
+        ),
+        DiffRowKind::Modified => (palette.tree_bg.modified, palette.text, palette.muted),
+        _ => base,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_diff_cell(
+    ui: &mut Ui<'_>,
+    row_index: usize,
+    cell: Option<&DiffCell>,
+    requested: DiffMatchCell,
+    matches: &DiffMatches,
+    current_match: usize,
+    bg: Rgb,
+    fg: Rgb,
+    line_fg: Rgb,
+    inline_bg: Color,
+    match_bg: Color,
+    current_bg: Color,
+) {
+    ui.row()
+        .w(Sizing::FILL)
+        .h(24.0)
+        .items_center()
+        .gap(6.0)
+        .px(4.0)
+        .bg(color(bg))
+        .children(|ui| {
+            ui.container(Style::row().w(40.0).h(24.0).justify_end().items_center())
+                .children(|ui| {
+                    if let Some(line_no) = cell.and_then(|cell| cell.line_no) {
+                        ui.text(line_no.to_string())
+                            .mono()
+                            .text_size(12.0)
+                            .text_color(color(line_fg));
+                    }
+                });
+            if let Some(cell) = cell {
+                let entries = matches.cell_entries(row_index, requested);
+                draw_diff_text(
+                    ui,
+                    &cell.text,
+                    &cell.inline,
+                    &entries,
+                    current_match,
+                    fg,
+                    inline_bg,
+                    match_bg,
+                    current_bg,
+                );
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_diff_row(
+    ui: &mut Ui<'_>,
+    row_index: usize,
+    row: &DiffRow,
+    matches: &DiffMatches,
+    current_match: usize,
+    selected_change: Option<usize>,
+    palette: &Palette,
+    inline_bg: Color,
+    match_bg: Color,
+    current_bg: Color,
+) {
+    if row.is_full_width() {
+        let (bg, fg) = match row.kind {
+            DiffRowKind::FileHeader => (palette.head_bg, palette.diff.meta_fg),
+            DiffRowKind::HunkHeader => (palette.head_bg, palette.diff.hunk_fg),
+            DiffRowKind::Note => (palette.head_bg, palette.muted),
+            _ => (palette.head_bg, palette.text),
+        };
+        let text = row.note.as_deref().unwrap_or("");
+        let entries = matches.cell_entries(row_index, DiffMatchCell::Full);
+        ui.row()
+            .w_fill()
+            .h(24.0)
+            .items_center()
+            .px(8.0)
+            .bg(color(bg))
+            .children(|ui| {
+                draw_diff_text(
+                    ui,
+                    text,
+                    &[],
+                    &entries,
+                    current_match,
+                    fg,
+                    inline_bg,
+                    match_bg,
+                    current_bg,
+                );
+            });
+        return;
+    }
+
+    let is_current_change = row.change.is_some() && row.change == selected_change;
+    let indicator_bg = match row.change {
+        Some(_) if is_current_change => Some(color(palette.accent)),
+        Some(_) => Some(color(palette.accent).alpha(0.28)),
+        None => None,
+    };
+    ui.row().w_fill().h(24.0).children(|ui| {
+        let mut indicator = Style::row().w(4.0).h(24.0);
+        if let Some(bg) = indicator_bg {
+            indicator = indicator.bg(bg);
+        }
+        ui.container(indicator).children(|_| {});
+        let (left_bg, left_fg, left_line_fg) =
+            diff_cell_colors(row.kind, true, row.left.is_some(), palette);
+        draw_diff_cell(
+            ui,
+            row_index,
+            row.left.as_ref(),
+            DiffMatchCell::Left,
+            matches,
+            current_match,
+            left_bg,
+            left_fg,
+            left_line_fg,
+            inline_bg,
+            match_bg,
+            current_bg,
+        );
+        ui.container(Style::row().w(1.0).h(24.0).bg(color(palette.border)))
+            .children(|_| {});
+        let (right_bg, right_fg, right_line_fg) =
+            diff_cell_colors(row.kind, false, row.right.is_some(), palette);
+        draw_diff_cell(
+            ui,
+            row_index,
+            row.right.as_ref(),
+            DiffMatchCell::Right,
+            matches,
+            current_match,
+            right_bg,
+            right_fg,
+            right_line_fg,
+            inline_bg,
+            match_bg,
+            current_bg,
+        );
+    });
+}
+
+fn draw_diff_column_header(ui: &mut Ui<'_>, palette: &Palette) {
+    ui.row()
+        .w_fill()
+        .h(24.0)
+        .items_center()
+        .bg(color(palette.head_bg))
+        .children(|ui| {
+            ui.container(Style::row().w(4.0).h(24.0)).children(|_| {});
+            for label in ["旧版（左侧）", "新版（右侧）"] {
+                if label.starts_with('新') {
+                    ui.container(Style::row().w(1.0).h(24.0).bg(color(palette.border)))
+                        .children(|_| {});
+                }
+                ui.row()
+                    .w(Sizing::FILL)
+                    .h(24.0)
+                    .items_center()
+                    .gap(6.0)
+                    .px(4.0)
+                    .children(|ui| {
+                        ui.text("#")
+                            .mono()
+                            .text_size(12.0)
+                            .text_color(color(palette.dim))
+                            .w(40.0)
+                            .text_align(Align::End);
+                        ui.text(label)
+                            .text_size(12.0)
+                            .text_color(color(palette.muted))
+                            .w_fill()
+                            .truncate();
+                    });
+            }
+        });
+}
+
 impl App for WorkbenchApp {
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if !self.first_update_seen {
@@ -7640,7 +7564,6 @@ impl App for WorkbenchApp {
             || self.cat.is_some()
             || self.log_view.is_some()
             || self.diff_view.is_some()
-            || self.diff_ask.is_some()
             || self.credentials.is_some()
             || self.update_to_rev.is_some()
             || self.cleanup_dialog.is_some()
@@ -7694,7 +7617,6 @@ impl App for WorkbenchApp {
                 self.draw_ask_dialog(ui);
                 self.draw_checkout_dialog(ui, &palette);
                 self.draw_cat_dialog(ui);
-                self.draw_diff_ask_dialog(ui);
                 self.draw_log_dialog(ui);
                 self.draw_diff_dialog(ui);
                 self.draw_credentials_dialog(ui, &palette);
@@ -7748,57 +7670,6 @@ pub fn options(theme: Theme) -> Options {
         .mono_font(cpui::FontSpec::Name("DejaVu Sans Mono".into()))
         .mono_font(cpui::FontSpec::Name("Noto Sans Mono".into()))
         .mono_font(cpui::FontSpec::Name("Liberation Mono".into()))
-}
-
-/// meld 显示用简短文件名（只取路径最后一段，避免整条路径/长标题占满窗口）。
-fn meld_file_name(path: &str) -> String {
-    let base = path
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|part| !part.is_empty())
-        .unwrap_or(path);
-    let decoded = decode_svn_url(base);
-    if decoded.is_empty() {
-        path.to_owned()
-    } else {
-        decoded
-    }
-}
-
-/// 临时对比文件的安全短文件名：只保留文件名本体并限制长度。
-fn temp_file_basename(name: &str) -> String {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|part| !part.is_empty())
-        .unwrap_or("file");
-    let safe = svnwb_core::urlutil::safe_filename(base);
-    if safe.chars().count() > 48 {
-        safe.chars().take(48).collect()
-    } else {
-        safe
-    }
-}
-
-/// 构造带左右标签的 meld 文件对比命令，明确标出旧版/新版。
-fn meld_command(
-    left: &std::path::Path,
-    right: &std::path::Path,
-    left_label: &str,
-    right_label: &str,
-) -> std::process::Command {
-    let mut command = std::process::Command::new("meld");
-    command
-        .arg("--label")
-        .arg(left_label)
-        .arg("--label")
-        .arg(right_label)
-        .arg(left)
-        .arg(right)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command
 }
 
 /// 内嵌窗口/任务栏图标（128×128 PNG，同一套图标也用于桌面文件与打包产物）。
@@ -7956,36 +7827,21 @@ mod tests {
     }
 
     #[test]
-    fn meld_labels_identify_old_and_new_and_temp_name_is_short() {
-        let args: Vec<String> = meld_command(
-            std::path::Path::new("/tmp/old-a.txt"),
-            std::path::Path::new("/tmp/new-a.txt"),
-            "旧版（BASE）· a.txt",
-            "新版（本地）· a.txt",
-        )
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    #[allow(clippy::single_range_in_vec_init)]
+    fn diff_cell_spans_merge_inline_and_search_highlights() {
+        let spans = diff_cell_spans("abcdef", &[1..4], &[(0, 3..5), (1, 4..6)], 1);
         assert_eq!(
-            args,
+            spans
+                .iter()
+                .map(|span| (span.range.clone(), span.inline, span.search))
+                .collect::<Vec<_>>(),
             vec![
-                "--label",
-                "旧版（BASE）· a.txt",
-                "--label",
-                "新版（本地）· a.txt",
-                "/tmp/old-a.txt",
-                "/tmp/new-a.txt",
+                (0..1, false, None),
+                (1..3, true, None),
+                (3..4, true, Some(false)),
+                (4..5, false, Some(false)),
+                (5..6, false, Some(true)),
             ]
         );
-        assert_eq!(temp_file_basename("crates/svnwb-app/src/app.rs"), "app.rs");
-        let long = format!("{}.txt", "非常长的文件名".repeat(20));
-        assert!(temp_file_basename(&long).chars().count() <= 48);
-    }
-
-    #[test]
-    fn diff_mode_labels_are_chinese() {
-        assert_eq!(DiffMode::Ask.label(), "每次询问");
-        assert_eq!(DiffMode::Meld.label(), "meld");
-        assert_eq!(DiffMode::Builtin.label(), "内置窗口");
     }
 }

@@ -35,11 +35,10 @@
 
 - 提交历史弹窗：`svn log --xml -v -l N -r HEAD:1`（条数可改 1..2000、刷新），版本列表（修订/作者/时间/说明首行，最新在前）、完整提交说明与改动文件列表；入口覆盖工作副本页「显示日志」、改动列表右键「查看提交历史」和仓库浏览器右键「查看提交记录」（含右侧空白区域菜单）。
 - 从提交历史打开整版本/单文件对比后，关闭对比窗口会自动恢复提交历史弹窗，并保留原来的版本与文件选中状态。
-- 提交历史「改动文件」行右键菜单：可直接选择「用 meld 对比」或「用内置窗口对比」，并可通过「对比方式」子菜单修改全局对比方式（每次询问 / 总是用 meld / 总是用内置窗口）；修改会立即写回配置，即使之前勾选过「记住我的选择」也可以随时更改。
-- 内置差异视图：新增/删除行数与变更块统计、虚拟化等宽彩色差异行（`+` 绿 / `-` 红 / `@@` 蓝）、2 万行截断提示、搜索与匹配高亮/按行循环定位、复制全部、Esc/关闭。
-- 整版本对比（`svn diff --internal-diff -c N`，始终内置）与单文件对比（按仓库地址对比，避免本地节点缺失报错）。
-- meld 对比：`svn cat -r N-1@N-1` / `-r N@N` 导出两版原始内容到临时文件（缺失侧写空文件），后台启动 meld；改动列表新增/未版本控制文件走内置 `+` 行差异或「左空文件」meld；对比方式 `ask` / `meld` / `builtin` 与「记住我的选择」持久化。
-- meld 窗口通过 `--label` 明确标注左右两侧：历史对比为「旧版 rN-1 · 文件名」对「新版 rN · 文件名」；工作副本为「旧版（BASE）/旧版（空）」对「新版（本地）/新版（本地缺失）」。临时对比文件名只保留文件短名（最长 48 字符），不再拼接整条路径或长标题。
+- 提交历史「改动文件」行右键菜单提供「对比改动」，直接比较该文件在所选版本的改动；关闭对比窗口后自动恢复提交历史弹窗并保留文件选中状态。
+- 内置只读双栏差异视图：左右对照、各自独立行号、删除/新增/修改行及行内差异高亮；修改点计数与上一个/下一个跳转（首尾禁用、不循环，也可用 `Alt+Up` / `Alt+Down`）、2 万行截断提示、搜索与匹配高亮/按行循环定位、复制全部、Esc/关闭。
+- 整版本对比（`svn diff --internal-diff -c N`）与单文件对比（按仓库地址对比，避免本地节点缺失报错）；改动列表双击或右键「对比改动」打开工作副本差异。
+- 新增/未版本控制文件直接读取本地内容合成新增文件双栏差异；二进制文件只显示提示行。差异对比完全内置，不依赖外部 `meld`，也不再有对比方式配置。
 
 ### TortoiseSVN 风格工作流
 
@@ -66,7 +65,7 @@
 - 四套内置主题：**晴昼**（默认浅色）、**宣纸**（暖色浅色）、**夜航**（默认暗色）、**远山**（柔和暗色）；支持 `~/.config/SVNWorkBench/themes/*.json` 自定义主题，运行时即时切换且不丢失输入、选区与勾选状态。
 - 顶栏（品牌标识、仓库摘要 pill、刷新、命令面板、主题、账号管理、更多操作）＋左侧圆角侧栏卡片（仓库信息、导航、快速操作、证书信任）＋主内容圆角卡片；提交说明与提交按钮整合为底部输入条。
 - 线性图标体系统一覆盖文件类型、SVN 状态、主题明暗与操作按钮；`Ctrl+K` 命令面板可筛选并执行页面导航、刷新/更新、历史、工作流、凭据管理与主题切换等命令。
-- 弹窗按内容分级加宽（差异对比 920、查看内容/提交历史 880、检出/凭据 780 等），正文 15px / 小号 13px / 标题 18px，控件与列表行高同步放大，支持四套主题与窗口宽度自适应。
+- 弹窗按内容分级加宽（差异对比 1080、查看内容/提交历史 880、检出/凭据 780 等），正文 15px / 小号 13px / 标题 18px，控件与列表行高同步放大，支持四套主题与窗口宽度自适应。
 - 运行日志仅保留内存事件面板，不写入任何日志文件；执行 SVN 命令时自动展开、任务链完成后自动折叠，手动展开则保持展开；手动开合后以用户操作为准。
 - 后台任务通过线程事件通道驱动，保持单任务执行并支持取消；统一使用 `--non-interactive`、证书/凭据装饰，并在日志中对密码打码。
 
@@ -88,7 +87,7 @@
 
 ## 运行
 
-环境要求：Linux x86_64 或 ARM64（amd64 / arm64）、glibc ≥ 2.23、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行，仓库集合根网页索引需要 `curl`，`meld` 与 `zenity` / `kdialog` 为可选图形工具（测试还需 `svnadmin`）。
+环境要求：Linux x86_64 或 ARM64（amd64 / arm64）、glibc ≥ 2.23、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行，仓库集合根网页索引需要 `curl`，`zenity` / `kdialog` 为可选的目录选择对话框（测试还需 `svnadmin`）。
 
 ```bash
 cargo run -p svnwb --bin svnworkbench
@@ -111,9 +110,9 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 ./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-<arch>.AppImage
 ```
 
-- `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `meld` 与 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
+- `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
 - 打包脚本同时把右键菜单脚本复制到 `dist/right-menu/`（与 `.deb` / AppImage 同目录）；AppImage 用户可把 AppImage 路径作为脚本第一个参数传入。
-- AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc、Subversion 或 meld，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
+- AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc 或 Subversion，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
 - 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench_0.9.9-1_amd64.deb`、`dist/SVNWorkBench-0.9.9-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench_0.9.9-1_arm64.deb`、`dist/SVNWorkBench-0.9.9-aarch64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
@@ -135,7 +134,7 @@ Release 资产：
 - `svnworkbench-right-menu-<version>.tar.gz`（完整 `right-menu/` 脚本树）
 - `SHA256SUMS`
 
-说明：同一份 amd64 / arm64 产物以 glibc 2.23 为下限构建，可直接用于 Kylin V10（glibc 2.23、libxcb 1.11）与 UOS 20（glibc 2.28、libxcb 1.13）；目标机仍需外部 `svn`、`curl` 与可选 `meld` / `zenity` / `kdialog`。
+说明：同一份 amd64 / arm64 产物以 glibc 2.23 为下限构建，可直接用于 Kylin V10（glibc 2.23、libxcb 1.11）与 UOS 20（glibc 2.28、libxcb 1.13）；目标机仍需外部 `svn`、`curl` 与可选 `zenity` / `kdialog`。
 
 ## 配置与自定义主题
 
@@ -147,7 +146,6 @@ Release 资产：
   "dst": "",
   "excludes": [],
   "trust_server_cert": false,
-  "diff_tool": "ask",
   "theme": "晴昼",
   "recent_repo_urls": [],
   "recent_wc_paths": [],

@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use svnwb_core::diff_view::{DiffDocument, DiffRowKind};
+
 /// 搜索框文本与当前匹配下标。
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
@@ -79,6 +81,134 @@ impl LineMatches {
                 indices
                     .iter()
                     .filter_map(|&index| self.matches.get(index).map(|m| (index, m.range.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// 双栏差异搜索中的匹配位置：全宽行、左栏、右栏或左右同文（上下文行合并计数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffMatchCell {
+    Full,
+    Left,
+    Right,
+    Both,
+}
+
+/// 双栏差异中的一处匹配：差异行下标、所在单元格与行内字节范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffMatch {
+    pub row: usize,
+    pub cell: DiffMatchCell,
+    pub range: Range<usize>,
+}
+
+/// 双栏差异的匹配结果，按行分组供虚拟列表只取可见行的高亮区间。
+///
+/// 上下文行左右文本相同，只计一个匹配（同时用于左右两栏高亮）；修改行的左右单元格
+/// 独立匹配；全宽行按原文本匹配。这样双栏展示不会把同一上下文内容重复计数。
+#[derive(Debug, Clone, Default)]
+pub struct DiffMatches {
+    matches: Vec<DiffMatch>,
+    by_row: BTreeMap<usize, Vec<usize>>,
+}
+
+impl DiffMatches {
+    pub fn new(doc: &DiffDocument, query: &str) -> Self {
+        if query.is_empty() {
+            return Self::default();
+        }
+        let needle = ascii_lower(query);
+        let mut matches = Vec::new();
+        let mut by_row: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+        let mut push_text = |row: usize, text: &str, cell: DiffMatchCell| {
+            let lower = ascii_lower(text);
+            for (start, found) in lower.match_indices(&needle) {
+                let index = matches.len();
+                matches.push(DiffMatch {
+                    row,
+                    cell,
+                    range: start..start + found.len(),
+                });
+                by_row.entry(row).or_default().push(index);
+            }
+        };
+
+        for (row_index, row) in doc.rows.iter().enumerate() {
+            match row.kind {
+                DiffRowKind::FileHeader | DiffRowKind::HunkHeader | DiffRowKind::Note => {
+                    if let Some(note) = &row.note {
+                        push_text(row_index, note, DiffMatchCell::Full);
+                    }
+                }
+                DiffRowKind::Context => match (&row.left, &row.right) {
+                    (Some(left), Some(right)) if left.text == right.text => {
+                        push_text(row_index, &left.text, DiffMatchCell::Both);
+                    }
+                    (Some(left), _) => push_text(row_index, &left.text, DiffMatchCell::Left),
+                    (None, Some(right)) => push_text(row_index, &right.text, DiffMatchCell::Right),
+                    (None, None) => {}
+                },
+                DiffRowKind::Deleted => {
+                    if let Some(left) = &row.left {
+                        push_text(row_index, &left.text, DiffMatchCell::Left);
+                    }
+                }
+                DiffRowKind::Added => {
+                    if let Some(right) = &row.right {
+                        push_text(row_index, &right.text, DiffMatchCell::Right);
+                    }
+                }
+                DiffRowKind::Modified => {
+                    if let Some(left) = &row.left {
+                        push_text(row_index, &left.text, DiffMatchCell::Left);
+                    }
+                    if let Some(right) = &row.right {
+                        push_text(row_index, &right.text, DiffMatchCell::Right);
+                    }
+                }
+            }
+        }
+        Self { matches, by_row }
+    }
+
+    pub fn len(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.matches.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&DiffMatch> {
+        self.matches.get(index)
+    }
+
+    /// 某行某一单元格的匹配（全局匹配下标 + 行内范围）。
+    ///
+    /// `requested` 传 `Full` / `Left` / `Right`；上下文行的 `Both` 匹配会同时出现在左右栏。
+    pub fn cell_entries(&self, row: usize, requested: DiffMatchCell) -> Vec<(usize, Range<usize>)> {
+        self.by_row
+            .get(&row)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&index| {
+                        let m = self.matches.get(index)?;
+                        let applies = match requested {
+                            DiffMatchCell::Full => m.cell == DiffMatchCell::Full,
+                            DiffMatchCell::Left => {
+                                matches!(m.cell, DiffMatchCell::Left | DiffMatchCell::Both)
+                            }
+                            DiffMatchCell::Right => {
+                                matches!(m.cell, DiffMatchCell::Right | DiffMatchCell::Both)
+                            }
+                            DiffMatchCell::Both => m.cell == DiffMatchCell::Both,
+                        };
+                        applies.then(|| (index, m.range.clone()))
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -294,5 +424,45 @@ mod tests {
                 },
             ]
         );
+    }
+    #[test]
+    fn diff_search_dedupes_context_but_not_modified_or_full_rows() {
+        let doc = DiffDocument::parse(
+            &[
+                "Index: a.txt",
+                "===================================================================",
+                "@@ -1,3 +1,4 @@",
+                " line1",
+                "-line2",
+                "+changed line2",
+                "+line3",
+                " tail",
+            ]
+            .map(str::to_owned),
+        );
+        let matches = DiffMatches::new(&doc, "LINE");
+        // 上下文 line1 合并计 1；修改行左右各 1；新增行 1；tail 无匹配。
+        assert_eq!(matches.len(), 4);
+        // 行 0 Index 命中全宽行；行 3 上下文 line1；行 4 修改行；行 5 新增行。
+        let context_left = matches.cell_entries(3, DiffMatchCell::Left);
+        let context_right = matches.cell_entries(3, DiffMatchCell::Right);
+        assert_eq!(context_left.len(), 1);
+        assert_eq!(context_left, context_right, "上下文左右栏共用同一匹配");
+        assert!(matches.cell_entries(3, DiffMatchCell::Full).is_empty());
+
+        let modified_left = matches.cell_entries(4, DiffMatchCell::Left);
+        let modified_right = matches.cell_entries(4, DiffMatchCell::Right);
+        assert_eq!(modified_left.len(), 1);
+        assert_eq!(modified_right.len(), 1);
+        assert_ne!(modified_left[0].0, modified_right[0].0);
+        assert_eq!(&"line2"[modified_left[0].1.clone()], "line");
+        assert_eq!(&"changed line2"[modified_right[0].1.clone()], "line");
+
+        let full_matches = DiffMatches::new(&doc, "Index");
+        let full = full_matches.cell_entries(0, DiffMatchCell::Full);
+        assert_eq!(full.len(), 1);
+        assert_eq!(&"Index: a.txt"[full[0].1.clone()], "Index");
+        assert!(full_matches.cell_entries(0, DiffMatchCell::Left).is_empty());
+        assert!(DiffMatches::new(&doc, "").is_empty());
     }
 }

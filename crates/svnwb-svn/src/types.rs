@@ -82,10 +82,6 @@ pub enum TaskResult {
     },
     List(Vec<ListEntry>),
     Exported(PathBuf),
-    Pair {
-        left: PathBuf,
-        right: PathBuf,
-    },
 }
 
 /// 错误分类。

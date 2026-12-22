@@ -123,7 +123,7 @@ pub enum SvnOp {
     },
     /// `svn diff --internal-diff [path]`，原始字节按实际编码解码。
     Diff { wc: PathBuf, path: Option<String> },
-    /// `svn cat -r BASE <path>` 写入 `out`（二进制保真）。
+    /// `svn cat -r BASE <path>` 写入 `out`（“查看内容”用，二进制保真）。
     Cat {
         wc: PathBuf,
         path: String,
@@ -149,13 +149,6 @@ pub enum SvnOp {
     },
     /// 某个提交版本与上一版本（`-c N`）的差异，供提交历史版本对比。
     LogDiff { rev: String, target: LogDiffTarget },
-    /// 把 rN-1 与 rN 两版原始内容导出到 left/right（meld 左右对比用；缺失侧写空文件）。
-    MeldPair {
-        url: String,
-        rev: String,
-        left: PathBuf,
-        right: PathBuf,
-    },
     /// `svn update -r <rev> --depth <depth>`（更新到指定版本）。
     UpdateToRevision {
         wc: PathBuf,
@@ -215,7 +208,6 @@ impl SvnOp {
             Self::Export { .. } => "export",
             Self::Download { .. } => "download",
             Self::LogDiff { .. } => "logdiff",
-            Self::MeldPair { .. } => "catpair",
             Self::UpdateToRevision { .. } => "updaterev",
             Self::Cleanup { .. } => "cleanup",
             Self::Resolve { .. } => "resolve",
@@ -237,13 +229,12 @@ impl SvnOp {
             Self::Delete { .. } => "删除",
             Self::Commit { .. } => "提交",
             Self::Diff { .. } => "生成差异",
-            Self::Cat { .. } => "准备对比",
+            Self::Cat { .. } => "读取内容",
             Self::Log { .. } => "读取提交历史",
             Self::List { .. } => "读取目录",
             Self::Export { .. } => "导出",
             Self::Download { .. } => "下载",
             Self::LogDiff { .. } => "生成版本差异",
-            Self::MeldPair { .. } => "准备两版内容",
             Self::UpdateToRevision { .. } => "更新到版本",
             Self::Cleanup { .. } => "清理工作副本",
             Self::Resolve { .. } => "解决冲突",
@@ -313,7 +304,6 @@ impl SvnOp {
                 LogDiffTarget::Whole { .. } => "run".to_owned(),
                 LogDiffTarget::File(url) => non_empty(from_url(url)),
             },
-            Self::MeldPair { url, .. } => non_empty(from_url(url)),
             Self::BranchTag { to, from, .. } => {
                 non_empty(from_url(if to.trim().is_empty() { from } else { to }))
             }
@@ -363,10 +353,10 @@ impl SvnOp {
             Self::Cat { wc, path, out } => {
                 check_wc(wc)?;
                 if path.trim().is_empty() {
-                    return Err("请选择要对比的条目".to_owned());
+                    return Err("请选择要查看的条目".to_owned());
                 }
                 if out.as_os_str().is_empty() {
-                    return Err("缺少对比基线的输出路径".to_owned());
+                    return Err("缺少内容输出路径".to_owned());
                 }
             }
             Self::Log { source, .. } => match source {
@@ -414,19 +404,6 @@ impl SvnOp {
                     }
                     LogDiffTarget::Whole { wc: Some(wc), .. } => check_wc(wc)?,
                     _ => {}
-                }
-            }
-            Self::MeldPair {
-                url,
-                rev,
-                left,
-                right,
-            } => {
-                if url.trim().is_empty() || rev.trim().is_empty() {
-                    return Err("缺少版本或地址".to_owned());
-                }
-                if left.as_os_str().is_empty() || right.as_os_str().is_empty() {
-                    return Err("缺少临时输出路径".to_owned());
                 }
             }
             Self::UpdateToRevision { wc, rev, .. } => {
@@ -499,10 +476,7 @@ impl SvnOp {
                 args.extend(paths.iter().cloned());
                 args
             }
-            Self::Revert { .. }
-            | Self::Download { .. }
-            | Self::LogDiff { .. }
-            | Self::MeldPair { .. } => Vec::new(),
+            Self::Revert { .. } | Self::Download { .. } | Self::LogDiff { .. } => Vec::new(),
             Self::UpdateToRevision { rev, depth, .. } => s(&[
                 "update",
                 "--accept",
@@ -597,7 +571,6 @@ impl SvnOp {
             | Self::Export { .. }
             | Self::Download { .. }
             | Self::LogDiff { .. }
-            | Self::MeldPair { .. }
             | Self::BranchTag { .. } => None,
             Self::Status { wc }
             | Self::Update { wc }

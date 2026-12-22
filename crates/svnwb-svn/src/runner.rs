@@ -727,24 +727,6 @@ impl Runner {
         }
     }
 
-    fn cat_to_rev(&mut self, url: &str, rev: &str, out: &Path) -> Result<(), TaskError> {
-        let tag = format!("{url}@{rev}");
-        let args = vec!["cat".to_owned(), "-r".to_owned(), rev.to_owned(), tag];
-        match self.run_command(&args, None, Sink::File(out)) {
-            Ok(_) => Ok(()),
-            Err(err) if err.is_cancelled() => Err(err),
-            Err(err) if err.message.contains("160013") || err.message.contains("E200009") => {
-                // 该版本不存在此路径（本版本新增/删除）：写空文件让左右对比继续。
-                let _ = fs::write(out, b"");
-                Ok(())
-            }
-            Err(err) => {
-                let _ = fs::remove_file(out);
-                Err(err)
-            }
-        }
-    }
-
     fn execute(&mut self, op: &SvnOp) -> Result<TaskResult, TaskError> {
         match op {
             SvnOp::Info { target: _ } => {
@@ -838,7 +820,7 @@ impl Runner {
                 Ok(TaskResult::Diff { lines, stats })
             }
             SvnOp::Cat { wc, path, out } => {
-                self.log(LogKind::Phase, format!("导出对比基线: {path}"));
+                self.log(LogKind::Phase, format!("读取文件内容: {path}"));
                 let args = op.base_args();
                 let result = self.run_command(&args, Some(wc), Sink::File(out));
                 if result.is_err() {
@@ -948,27 +930,6 @@ impl Runner {
                 let lines = decode_diff_output(&out.raw);
                 let stats = diff_stats(&lines);
                 Ok(TaskResult::Diff { lines, stats })
-            }
-            SvnOp::MeldPair {
-                url,
-                rev,
-                left,
-                right,
-            } => {
-                let prev = rev
-                    .parse::<u64>()
-                    .map(|n| n.saturating_sub(1).to_string())
-                    .unwrap_or_else(|_| "0".to_owned());
-                self.log(
-                    LogKind::Phase,
-                    format!("生成两版内容: r{prev} -> r{rev}  {url}"),
-                );
-                self.cat_to_rev(url, &prev, left)?;
-                self.cat_to_rev(url, rev, right)?;
-                Ok(TaskResult::Pair {
-                    left: left.clone(),
-                    right: right.clone(),
-                })
             }
             SvnOp::Download {
                 url,

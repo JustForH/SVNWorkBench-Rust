@@ -724,7 +724,7 @@ fn download_does_layered_set_depth_excludes_restores_and_rejects_conflicts() {
 }
 
 #[test]
-fn log_diff_and_meld_pair_diff_a_commit_against_its_parent() {
+fn log_diff_diffs_a_commit_against_its_parent() {
     let Some(mut fx) = setup_fixture("logdiff") else {
         return;
     };
@@ -773,44 +773,6 @@ fn log_diff_and_meld_pair_diff_a_commit_against_its_parent() {
         }
         other => panic!("unexpected: {other:?}"),
     }
-    // meld 两版原始内容：left = r1，right = r2
-    let left = fx._tmp.path().join("left.txt");
-    let right = fx._tmp.path().join("right.txt");
-    let (result, _) = expect_ok(
-        &mut fx.hub,
-        SvnOp::MeldPair {
-            url: file_url.clone(),
-            rev: "2".into(),
-            left: left.clone(),
-            right: right.clone(),
-        },
-    );
-    assert_eq!(
-        result,
-        TaskResult::Pair {
-            left: left.clone(),
-            right: right.clone()
-        }
-    );
-    assert_eq!(fs::read_to_string(&left).unwrap(), "line1\n");
-    assert_eq!(fs::read_to_string(&right).unwrap(), "line1\nv2\n");
-
-    // 本版本新增文件：上一版侧写空文件
-    let new_url = format!("{}/new.txt", fx.url);
-    let new_left = fx._tmp.path().join("new-left.txt");
-    let new_right = fx._tmp.path().join("new-right.txt");
-    let (result, _) = expect_ok(
-        &mut fx.hub,
-        SvnOp::MeldPair {
-            url: new_url,
-            rev: "2".into(),
-            left: new_left.clone(),
-            right: new_right.clone(),
-        },
-    );
-    assert!(matches!(result, TaskResult::Pair { .. }));
-    assert_eq!(fs::read_to_string(&new_left).unwrap(), "");
-    assert_eq!(fs::read_to_string(&new_right).unwrap(), "brand new\n");
 }
 
 #[test]

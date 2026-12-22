@@ -49,12 +49,12 @@ Architecture: ${ARCH}
 Maintainer: SVNWorkBench Rust Dev <svnworkbench-rust@localhost>
 Installed-Size: $(du -sk "$STAGE/usr" | awk '{print $1}')
 Depends: libc6 (>= 2.23), libgcc-s1 | libgcc1, libfontconfig1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, subversion | svn, curl, bash
-Recommends: meld, zenity | kdialog
+Recommends: zenity | kdialog
 Description: Subversion working copy workbench and repository browser
  SVNWorkBench is a Linux desktop application (written in Rust with CPUI)
  for Subversion working copies: status/add/commit/revert/delete/update,
  repository browsing, layered set-depth checkout, export, cat, commit
- history, built-in colored diff and meld comparison.
+ history, and built-in read-only two-column diff.
  It invokes the system svn command-line client for all repository operations.
 EOF
 mkdir -p "$ROOT/dist"

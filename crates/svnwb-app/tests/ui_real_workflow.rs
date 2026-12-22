@@ -882,27 +882,25 @@ fn repo_browser_parent_row_blank_and_tree_context_actions() {
         "双击左侧目录应展开该目录树节点（折叠按钮数 {folded_arrows}）"
     );
 }
-fn pump_diff_or_ask(harness: &mut Harness<WorkbenchApp>, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        harness.advance(Duration::from_millis(60));
-        if !harness.app.hub_busy() && (harness.app.diff_view_open() || harness.app.diff_ask_open())
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timeout waiting for {what}");
-        std::thread::sleep(Duration::from_millis(15));
-    }
-}
-
-fn choose_builtin_if_asked(harness: &mut Harness<WorkbenchApp>) {
-    if harness.app.diff_ask_open() {
-        assert!(harness.find(Role::Dialog, "选择对比方式").is_some());
-        harness.click(Role::Button, "用内置窗口对比");
-        pump_until(harness, "builtin diff", |app| {
-            app.diff_view_open() && !app.diff_ask_open()
-        });
-    }
+fn labels_inside_dialog(harness: &Harness<WorkbenchApp>, dialog: &str, text: &str) -> usize {
+    let rect = harness
+        .find(Role::Dialog, dialog)
+        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
+        .rect();
+    harness
+        .all(Role::Label)
+        .into_iter()
+        .filter(|element| {
+            if element.name() != Some(text) {
+                return false;
+            }
+            let r = element.rect();
+            r.x >= rect.x
+                && r.y >= rect.y
+                && r.x + r.w <= rect.x + rect.w
+                && r.y + r.h <= rect.y + rect.h
+        })
+        .count()
 }
 
 #[test]
@@ -913,10 +911,18 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let (wc, url) = setup_repo(tmp.path());
-    fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
+    fs::write(
+        wc.join("a.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+    )
+    .unwrap();
     run_svn(&wc, &["commit", "-m", "second commit"]);
-    // 本地未提交修改，供改动列表双击对比
-    fs::write(wc.join("a.txt"), "line1\nline2\nlocal change\n").unwrap();
+    // 本地两处未提交修改（相隔足够远，形成两个修改点），供改动列表双击对比。
+    fs::write(
+        wc.join("a.txt"),
+        "line1\nline2 local\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10 local\n",
+    )
+    .unwrap();
 
     let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
     let mut harness = make_harness(app);
@@ -926,16 +932,16 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
             && app.status_text().contains("1 项本地改动")
     });
 
-    // 双击改动列表行 → 询问弹窗（meld 存在时）或直接内置差异
+    // 双击改动列表行 → 直接打开只读双栏差异。
     let row = row_names(&harness)[0].clone();
     assert!(row.contains("M 修改") && row.ends_with("a.txt"), "{row}");
     harness.double_click(Role::ListItem, &row);
-    pump_diff_or_ask(&mut harness, "change list diff");
-    choose_builtin_if_asked(&mut harness);
+    pump_until(&mut harness, "change list diff", |app| app.diff_view_open());
     assert_eq!(harness.app.diff_view_title(), Some("a.txt"));
     let lines = harness.app.diff_lines();
+    assert!(lines.iter().any(|line| line == "+line2 local"), "{lines:?}");
     assert!(
-        lines.iter().any(|line| line == "+local change"),
+        lines.iter().any(|line| line == "+line10 local"),
         "{lines:?}"
     );
     let diff_dialog = harness
@@ -946,15 +952,75 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         "差异对比弹窗应加宽，实际 {}",
         diff_dialog.rect().w
     );
-    // 差异搜索：匹配计数、上一个/下一个与匹配行定位
+
+    // 双栏内容与左右行号：上下文行 line1 在左右两栏各出现一次，行号 1 也显示两次。
+    assert_eq!(
+        labels_inside_dialog(&harness, "差异对比 · a.txt", "line1"),
+        2
+    );
+    assert!(labels_inside_dialog(&harness, "差异对比 · a.txt", "1") >= 2);
+    let document = harness.app.diff_document().expect("diff document");
+    assert_eq!(document.change_count(), 2);
+    assert_eq!(harness.app.diff_selected_change(), Some(0));
+    let modified = document
+        .rows
+        .iter()
+        .find(|row| row.kind == svnwb_core::diff_view::DiffRowKind::Modified)
+        .expect("modified row");
+    let left = modified.left.as_ref().unwrap();
+    let right = modified.right.as_ref().unwrap();
+    assert_eq!(left.line_no, Some(2));
+    assert_eq!(right.line_no, Some(2));
+    assert!(right.inline.iter().any(|range| !range.is_empty()));
+
+    // 修改点导航：首尾禁用且不循环。
+    assert!(harness.get(Role::Button, "上一个修改点").node.is_disabled());
+    assert!(!harness.get(Role::Button, "下一个修改点").node.is_disabled());
+    harness.click(Role::Button, "下一个修改点");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(harness.app.diff_selected_change(), Some(1));
+    assert!(!harness.get(Role::Button, "上一个修改点").node.is_disabled());
+    assert!(harness.get(Role::Button, "下一个修改点").node.is_disabled());
+    harness.click(Role::Button, "下一个修改点");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(
+        harness.app.diff_selected_change(),
+        Some(1),
+        "末尾点击下一个不应循环到开头"
+    );
+    harness.click(Role::Button, "上一个修改点");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(harness.app.diff_selected_change(), Some(0));
+    harness.click(Role::Button, "上一个修改点");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(
+        harness.app.diff_selected_change(),
+        Some(0),
+        "开头点击上一个不应循环到末尾"
+    );
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Down).alt());
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(harness.app.diff_selected_change(), Some(1));
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Down).alt());
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(
+        harness.app.diff_selected_change(),
+        Some(1),
+        "末尾快捷键也不应循环到开头"
+    );
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Up).alt());
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(harness.app.diff_selected_change(), Some(0));
+
+    // 差异搜索：匹配计数、上一个/下一个与匹配行定位（左右修改行各计一处）。
     let diff_search = harness.get(Role::TextInput, "搜索差异").center();
     harness.click_at(diff_search);
     harness.advance(Duration::from_millis(30));
-    harness.type_text("LINE");
+    harness.type_text("LOCAL");
     harness.advance(Duration::from_millis(30));
     assert!(
         harness.find(Role::Label, "第 1/2 处").is_some(),
-        "差异中应大小写不敏感匹配 line1/line2"
+        "差异中应大小写不敏感匹配两处 local"
     );
     harness.key(cpui::Key::Enter);
     harness.advance(Duration::from_millis(30));
@@ -1019,8 +1085,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.advance(Duration::from_millis(40));
     assert_eq!(harness.app.log_selected_path().as_deref(), Some("/a.txt"));
     harness.click(Role::Button, "对比改动");
-    pump_diff_or_ask(&mut harness, "file log diff");
-    choose_builtin_if_asked(&mut harness);
+    pump_until(&mut harness, "file log diff", |app| app.diff_view_open());
     let title = harness.app.diff_view_title().unwrap_or_default().to_owned();
     assert!(
         title.contains("r2 相比上一版本 r1") && title.contains("a.txt"),
@@ -1045,7 +1110,90 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
 }
 
 #[test]
-fn log_file_context_menu_changes_diff_mode_and_compares() {
+fn unversioned_file_opens_synthetic_two_column_diff() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping unversioned diff UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, _url) = setup_repo(tmp.path());
+    fs::write(wc.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(
+        wc.join("blob.bin"),
+        b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00",
+    )
+    .unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup with unversioned file", |app| {
+        app.change_list().len() == 2
+    });
+    let row = row_names(&harness)
+        .into_iter()
+        .find(|name| name.ends_with("notes.txt"))
+        .expect("notes row");
+    assert!(
+        row.contains("? 未版本控制") && row.ends_with("notes.txt"),
+        "{row}"
+    );
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "unversioned diff", |app| app.diff_view_open());
+    assert_eq!(harness.app.diff_view_title(), Some("notes.txt（新增文件）"));
+    let lines = harness.app.diff_lines();
+    assert!(lines.iter().any(|line| line == "+alpha"), "{lines:?}");
+    assert!(lines.iter().any(|line| line == "+beta"), "{lines:?}");
+    let document = harness.app.diff_document().expect("diff document");
+    assert_eq!(document.change_count(), 1);
+    let added = document
+        .rows
+        .iter()
+        .find(|row| row.kind == svnwb_core::diff_view::DiffRowKind::Added)
+        .expect("added row");
+    assert!(added.left.is_none(), "新增行左侧应为空");
+    let right = added.right.as_ref().unwrap();
+    assert_eq!((right.line_no, right.text.as_str()), (Some(1), "alpha"));
+    assert_eq!(
+        labels_inside_dialog(&harness, "差异对比 · notes.txt（新增文件）", "alpha"),
+        1
+    );
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(!harness.app.diff_view_open());
+
+    // 二进制新增/未版本控制文件：仅显示提示行，不渲染内容。
+    let row = row_names(&harness)
+        .into_iter()
+        .find(|name| name.ends_with("blob.bin"))
+        .expect("blob row");
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "binary unversioned diff", |app| {
+        app.diff_view_open()
+    });
+    assert_eq!(harness.app.diff_view_title(), Some("blob.bin（新增文件）"));
+    assert_eq!(
+        harness.app.diff_lines(),
+        vec!["（二进制文件，不显示差异）".to_owned()]
+    );
+    let document = harness.app.diff_document().expect("diff document");
+    assert_eq!(document.change_count(), 0);
+    assert_eq!(
+        document.rows[0].full_text(),
+        Some("（二进制文件，不显示差异）")
+    );
+    assert!(harness.find(Role::Label, "（没有差异）").is_none());
+    assert!(
+        harness
+            .find(Role::Label, "（二进制文件，不显示差异）")
+            .is_some()
+    );
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(!harness.app.diff_view_open());
+}
+
+#[test]
+fn log_file_context_menu_compares_selected_file() {
     if !have_tool("svn") || !have_tool("svnadmin") {
         eprintln!("skipping log context menu UI test: svn/svnadmin not installed");
         return;
@@ -1077,43 +1225,15 @@ fn log_file_context_menu_changes_diff_mode_and_compares() {
     h.advance(Duration::from_millis(40));
     assert_eq!(h.app.log_selected_path().as_deref(), Some("/a.txt"));
 
-    // 改动文件行右键菜单：直接对比 + 对比方式子菜单
+    // 改动文件行右键菜单：单一“对比改动”入口，不再有对比方式子菜单。
     h.secondary_click_at(center);
     h.advance(Duration::from_millis(140));
-    assert!(h.find(Role::MenuItem, "用 meld 对比").is_some());
-    assert!(h.find(Role::MenuItem, "用内置窗口对比").is_some());
-    assert!(h.find(Role::MenuItem, "对比方式").is_some());
-    h.click(Role::MenuItem, "对比方式");
-    h.advance(Duration::from_millis(120));
-    assert!(h.find(Role::MenuItem, "每次询问").is_some());
-    assert!(h.find(Role::MenuItem, "总是用 meld").is_some());
-    assert!(h.find(Role::MenuItem, "总是用内置窗口").is_some());
-    h.click(Role::MenuItem, "总是用内置窗口");
-    h.advance(Duration::from_millis(140));
-    assert_eq!(h.app.diff_tool(), "builtin");
-    assert!(h.app.log_open());
-    let saved =
-        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
-    assert_eq!(saved.settings().diff_tool, "builtin");
-
-    // 已记住/保存的对比方式仍可通过右键菜单改回“每次询问”
-    h.secondary_click_at(path_center(&h));
-    h.advance(Duration::from_millis(140));
-    h.click(Role::MenuItem, "对比方式");
-    h.advance(Duration::from_millis(120));
-    h.click(Role::MenuItem, "每次询问");
-    h.advance(Duration::from_millis(140));
-    assert_eq!(h.app.diff_tool(), "ask");
-    assert!(h.app.log_open());
-    let saved =
-        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
-    assert_eq!(saved.settings().diff_tool, "ask");
-
-    // 右键“用内置窗口对比”直接打开单文件差异；关闭后历史弹窗仍保留。
-    h.secondary_click_at(path_center(&h));
-    h.advance(Duration::from_millis(140));
-    h.click(Role::MenuItem, "用内置窗口对比");
-    pump_until(&mut h, "log context builtin diff", |app| {
+    assert!(h.find(Role::MenuItem, "对比改动").is_some());
+    assert!(h.find(Role::MenuItem, "对比方式").is_none());
+    assert!(h.find(Role::MenuItem, "用 meld 对比").is_none());
+    assert!(h.find(Role::MenuItem, "用内置窗口对比").is_none());
+    h.click(Role::MenuItem, "对比改动");
+    pump_until(&mut h, "log context diff", |app| {
         app.diff_view_open() && app.log_open() && !app.hub_busy()
     });
     let title = h.app.diff_view_title().unwrap_or_default().to_owned();
