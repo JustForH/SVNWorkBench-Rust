@@ -283,6 +283,34 @@ struct DiffCellHit {
     response: Response,
 }
 
+/// 修改点跳转后的短暂脉冲高亮时长。
+const DIFF_CHANGE_PULSE: Duration = Duration::from_millis(700 * 2);
+
+#[derive(Debug, Clone, Copy)]
+struct DiffJumpPulse {
+    change: Option<usize>,
+    start_row: usize,
+    end_row: usize,
+    started: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiffPulseView {
+    change: Option<usize>,
+    start_row: usize,
+    end_row: usize,
+    intensity: f32,
+}
+
+impl DiffPulseView {
+    fn applies_to(&self, row_index: usize, change: Option<usize>) -> bool {
+        match self.change {
+            Some(index) => change == Some(index),
+            None => (self.start_row..=self.end_row).contains(&row_index),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiffViewState {
     title: String,
@@ -291,6 +319,7 @@ struct DiffViewState {
     document: Rc<DiffDocument>,
     selected_change: Option<usize>,
     pending_jump: Option<usize>,
+    pulse: Option<DiffJumpPulse>,
     search: SearchState,
     expanded: bool,
     selection: DiffSelection,
@@ -2812,6 +2841,7 @@ impl WorkbenchApp {
             document: Rc::new(document),
             selected_change,
             pending_jump,
+            pulse: None,
             search: SearchState::default(),
             expanded: false,
             selection: DiffSelection::default(),
@@ -5535,6 +5565,7 @@ impl WorkbenchApp {
         let mut search_dirty = false;
         let mut change_dirty = false;
         let mut jump_line = diff.pending_jump.take();
+        let mut jump_pulse_row: Option<usize> = None;
         let title = format!("差异对比 · {}", diff.title);
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
@@ -5654,6 +5685,7 @@ impl WorkbenchApp {
                     diff.search.normalize(total_matches, query_changed);
                     if query_changed && let Some(first) = matches.get(0) {
                         jump_line = Some(first.row);
+                        jump_pulse_row = Some(first.row);
                     }
                     let mut step = None;
                     if input.submitted() {
@@ -5699,6 +5731,7 @@ impl WorkbenchApp {
                         diff.search.current = next;
                         if let Some(m) = matches.get(next) {
                             jump_line = Some(m.row);
+                            jump_pulse_row = Some(m.row);
                         }
                     }
                     if query_changed || step.is_some() {
@@ -5718,9 +5751,50 @@ impl WorkbenchApp {
                 diff.selected_change = Some(next);
                 if let Some(row) = document.change_row(next) {
                     jump_line = Some(row);
+                    jump_pulse_row = Some(row);
                 }
                 change_dirty = true;
             }
+            if let Some(row) = jump_pulse_row {
+                let row = row.min(document.rows.len().saturating_sub(1));
+                let (change, start_row, end_row) =
+                    match document.rows.get(row).and_then(|row| row.change) {
+                        Some(change) => {
+                            let (start, end) =
+                                diff_change_block_bounds(&document, change).unwrap_or((row, row));
+                            (Some(change), start, end)
+                        }
+                        None => (None, row, row),
+                    };
+                diff.pulse = Some(DiffJumpPulse {
+                    change,
+                    start_row,
+                    end_row,
+                    started: ui.elapsed(),
+                });
+            }
+            let pulse_view = if let Some(pulse) = diff.pulse {
+                let elapsed = ui.elapsed().saturating_sub(pulse.started);
+                if elapsed >= DIFF_CHANGE_PULSE {
+                    diff.pulse = None;
+                    None
+                } else {
+                    let t =
+                        (elapsed.as_secs_f32() / DIFF_CHANGE_PULSE.as_secs_f32()).clamp(0.0, 1.0);
+                    // 两次柔和的呼吸式闪烁，结束后回到普通修改点样式。
+                    let phase = (t * 2.0) % 1.0;
+                    let intensity = (std::f32::consts::PI * phase).sin().max(0.0);
+                    ui.request_repaint_after(Duration::from_millis(16));
+                    Some(DiffPulseView {
+                        change: pulse.change,
+                        start_row: pulse.start_row,
+                        end_row: pulse.end_row,
+                        intensity,
+                    })
+                }
+            } else {
+                None
+            };
             let mut cell_hits: Vec<DiffCellHit> = Vec::new();
             if document.rows.is_empty() {
                 ui.container(
@@ -5743,7 +5817,7 @@ impl WorkbenchApp {
                 let matches_for = matches;
                 let palette_rows = palette.clone();
                 let current_index = diff.search.current;
-                let selected_change_row = diff.selected_change;
+                let pulse_for_rows = pulse_view;
                 let selection_for_rows = diff.selection.clone();
                 let list_resp = ui
                     .column()
@@ -5766,7 +5840,7 @@ impl WorkbenchApp {
                                     row,
                                     &matches_for,
                                     current_index,
-                                    selected_change_row,
+                                    pulse_for_rows,
                                     &palette_rows,
                                     match_bg,
                                     current_bg,
@@ -5777,7 +5851,21 @@ impl WorkbenchApp {
                     });
                 if let Some(row) = jump_line.take() {
                     let row = row.min(document.rows.len().saturating_sub(1));
-                    ui.scroll_to_row(&list_resp, row);
+                    let (start, end) = document
+                        .rows
+                        .get(row)
+                        .and_then(|row| row.change)
+                        .and_then(|change| diff_change_block_bounds(&document, change))
+                        .unwrap_or((row, row));
+                    let visible_rows = (list_height / 24.0).floor().max(1.0) as usize;
+                    let block_rows = end.saturating_sub(start) + 1;
+                    let target_top = if block_rows + 2 >= visible_rows {
+                        start.saturating_sub(1)
+                    } else {
+                        let center = (start + end) / 2;
+                        center.saturating_sub(visible_rows / 2)
+                    };
+                    ui.set_top_row(&list_resp, target_top, 0.0);
                 }
             }
             handle_diff_selection_input(ui, &document, &mut diff.selection, &cell_hits);
@@ -7613,6 +7701,15 @@ fn diff_cell_colors(
     }
 }
 
+fn diff_change_block_bounds(document: &DiffDocument, change: usize) -> Option<(usize, usize)> {
+    let start = document.change_row(change)?;
+    let mut end = start;
+    while end + 1 < document.rows.len() && document.rows[end + 1].change == Some(change) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_diff_cell(
     ui: &mut Ui<'_>,
@@ -7625,6 +7722,7 @@ fn draw_diff_cell(
     bg: Rgb,
     fg: Rgb,
     line_fg: Rgb,
+    line_bg: Option<Color>,
     inline_bg: Color,
     match_bg: Color,
     current_bg: Color,
@@ -7639,15 +7737,18 @@ fn draw_diff_cell(
         .px(4.0)
         .bg(color(bg))
         .children(|ui| {
-            ui.container(Style::row().w(40.0).h(24.0).justify_end().items_center())
-                .children(|ui| {
-                    if let Some(line_no) = cell.and_then(|cell| cell.line_no) {
-                        ui.text(line_no.to_string())
-                            .mono()
-                            .text_size(12.0)
-                            .text_color(color(line_fg));
-                    }
-                });
+            let mut line_style = Style::row().w(40.0).h(24.0).justify_end().items_center();
+            if let Some(bg) = line_bg {
+                line_style = line_style.bg(bg);
+            }
+            ui.container(line_style).children(|ui| {
+                if let Some(line_no) = cell.and_then(|cell| cell.line_no) {
+                    ui.text(line_no.to_string())
+                        .mono()
+                        .text_size(12.0)
+                        .text_color(color(line_fg));
+                }
+            });
             if let Some(cell) = cell {
                 let entries = matches.cell_entries(row_index, requested);
                 let selected = selection.range_for_cell(row_index, side, &cell.text);
@@ -7680,7 +7781,7 @@ fn draw_diff_row(
     row: &DiffRow,
     matches: &DiffMatches,
     current_match: usize,
-    selected_change: Option<usize>,
+    pulse: Option<DiffPulseView>,
     palette: &Palette,
     match_bg: Color,
     current_bg: Color,
@@ -7689,12 +7790,20 @@ fn draw_diff_row(
 ) {
     let deleted_inline_bg = color(palette.diff.deleted_inline_bg);
     let added_inline_bg = color(palette.diff.added_inline_bg);
+    let pulse_for_row = pulse.filter(|p| p.applies_to(row_index, row.change));
+    let pulse_intensity = pulse_for_row.map_or(0.0, |p| p.intensity);
+    let row_flash_mix = f64::from((0.20 * pulse_intensity).clamp(0.0, 1.0));
     if row.is_full_width() {
         let (bg, fg) = match row.kind {
             DiffRowKind::FileHeader => (palette.head_bg, palette.diff.meta_fg),
             DiffRowKind::HunkHeader => (palette.head_bg, palette.diff.hunk_fg),
             DiffRowKind::Note => (palette.head_bg, palette.muted),
             _ => (palette.head_bg, palette.text),
+        };
+        let bg = if pulse_intensity > 0.0 {
+            bg.mix(palette.accent, row_flash_mix)
+        } else {
+            bg
         };
         let text = row.note.as_deref().unwrap_or("");
         let entries = matches.cell_entries(row_index, DiffMatchCell::Full);
@@ -7728,12 +7837,12 @@ fn draw_diff_row(
         return;
     }
 
-    let is_current_change = row.change.is_some() && row.change == selected_change;
-    let indicator_bg = match row.change {
-        Some(_) if is_current_change => Some(color(palette.accent)),
-        Some(_) => Some(color(palette.accent).alpha(0.28)),
-        None => None,
-    };
+    let indicator_bg = row
+        .change
+        .map(|_| color(palette.accent).alpha(0.28 + 0.72 * pulse_intensity));
+    let line_bg =
+        (pulse_intensity > 0.0).then(|| color(palette.accent).alpha(0.18 * pulse_intensity));
+    let line_mix = f64::from(pulse_intensity.clamp(0.0, 1.0));
     ui.row().w_fill().h(24.0).children(|ui| {
         let mut indicator = Style::row().w(4.0).h(24.0);
         if let Some(bg) = indicator_bg {
@@ -7742,6 +7851,12 @@ fn draw_diff_row(
         ui.container(indicator).children(|_| {});
         let (left_bg, left_fg, left_line_fg) =
             diff_cell_colors(row.kind, true, row.left.is_some(), palette);
+        let left_bg = if pulse_intensity > 0.0 {
+            left_bg.mix(palette.accent, row_flash_mix)
+        } else {
+            left_bg
+        };
+        let left_line_fg = left_line_fg.mix(palette.accent, line_mix);
         draw_diff_cell(
             ui,
             row_index,
@@ -7753,6 +7868,7 @@ fn draw_diff_row(
             left_bg,
             left_fg,
             left_line_fg,
+            line_bg,
             deleted_inline_bg,
             match_bg,
             current_bg,
@@ -7763,6 +7879,12 @@ fn draw_diff_row(
             .children(|_| {});
         let (right_bg, right_fg, right_line_fg) =
             diff_cell_colors(row.kind, false, row.right.is_some(), palette);
+        let right_bg = if pulse_intensity > 0.0 {
+            right_bg.mix(palette.accent, row_flash_mix)
+        } else {
+            right_bg
+        };
+        let right_line_fg = right_line_fg.mix(palette.accent, line_mix);
         draw_diff_cell(
             ui,
             row_index,
@@ -7774,12 +7896,18 @@ fn draw_diff_row(
             right_bg,
             right_fg,
             right_line_fg,
+            line_bg,
             added_inline_bg,
             match_bg,
             current_bg,
             selection,
             hits,
         );
+        let mut indicator = Style::row().w(4.0).h(24.0);
+        if let Some(bg) = indicator_bg {
+            indicator = indicator.bg(bg);
+        }
+        ui.container(indicator).children(|_| {});
     });
 }
 

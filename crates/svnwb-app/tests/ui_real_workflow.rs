@@ -1063,6 +1063,183 @@ fn assert_selection_band_continuous(
     (first, last)
 }
 
+/// 扫描指定差异行在左右两半是否出现强调色像素。
+fn diff_row_accent_sides(
+    harness: &Harness<WorkbenchApp>,
+    dialog: &str,
+    cell_text: &str,
+) -> (bool, bool) {
+    let dialog_rect = harness
+        .find(Role::Dialog, dialog)
+        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
+        .rect();
+    let cell = dialog_cell_rect(harness, dialog, cell_text, false);
+    let y = ((cell.y + cell.h / 2.0).floor().max(0.0) as usize)
+        .min(harness.snapshot().height as usize - 1);
+    let accent = harness.app.current_palette().accent.hex_u32() & 0x00FF_FFFF;
+    let snapshot = harness.snapshot();
+    let width = snapshot.width as usize;
+    let x0 = (dialog_rect.x.floor().max(0.0) as usize).min(width);
+    let x1 = ((dialog_rect.x + dialog_rect.w).ceil().max(0.0) as usize).min(width);
+    let mid = ((dialog_rect.x + dialog_rect.w / 2.0).floor().max(0.0) as usize).min(width);
+    let row = &snapshot.pixels[y * width..];
+    (
+        row[x0..mid]
+            .iter()
+            .any(|pixel| pixel & 0x00FF_FFFF == accent),
+        row[mid..x1]
+            .iter()
+            .any(|pixel| pixel & 0x00FF_FFFF == accent),
+    )
+}
+
+fn assert_diff_bilateral_change_markers(
+    harness: &Harness<WorkbenchApp>,
+    dialog: &str,
+    cell_text: &str,
+) {
+    let (left, right) = diff_row_accent_sides(harness, dialog, cell_text);
+    assert!(left, "闪烁时修改点左侧应显示强调色标记");
+    assert!(right, "闪烁时修改点右侧应显示强调色标记");
+}
+
+fn assert_diff_row_no_accent(harness: &Harness<WorkbenchApp>, dialog: &str, cell_text: &str) {
+    let (left, right) = diff_row_accent_sides(harness, dialog, cell_text);
+    assert!(!left, "闪烁结束后修改点左侧不应继续高亮");
+    assert!(!right, "闪烁结束后修改点右侧不应继续高亮");
+}
+
+/// 检查指定差异行所在整行区域是否出现目标背景色。
+fn diff_row_has_color(
+    harness: &Harness<WorkbenchApp>,
+    dialog: &str,
+    cell_text: &str,
+    rgb: svnwb_core::theme::Rgb,
+) -> bool {
+    let dialog_rect = harness
+        .find(Role::Dialog, dialog)
+        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
+        .rect();
+    let cell = dialog_cell_rect(harness, dialog, cell_text, false);
+    let target = rgb.hex_u32() & 0x00FF_FFFF;
+    let snapshot = harness.snapshot();
+    let width = snapshot.width as usize;
+    let height = snapshot.height as usize;
+    let x0 = (dialog_rect.x.floor().max(0.0) as usize).min(width);
+    let x1 = ((dialog_rect.x + dialog_rect.w).ceil().max(0.0) as usize).min(width);
+    let y0 = (cell.y.floor().max(0.0) as usize).min(height);
+    let y1 = ((cell.y + cell.h).ceil().max(0.0) as usize).min(height);
+    (y0..y1).any(|y| {
+        snapshot.pixels[y * width + x0..y * width + x1]
+            .iter()
+            .any(|pixel| pixel & 0x00FF_FFFF == target)
+    })
+}
+
+#[test]
+fn diff_change_navigation_centers_and_pulses_target() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping diff navigation UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    let original: String = (1..=120).map(|line| format!("line{line}\n")).collect();
+    fs::write(wc.join("a.txt"), original).unwrap();
+    run_svn(&wc, &["commit", "-m", "long file"]);
+    let modified: String = (1..=120)
+        .map(|line| {
+            if line % 8 == 0 {
+                format!("line{line} local\n")
+            } else {
+                format!("line{line}\n")
+            }
+        })
+        .collect();
+    fs::write(wc.join("a.txt"), modified).unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup with long local edit", |app| {
+        app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+    let row = row_names(&harness)[0].clone();
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "long diff view", |app| app.diff_view_open());
+    assert_eq!(harness.app.diff_selected_change(), Some(0));
+    assert_eq!(
+        harness.app.diff_document().map(|doc| doc.change_count()),
+        Some(15)
+    );
+
+    // 跳转到第 11 个修改点（第 88 行），目标修改块应滚到视口中间附近。
+    for _ in 0..10 {
+        harness.shortcut(cpui::Shortcut::new(cpui::Key::Down).alt());
+    }
+    assert_eq!(harness.app.diff_selected_change(), Some(10));
+    let wake_during_pulse = harness.advance(Duration::from_millis(30)).wake;
+    assert!(
+        wake_during_pulse.is_some(),
+        "跳转修改点后应安排脉冲高亮重绘"
+    );
+    let dialog = "差异对比 · a.txt";
+    let dialog_rect = harness
+        .find(Role::Dialog, dialog)
+        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
+        .rect();
+    let target = dialog_cell_rect(&harness, dialog, "line88 local", false);
+    let target_y = target.y + target.h / 2.0;
+    let dialog_center = dialog_rect.y + dialog_rect.h / 2.0;
+    assert!(
+        (target_y - dialog_center).abs() <= 120.0,
+        "跳转目标应滚动到视口中间附近：target_y={target_y:.1} dialog_center={dialog_center:.1} dialog={dialog_rect:?} target={target:?}"
+    );
+
+    // 两次平缓的整行闪烁：每次 700ms，350ms、1050ms 为峰值，700ms 回落，1400ms 后完全淡出。
+    let palette = harness.app.current_palette();
+    let expected_left = palette.diff.deleted_bg.mix(palette.accent, 0.20);
+    let expected_right = palette.diff.added_bg.mix(palette.accent, 0.20);
+    let base_left = palette.diff.deleted_bg;
+    let base_right = palette.diff.added_bg;
+    harness.advance(Duration::from_millis(320));
+    assert_diff_bilateral_change_markers(&harness, dialog, "line88 local");
+    assert!(
+        diff_row_has_color(&harness, dialog, "line88 local", expected_left)
+            && diff_row_has_color(&harness, dialog, "line88 local", expected_right),
+        "闪烁峰值时左右两栏内容整行背景都应柔和高亮"
+    );
+    harness.advance(Duration::from_millis(350));
+    assert_diff_row_no_accent(&harness, dialog, "line88 local");
+    assert!(
+        diff_row_has_color(&harness, dialog, "line88 local", base_left)
+            && diff_row_has_color(&harness, dialog, "line88 local", base_right),
+        "两次闪烁之间整行背景应回落"
+    );
+    harness.advance(Duration::from_millis(350));
+    assert_diff_bilateral_change_markers(&harness, dialog, "line88 local");
+    assert!(
+        diff_row_has_color(&harness, dialog, "line88 local", expected_left)
+            && diff_row_has_color(&harness, dialog, "line88 local", expected_right),
+        "第二次闪烁峰值时整行背景应再次柔和高亮"
+    );
+    harness.advance(Duration::from_millis(350));
+    assert_diff_row_no_accent(&harness, dialog, "line88 local");
+    assert!(
+        diff_row_has_color(&harness, dialog, "line88 local", base_left)
+            && diff_row_has_color(&harness, dialog, "line88 local", base_right)
+            && !diff_row_has_color(&harness, dialog, "line88 local", expected_left)
+            && !diff_row_has_color(&harness, dialog, "line88 local", expected_right),
+        "闪烁结束后整行背景应恢复为普通差异行背景"
+    );
+    assert!(
+        harness.output().wake.is_none(),
+        "两次闪烁结束后不应继续安排重绘：{:?}",
+        harness.output().wake
+    );
+}
+
 #[test]
 fn change_list_diff_log_whole_and_file_diff_workflow() {
     if !have_tool("svn") || !have_tool("svnadmin") {
