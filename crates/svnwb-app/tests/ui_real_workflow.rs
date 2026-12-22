@@ -1317,6 +1317,27 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         "Shift 点击应扩展跨行选区"
     );
 
+    // Ctrl/Cmd+A 全选当前侧栏（有选区时沿用选区所在侧，默认左侧）。
+    harness.shortcut(cpui::Shortcut::command('a'));
+    let copied_all_key = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_all_key.clipboard.as_deref(),
+        Some("line1\nline2\nline3\nline4\nline5\nline7\nline8\nline9\nline10"),
+        "全选快捷键应选中当前侧栏全部文本"
+    );
+    let right_line1_for_all = dialog_cell_rect(&harness, "差异对比 · a.txt", "line1", false);
+    harness.click_at((
+        right_line1_for_all.x + 1.0,
+        right_line1_for_all.y + right_line1_for_all.h / 2.0,
+    ));
+    harness.shortcut(cpui::Shortcut::command('a'));
+    let copied_all_right = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_all_right.clipboard.as_deref(),
+        Some("line1\nline2 local\nline3\nline4\nline5\nline7\nline8\nline9\nline10 local"),
+        "在右侧栏触发全选快捷键应选中右侧栏全部文本"
+    );
+
     // 双击选词、右键菜单（复制/全选）同样可用，且不会关闭差异窗口。
     harness.double_click(Role::Label, "line2 local");
     let copied_word = harness.shortcut(cpui::Shortcut::command('c'));

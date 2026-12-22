@@ -8039,6 +8039,11 @@ fn handle_diff_selection_input(
             changed = true;
         }
     }
+    if ui.shortcut_pressed(Shortcut::command('a')) {
+        let side = selection.anchor.map(|pos| pos.side).or(selection.menu_side);
+        select_all_diff(document, selection, side);
+        changed = true;
+    }
     if selection.has_selection() && ui.shortcut_pressed(Shortcut::command('c')) {
         let text = selection.selected_text(document);
         if !text.is_empty() {
