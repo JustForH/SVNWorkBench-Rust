@@ -11,3 +11,6 @@
 - `TextInput::text_color_range(range, color)`：为只读/可编辑文本框的指定字节范围指定前景色，
   用于查看内容弹窗的语法高亮；与 `highlight(range, color)` 的背景高亮叠加，不改变选区、
   复制、滚动、输入法、无障碍语义与现有默认颜色。密码框与占位符不绘制前景色范围。
+- 多行文本选区背景高度覆盖整行 `advance`（`paint.rs` 的 `Content::Text` / `Content::Input`
+  与 `rich.rs` 的 `Content::Rich`），并裁剪到节点内容区域，修复行高大于字形高度时多行选区
+  之间出现空白条纹的问题；不改变文本布局、选区模型、复制与无障碍语义。

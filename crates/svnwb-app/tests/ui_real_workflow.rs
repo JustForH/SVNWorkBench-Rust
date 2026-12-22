@@ -546,6 +546,90 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     );
     assert!(harness.find(Role::Label, "共 2 行").is_some());
     assert!(harness.find(Role::Button, "编码").is_some());
+
+    // 查看内容弹窗同样支持放大/还原，放大后底部按钮不被裁切，并随窗口尺寸变化。
+    let normal_cat_rect = cat_dialog.rect();
+    harness.click(Role::Button, "放大");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Button, "还原").is_some());
+    let expanded_cat_rect = harness
+        .find(Role::Dialog, "查看内容 · guide.md")
+        .expect("expanded cat dialog")
+        .rect();
+    assert!(
+        expanded_cat_rect.w > normal_cat_rect.w + 150.0,
+        "放大的查看内容窗口应明显加宽：{normal_cat_rect:?} -> {expanded_cat_rect:?}"
+    );
+    assert!(
+        expanded_cat_rect.h >= normal_cat_rect.h,
+        "放大的查看内容窗口不应变矮：{normal_cat_rect:?} -> {expanded_cat_rect:?}"
+    );
+    assert!(
+        expanded_cat_rect.x >= 0.0
+            && expanded_cat_rect.y >= 0.0
+            && expanded_cat_rect.x + expanded_cat_rect.w <= 1120.0
+            && expanded_cat_rect.y + expanded_cat_rect.h <= 780.0,
+        "放大的查看内容窗口应位于应用窗口内：{expanded_cat_rect:?}"
+    );
+    for name in ["还原", "编码", "关闭"] {
+        let button = harness.get(Role::Button, name).rect();
+        assert!(
+            button.x >= expanded_cat_rect.x
+                && button.y >= expanded_cat_rect.y
+                && button.x + button.w <= expanded_cat_rect.x + expanded_cat_rect.w - 8.0
+                && button.y + button.h <= expanded_cat_rect.y + expanded_cat_rect.h - 8.0,
+            "放大后查看内容按钮“{name}”不应被裁切：button={button:?} dialog={expanded_cat_rect:?}"
+        );
+    }
+    harness.resize(1440, 900);
+    let larger_cat_rect = harness
+        .find(Role::Dialog, "查看内容 · guide.md")
+        .expect("resized expanded cat dialog")
+        .rect();
+    assert!(
+        larger_cat_rect.w > expanded_cat_rect.w + 150.0
+            && larger_cat_rect.h > expanded_cat_rect.h + 80.0,
+        "放大状态应随应用窗口继续扩展：{expanded_cat_rect:?} -> {larger_cat_rect:?}"
+    );
+    for name in ["还原", "编码", "关闭"] {
+        let button = harness.get(Role::Button, name).rect();
+        assert!(
+            button.x >= larger_cat_rect.x
+                && button.y >= larger_cat_rect.y
+                && button.x + button.w <= larger_cat_rect.x + larger_cat_rect.w - 8.0
+                && button.y + button.h <= larger_cat_rect.y + larger_cat_rect.h - 8.0,
+            "继续放大后查看内容按钮“{name}”不应被裁切：button={button:?} dialog={larger_cat_rect:?}"
+        );
+    }
+    harness.click(Role::Button, "还原");
+    harness.advance(Duration::from_millis(30));
+    let restored_cat_rect = harness
+        .find(Role::Dialog, "查看内容 · guide.md")
+        .expect("restored cat dialog")
+        .rect();
+    assert!(harness.find(Role::Button, "放大").is_some());
+    assert!(
+        restored_cat_rect.w <= 880.0 && restored_cat_rect.h < larger_cat_rect.h,
+        "还原后查看内容窗口应回到标准尺寸：{restored_cat_rect:?}"
+    );
+    harness.resize(1120, 780);
+    harness.advance(Duration::from_millis(30));
+
+    // 多行选中时选区底色应覆盖完整行距，行与行之间不出现空白条纹。
+    let textarea = harness.only(Role::MultilineTextInput).rect();
+    let text_left = textarea.x + 12.0;
+    let first_line_y = textarea.y + 18.0;
+    let second_line_y = textarea.y + 40.0;
+    harness.press_at((text_left, first_line_y));
+    harness.move_to((textarea.x + textarea.w - 20.0, second_line_y));
+    harness.release_at((textarea.x + textarea.w - 20.0, second_line_y));
+    let (first, last) = assert_selection_band_continuous(&harness, textarea, "查看内容多行选区");
+    assert!(
+        last - first + 1 >= 32,
+        "两行查看内容选区应连续覆盖至少 32px，实际 {}px",
+        last - first + 1
+    );
+
     // 查看内容搜索：Ctrl+F 聚焦搜索框，大小写不敏感匹配与计数/上下跳转
     harness.shortcut(cpui::Shortcut::command('f'));
     harness.advance(Duration::from_millis(30));
@@ -903,6 +987,82 @@ fn labels_inside_dialog(harness: &Harness<WorkbenchApp>, dialog: &str, text: &st
         .count()
 }
 
+/// 找到弹窗内指定文本的可见单元格；`leftmost` 用于在左右双栏中选取对应一侧。
+fn dialog_cell_rect(
+    harness: &Harness<WorkbenchApp>,
+    dialog: &str,
+    text: &str,
+    leftmost: bool,
+) -> cpui::Rect {
+    let rect = harness
+        .find(Role::Dialog, dialog)
+        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
+        .rect();
+    let mut rects: Vec<cpui::Rect> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter(|element| {
+            if element.name() != Some(text) {
+                return false;
+            }
+            let r = element.rect();
+            r.x >= rect.x
+                && r.y >= rect.y
+                && r.x + r.w <= rect.x + rect.w
+                && r.y + r.h <= rect.y + rect.h
+        })
+        .map(|element| element.rect())
+        .collect();
+    rects.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    if rects.is_empty() {
+        let labels: Vec<String> = harness
+            .all(Role::Label)
+            .into_iter()
+            .filter_map(|element| element.name().map(str::to_owned))
+            .collect();
+        panic!("弹窗 {dialog} 内找不到文本 {text:?}，现有标签：{labels:?}");
+    }
+    if leftmost {
+        rects[0]
+    } else {
+        *rects.last().expect("cell rect")
+    }
+}
+
+/// 在给定区域内检查主题选区底色在竖直方向连续覆盖（避免多行选区出现行距空白条纹）。
+fn assert_selection_band_continuous(
+    harness: &Harness<WorkbenchApp>,
+    region: cpui::Rect,
+    what: &str,
+) -> (usize, usize) {
+    let target = harness.app.current_palette().selection.hex_u32() & 0x00FF_FFFF;
+    let snapshot = harness.snapshot();
+    let width = snapshot.width as usize;
+    let height = snapshot.height as usize;
+    let x0 = (region.x.floor().max(0.0) as usize).min(width);
+    let x1 = ((region.x + region.w).ceil().max(0.0) as usize).min(width);
+    let y0 = (region.y.floor().max(0.0) as usize).min(height);
+    let y1 = ((region.y + region.h).ceil().max(0.0) as usize).min(height);
+    let mut rows = Vec::new();
+    for y in y0..y1 {
+        let row = &snapshot.pixels[y * width + x0..y * width + x1];
+        if row.iter().any(|pixel| pixel & 0x00FF_FFFF == target) {
+            rows.push(y);
+        }
+    }
+    assert!(!rows.is_empty(), "{what} 内应出现主题选区底色");
+    let (first, last) = (rows[0], *rows.last().unwrap());
+    assert_eq!(
+        rows.len(),
+        last - first + 1,
+        "{what} 的选区底色在 y={first}..={last} 之间出现空白条纹：缺少 {:?}",
+        (first..=last)
+            .filter(|y| !rows.contains(y))
+            .collect::<Vec<_>>()
+    );
+    (first, last)
+}
+
 #[test]
 fn change_list_diff_log_whole_and_file_diff_workflow() {
     if !have_tool("svn") || !have_tool("svnadmin") {
@@ -1096,6 +1256,67 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         "带行内差异的单元格文本应可拖选并复制"
     );
 
+    // 跨行拖选：同一侧栏内从第 3 行拖到第 5 行，应复制三行文本并按行拼接。
+    let left_line3 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line3", true);
+    let left_line5 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line5", true);
+    harness.press_at((left_line3.x + 1.0, left_line3.y + left_line3.h / 2.0));
+    harness.move_to((
+        left_line5.x + left_line5.w - 1.0,
+        left_line5.y + left_line5.h / 2.0,
+    ));
+    harness.release_at((
+        left_line5.x + left_line5.w - 1.0,
+        left_line5.y + left_line5.h / 2.0,
+    ));
+    let copied_cross = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_cross.clipboard.as_deref(),
+        Some("line3\nline4\nline5"),
+        "差异视图应支持同栏跨行拖选并复制"
+    );
+    // 跨行选区的背景应整行连续覆盖，行距处不应出现空白条纹。
+    let band_top = left_line3.y;
+    let band_bottom = left_line5.y + left_line5.h;
+    let band_rect = cpui::Rect::new(left_line3.x, band_top, left_line3.w, band_bottom - band_top);
+    let (first, last) = assert_selection_band_continuous(&harness, band_rect, "差异跨行选区");
+    assert!(
+        last - first + 1 >= 60,
+        "三行差异选区应覆盖约 72px 的整行高度，实际 {}px",
+        last - first + 1
+    );
+
+    // 反向跨行拖选（右下到左上），并跨越带行内差异的富文本单元格。
+    let right_line1 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line1", false);
+    let right_line2 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line2 local", false);
+    harness.press_at((
+        right_line2.x + right_line2.w - 1.0,
+        right_line2.y + right_line2.h / 2.0,
+    ));
+    harness.move_to((right_line1.x + 1.0, right_line1.y + right_line1.h / 2.0));
+    harness.release_at((right_line1.x + 1.0, right_line1.y + right_line1.h / 2.0));
+    let copied_reverse = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_reverse.clipboard.as_deref(),
+        Some("line1\nline2 local"),
+        "反向跨行拖选应按文档顺序复制"
+    );
+
+    // Shift 点击可把选区从锚点扩展到目标行。
+    harness.click_at((left_line3.x + 1.0, left_line3.y + left_line3.h / 2.0));
+    let left_line7 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line7", true);
+    harness.hold_shift(true);
+    harness.click_at((
+        left_line7.x + left_line7.w - 1.0,
+        left_line7.y + left_line7.h / 2.0,
+    ));
+    harness.hold_shift(false);
+    let copied_shift = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_shift.clipboard.as_deref(),
+        Some("line3\nline4\nline5\nline7"),
+        "Shift 点击应扩展跨行选区"
+    );
+
     // 双击选词、右键菜单（复制/全选）同样可用，且不会关闭差异窗口。
     harness.double_click(Role::Label, "line2 local");
     let copied_word = harness.shortcut(cpui::Shortcut::command('c'));
@@ -1137,6 +1358,46 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     assert!(
         harness.app.diff_view_open(),
         "关闭右键菜单后差异窗口应仍然打开"
+    );
+
+    // 右键菜单“Copy”：保留当前跨行选区并复制到剪贴板。
+    // 先把剪贴板改成其他内容，再通过菜单复制跨行选区，并清掉选区后读取剪贴板验证。
+    harness.advance(Duration::from_millis(600));
+    harness.double_click(Role::Label, "line2 local");
+    let copied_local = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(copied_local.clipboard.as_deref(), Some("local"));
+    harness.press_at((left_line3.x + 1.0, left_line3.y + left_line3.h / 2.0));
+    harness.move_to((
+        left_line5.x + left_line5.w - 1.0,
+        left_line5.y + left_line5.h / 2.0,
+    ));
+    harness.release_at((
+        left_line5.x + left_line5.w - 1.0,
+        left_line5.y + left_line5.h / 2.0,
+    ));
+    let left_line4 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line4", true);
+    harness.secondary_click_at((left_line4.x + 4.0, left_line4.y + left_line4.h / 2.0));
+    harness.advance(Duration::from_millis(30));
+    let copied_menu = harness.click(Role::MenuItem, "Copy");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.app.diff_view_open(), "菜单复制后差异窗口应保持打开");
+    assert_eq!(
+        copied_menu.clipboard.as_deref(),
+        Some("line3\nline4\nline5"),
+        "右键菜单 Copy 应复制跨行选区"
+    );
+
+    // 右键菜单“Select All”：选中当前侧栏的全部文本。
+    let left_line1 = dialog_cell_rect(&harness, "差异对比 · a.txt", "line1", true);
+    harness.secondary_click_at((left_line1.x + 4.0, left_line1.y + left_line1.h / 2.0));
+    harness.advance(Duration::from_millis(30));
+    harness.click(Role::MenuItem, "Select All");
+    harness.advance(Duration::from_millis(30));
+    let copied_all = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_all.clipboard.as_deref(),
+        Some("line1\nline2\nline3\nline4\nline5\nline7\nline8\nline9\nline10"),
+        "右键菜单 Select All 应选中当前侧栏全部行"
     );
 
     // 放大/还原差异窗口：大窗口下使用几乎整个应用窗口，并随窗口尺寸变化。

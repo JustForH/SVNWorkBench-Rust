@@ -412,6 +412,8 @@ pub(crate) fn paint(
     };
     let m = frame.metrics(*font);
     let selected = (text.start + selection.start, text.start + selection.end);
+    let area = clip.intersect(inner);
+    let band_height = lb.advance.max(lb.line);
     let top = first_top(inner, lines.len(), lb.line);
     let row_top = |row: u32| top + row as f32 * lb.advance;
     let baseline =
@@ -442,8 +444,13 @@ pub(crate) fn paint(
                 _ => crate::paint::spans(frame, look.font, s, piece.dir(), range),
             };
             for &(x1, x2) in &bands[..n] {
-                let band = Rect::new(inner.x + piece.x + x1, row_top(piece.row), x2 - x1, lb.line);
-                frame.rect_clipped(band, 0.0, p.theme.selection, clip);
+                let band = Rect::new(
+                    inner.x + piece.x + x1,
+                    row_top(piece.row),
+                    x2 - x1,
+                    band_height,
+                );
+                frame.rect_clipped(band, 0.0, p.theme.selection, area);
             }
         }
     }

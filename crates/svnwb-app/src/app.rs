@@ -124,6 +124,165 @@ struct CredentialsState {
     error: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffSelectionSide {
+    Left,
+    Right,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffSelectionPos {
+    row: usize,
+    side: DiffSelectionSide,
+    byte: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiffSelection {
+    anchor: Option<DiffSelectionPos>,
+    focus: Option<DiffSelectionPos>,
+    dragging: bool,
+    last_press: Option<(Duration, (f32, f32), u32)>,
+    menu_target: Option<Response>,
+    menu_side: Option<DiffSelectionSide>,
+}
+
+impl DiffSelection {
+    fn normalized(&self) -> Option<(DiffSelectionPos, DiffSelectionPos)> {
+        let (anchor, focus) = (self.anchor?, self.focus?);
+        if anchor.side != focus.side {
+            return None;
+        }
+        let key = |pos: DiffSelectionPos| (pos.row, pos.byte);
+        Some(if key(anchor) <= key(focus) {
+            (anchor, focus)
+        } else {
+            (focus, anchor)
+        })
+    }
+
+    fn has_selection(&self) -> bool {
+        self.normalized()
+            .is_some_and(|(start, end)| start.row != end.row || start.byte != end.byte)
+    }
+
+    fn range_for_cell(
+        &self,
+        row: usize,
+        side: DiffSelectionSide,
+        text: &str,
+    ) -> Option<Range<usize>> {
+        let (start, end) = self.normalized()?;
+        if start.side != side || end.side != side {
+            return None;
+        }
+        diff_selection_row_range(start, end, row, text)
+    }
+
+    fn selected_text(&self, document: &DiffDocument) -> String {
+        let Some((start, end)) = self.normalized() else {
+            return String::new();
+        };
+        let mut lines = Vec::new();
+        let last = end.row.min(document.rows.len().saturating_sub(1));
+        for (row, diff_row) in document
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start.row)
+            .take(last.saturating_sub(start.row) + 1)
+        {
+            let Some(text) = diff_row_side_text(diff_row, start.side) else {
+                continue;
+            };
+            if let Some(range) = diff_selection_row_range(start, end, row, text) {
+                lines.push(text[range].to_owned());
+            } else if row > start.row && row < end.row {
+                // 中间的空行也要保留一个换行，避免复制结果把空行吞掉。
+                lines.push(String::new());
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+fn diff_row_side_text(row: &DiffRow, side: DiffSelectionSide) -> Option<&str> {
+    match side {
+        DiffSelectionSide::Left => row.left.as_ref().map(|cell| cell.text.as_str()),
+        DiffSelectionSide::Right => row.right.as_ref().map(|cell| cell.text.as_str()),
+        DiffSelectionSide::Full => row.note.as_deref(),
+    }
+}
+
+fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn diff_selection_row_range(
+    start: DiffSelectionPos,
+    end: DiffSelectionPos,
+    row: usize,
+    text: &str,
+) -> Option<Range<usize>> {
+    if row < start.row || row > end.row {
+        return None;
+    }
+    let lo = if row == start.row { start.byte } else { 0 };
+    let hi = if row == end.row { end.byte } else { text.len() };
+    let lo = clamp_char_boundary(text, lo);
+    let hi = clamp_char_boundary(text, hi);
+    (lo < hi).then_some(lo..hi)
+}
+
+fn diff_word_range(text: &str, pos: usize) -> Range<usize> {
+    let pos = pos.min(text.len());
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return 0..0;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let at = if pos < text.len() {
+        chars.partition_point(|&(start, _)| start < pos)
+    } else {
+        chars.len().saturating_sub(1)
+    };
+    let found = if at < chars.len() && is_word(chars[at].1) {
+        Some(at)
+    } else if at > 0 && is_word(chars[at - 1].1) {
+        Some(at - 1)
+    } else if let Some(index) = (at..chars.len()).find(|&index| is_word(chars[index].1)) {
+        Some(index)
+    } else {
+        (0..at).rev().find(|&index| is_word(chars[index].1))
+    };
+    let Some(index) = found else {
+        return pos..pos;
+    };
+    let mut lo = index;
+    while lo > 0 && is_word(chars[lo - 1].1) {
+        lo -= 1;
+    }
+    let mut hi = index;
+    while hi + 1 < chars.len() && is_word(chars[hi + 1].1) {
+        hi += 1;
+    }
+    let start = chars[lo].0;
+    let end = chars[hi].0 + chars[hi].1.len_utf8();
+    start..end
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiffCellHit {
+    row: usize,
+    side: DiffSelectionSide,
+    response: Response,
+}
+
 #[derive(Debug, Clone)]
 struct DiffViewState {
     title: String,
@@ -134,6 +293,7 @@ struct DiffViewState {
     pending_jump: Option<usize>,
     search: SearchState,
     expanded: bool,
+    selection: DiffSelection,
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +565,7 @@ struct CatState {
     loading: bool,
     search: SearchState,
     syntax: Option<CatSyntax>,
+    expanded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2191,6 +2352,7 @@ impl WorkbenchApp {
             loading: true,
             search: SearchState::default(),
             syntax: None,
+            expanded: false,
         });
         self.browser_pending += 1;
         self.browser.cat(&url, self.trust_cert);
@@ -2652,6 +2814,7 @@ impl WorkbenchApp {
             pending_jump,
             search: SearchState::default(),
             expanded: false,
+            selection: DiffSelection::default(),
         });
     }
 
@@ -5163,7 +5326,20 @@ impl WorkbenchApp {
         let title = format!("查看内容 · {tail}");
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
-        let _ = ui.dialog(key).w(880.0).title(title).children(|ui| {
+        let (window_width, window_height) = ui.window_size();
+        let expanded = cat.expanded;
+        let dialog_width = if expanded {
+            (window_width - 32.0).max(0.0)
+        } else {
+            880.0
+        };
+        let area_height = if expanded {
+            // 预留标题、地址、搜索框、底部按钮与面板内边距，避免底栏被裁切。
+            (window_height - 280.0).max(160.0)
+        } else {
+            0.0
+        };
+        let _ = ui.dialog(key).w(dialog_width).title(title).children(|ui| {
             ui.text(decode_svn_url(&cat.url))
                 .mono()
                 .text_size(14.0)
@@ -5239,14 +5415,18 @@ impl WorkbenchApp {
                 });
             }
             let area = {
-                let mut builder = Some(
-                    ui.textarea(&mut shown)
-                        .read_only()
-                        .mono()
-                        .no_wrap()
-                        .multiline(20)
-                        .w_fill(),
-                );
+                let mut textarea = ui
+                    .textarea(&mut shown)
+                    .read_only()
+                    .mono()
+                    .no_wrap()
+                    .w_fill();
+                if expanded {
+                    textarea = textarea.h(area_height);
+                } else {
+                    textarea = textarea.multiline(20);
+                }
+                let mut builder = Some(textarea);
                 if searchable {
                     for_each_visible_token(&syntax_cache.tokens, &matches, |range, kind| {
                         let input = builder.take().expect("textarea builder");
@@ -5297,6 +5477,20 @@ impl WorkbenchApp {
                         }
                     }
                 });
+                let (expand_label, expand_icon) = if expanded {
+                    ("还原", IconName::WindowRestore)
+                } else {
+                    ("放大", IconName::WindowMaximize)
+                };
+                if ui
+                    .button(expand_label)
+                    .icon(expand_icon)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    cat.expanded = !cat.expanded;
+                }
                 if ui.button("关闭").primary().small().clicked() {
                     close = true;
                 }
@@ -5527,6 +5721,7 @@ impl WorkbenchApp {
                 }
                 change_dirty = true;
             }
+            let mut cell_hits: Vec<DiffCellHit> = Vec::new();
             if document.rows.is_empty() {
                 ui.container(
                     Style::column()
@@ -5549,6 +5744,7 @@ impl WorkbenchApp {
                 let palette_rows = palette.clone();
                 let current_index = diff.search.current;
                 let selected_change_row = diff.selected_change;
+                let selection_for_rows = diff.selection.clone();
                 let list_resp = ui
                     .column()
                     .w_fill()
@@ -5557,6 +5753,8 @@ impl WorkbenchApp {
                     .rounded(8.0)
                     .children(|ui| {
                         draw_diff_column_header(ui, &palette_rows);
+                        let hits_ref = &mut cell_hits;
+                        let selection_rows = &selection_for_rows;
                         ui.list(rows_for.rows.len())
                             .row_height(24.0)
                             .h(list_height)
@@ -5572,6 +5770,8 @@ impl WorkbenchApp {
                                     &palette_rows,
                                     match_bg,
                                     current_bg,
+                                    selection_rows,
+                                    hits_ref,
                                 );
                             })
                     });
@@ -5580,6 +5780,7 @@ impl WorkbenchApp {
                     ui.scroll_to_row(&list_resp, row);
                 }
             }
+            handle_diff_selection_input(ui, &document, &mut diff.selection, &cell_hits);
             if truncated {
                 ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
                     .text_size(13.5)
@@ -7312,38 +7513,69 @@ fn draw_diff_text(
     inline_bg: Color,
     match_bg: Color,
     current_bg: Color,
-) {
+    selection: Option<Range<usize>>,
+) -> Option<Response> {
     if text.is_empty() {
-        return;
+        return None;
     }
-    if inline.is_empty() && entries.is_empty() {
-        ui.text(text)
-            .mono()
-            .text_size(13.5)
-            .text_color(color(fg))
-            .truncate()
-            .w_fill()
-            .selectable();
-        return;
-    }
-    let spans = diff_cell_spans(text, inline, entries, current_match);
-    ui.rich_text::<()>(|t| {
-        for span in &spans {
-            let run = t
-                .text(&text[span.range.clone()])
-                .mono()
-                .text_color(color(fg));
-            if let Some(is_current) = span.search {
-                run.bg(if is_current { current_bg } else { match_bg });
-            } else if span.inline {
-                run.bg(inline_bg);
-            }
+    let selection_span = selection.and_then(|range| {
+        let start = clamp_char_boundary(text, range.start);
+        let end = clamp_char_boundary(text, range.end);
+        if start >= end {
+            return None;
         }
-    })
-    .w_fill()
-    .truncate()
-    .text_size(13.5)
-    .selectable();
+        let font = Font::mono(13.5);
+        let fonts = ui.font_system();
+        let x0 = fonts.caret_x(font, text, cpui::TextDirection::Ltr, start);
+        let x1 = fonts.caret_x(font, text, cpui::TextDirection::Ltr, end);
+        Some((x0.min(x1), (x1 - x0).abs()))
+    });
+    let spans = if inline.is_empty() && entries.is_empty() {
+        None
+    } else {
+        Some(diff_cell_spans(text, inline, entries, current_match))
+    };
+    Some(
+        ui.container(Style::stack().w_fill().h(24.0))
+            .children(|ui| {
+                let response = ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| {
+                    if let Some((x, width)) = selection_span {
+                        p.rect(Rect::new(x, 0.0, width, 24.0), p.theme().selection);
+                    }
+                });
+                match spans {
+                    None => {
+                        ui.text(text)
+                            .mono()
+                            .text_size(13.5)
+                            .text_color(color(fg))
+                            .line_height(24.0)
+                            .truncate()
+                            .w_fill();
+                    }
+                    Some(spans) => {
+                        ui.rich_text::<()>(|t| {
+                            for span in &spans {
+                                let run = t
+                                    .text(&text[span.range.clone()])
+                                    .mono()
+                                    .text_color(color(fg));
+                                if let Some(is_current) = span.search {
+                                    run.bg(if is_current { current_bg } else { match_bg });
+                                } else if span.inline {
+                                    run.bg(inline_bg);
+                                }
+                            }
+                        })
+                        .w_fill()
+                        .truncate()
+                        .text_size(13.5)
+                        .line_height(24.0);
+                    }
+                }
+                response
+            }),
+    )
 }
 
 fn diff_cell_colors(
@@ -7385,6 +7617,7 @@ fn diff_cell_colors(
 fn draw_diff_cell(
     ui: &mut Ui<'_>,
     row_index: usize,
+    side: DiffSelectionSide,
     cell: Option<&DiffCell>,
     requested: DiffMatchCell,
     matches: &DiffMatches,
@@ -7395,6 +7628,8 @@ fn draw_diff_cell(
     inline_bg: Color,
     match_bg: Color,
     current_bg: Color,
+    selection: &DiffSelection,
+    hits: &mut Vec<DiffCellHit>,
 ) {
     ui.row()
         .w(Sizing::FILL)
@@ -7415,7 +7650,8 @@ fn draw_diff_cell(
                 });
             if let Some(cell) = cell {
                 let entries = matches.cell_entries(row_index, requested);
-                draw_diff_text(
+                let selected = selection.range_for_cell(row_index, side, &cell.text);
+                if let Some(response) = draw_diff_text(
                     ui,
                     &cell.text,
                     &cell.inline,
@@ -7425,7 +7661,14 @@ fn draw_diff_cell(
                     inline_bg,
                     match_bg,
                     current_bg,
-                );
+                    selected,
+                ) {
+                    hits.push(DiffCellHit {
+                        row: row_index,
+                        side,
+                        response,
+                    });
+                }
             }
         });
 }
@@ -7441,6 +7684,8 @@ fn draw_diff_row(
     palette: &Palette,
     match_bg: Color,
     current_bg: Color,
+    selection: &DiffSelection,
+    hits: &mut Vec<DiffCellHit>,
 ) {
     let deleted_inline_bg = color(palette.diff.deleted_inline_bg);
     let added_inline_bg = color(palette.diff.added_inline_bg);
@@ -7453,6 +7698,7 @@ fn draw_diff_row(
         };
         let text = row.note.as_deref().unwrap_or("");
         let entries = matches.cell_entries(row_index, DiffMatchCell::Full);
+        let selected = selection.range_for_cell(row_index, DiffSelectionSide::Full, text);
         ui.row()
             .w_fill()
             .h(24.0)
@@ -7460,7 +7706,7 @@ fn draw_diff_row(
             .px(8.0)
             .bg(color(bg))
             .children(|ui| {
-                draw_diff_text(
+                if let Some(response) = draw_diff_text(
                     ui,
                     text,
                     &[],
@@ -7470,7 +7716,14 @@ fn draw_diff_row(
                     deleted_inline_bg,
                     match_bg,
                     current_bg,
-                );
+                    selected,
+                ) {
+                    hits.push(DiffCellHit {
+                        row: row_index,
+                        side: DiffSelectionSide::Full,
+                        response,
+                    });
+                }
             });
         return;
     }
@@ -7492,6 +7745,7 @@ fn draw_diff_row(
         draw_diff_cell(
             ui,
             row_index,
+            DiffSelectionSide::Left,
             row.left.as_ref(),
             DiffMatchCell::Left,
             matches,
@@ -7502,6 +7756,8 @@ fn draw_diff_row(
             deleted_inline_bg,
             match_bg,
             current_bg,
+            selection,
+            hits,
         );
         ui.container(Style::row().w(1.0).h(24.0).bg(color(palette.border)))
             .children(|_| {});
@@ -7510,6 +7766,7 @@ fn draw_diff_row(
         draw_diff_cell(
             ui,
             row_index,
+            DiffSelectionSide::Right,
             row.right.as_ref(),
             DiffMatchCell::Right,
             matches,
@@ -7520,8 +7777,277 @@ fn draw_diff_row(
             added_inline_bg,
             match_bg,
             current_bg,
+            selection,
+            hits,
         );
     });
+}
+
+fn diff_hit_byte(ui: &Ui<'_>, hit: &DiffCellHit, text: &str, at: (f32, f32)) -> usize {
+    let rect = hit.response.rect();
+    let byte = ui.font_system().index_at(
+        Font::mono(13.5),
+        text,
+        cpui::TextDirection::Ltr,
+        at.0 - rect.x,
+    );
+    clamp_char_boundary(text, byte)
+}
+
+fn diff_drag_target(
+    hits: &[DiffCellHit],
+    pointer: (f32, f32),
+    side: DiffSelectionSide,
+) -> Option<&DiffCellHit> {
+    let contains = |rect: Rect| {
+        pointer.0 >= rect.x
+            && pointer.0 <= rect.x + rect.w
+            && pointer.1 >= rect.y
+            && pointer.1 <= rect.y + rect.h
+    };
+    if let Some(hit) = hits
+        .iter()
+        .find(|hit| hit.side == side && contains(hit.response.rect()))
+    {
+        return Some(hit);
+    }
+    if let Some(row_hit) = hits.iter().find(|hit| {
+        pointer.1 >= hit.response.rect().y
+            && pointer.1 <= hit.response.rect().y + hit.response.rect().h
+    }) && let Some(hit) = hits
+        .iter()
+        .find(|hit| hit.row == row_hit.row && hit.side == side)
+    {
+        return Some(hit);
+    }
+    let distance = |rect: Rect| {
+        if pointer.1 < rect.y {
+            rect.y - pointer.1
+        } else if pointer.1 > rect.y + rect.h {
+            pointer.1 - (rect.y + rect.h)
+        } else {
+            0.0
+        }
+    };
+    hits.iter()
+        .filter(|hit| hit.side == side)
+        .min_by(|a, b| distance(a.response.rect()).total_cmp(&distance(b.response.rect())))
+}
+
+fn select_all_diff(
+    document: &DiffDocument,
+    selection: &mut DiffSelection,
+    clicked_side: Option<DiffSelectionSide>,
+) {
+    let side = clicked_side
+        .or_else(|| selection.anchor.map(|pos| pos.side))
+        .unwrap_or_else(|| {
+            if document
+                .rows
+                .iter()
+                .any(|row| row.left.as_ref().is_some_and(|cell| !cell.text.is_empty()))
+            {
+                DiffSelectionSide::Left
+            } else if document
+                .rows
+                .iter()
+                .any(|row| row.right.as_ref().is_some_and(|cell| !cell.text.is_empty()))
+            {
+                DiffSelectionSide::Right
+            } else {
+                DiffSelectionSide::Full
+            }
+        });
+    let mut first = None;
+    let mut last = None;
+    for (row_index, row) in document.rows.iter().enumerate() {
+        if diff_row_side_text(row, side).is_some_and(|text| !text.is_empty()) {
+            first.get_or_insert(row_index);
+            last = Some(row_index);
+        }
+    }
+    if let (Some(first), Some(last)) = (first, last) {
+        let end = diff_row_side_text(&document.rows[last], side).map_or(0, str::len);
+        selection.anchor = Some(DiffSelectionPos {
+            row: first,
+            side,
+            byte: 0,
+        });
+        selection.focus = Some(DiffSelectionPos {
+            row: last,
+            side,
+            byte: end,
+        });
+    }
+}
+
+fn handle_diff_selection_input(
+    ui: &mut Ui<'_>,
+    document: &DiffDocument,
+    selection: &mut DiffSelection,
+    hits: &[DiffCellHit],
+) {
+    let pointer = ui.input().pointer;
+    let pressed = ui.input().pressed;
+    let down = ui.input().down;
+    let released = ui.input().released;
+    let shift = ui.input().shift;
+    let mut changed = false;
+    let mut pressed_this_frame = false;
+
+    if let Some(target) = selection.menu_target {
+        selection.menu_target = hits
+            .iter()
+            .find(|hit| hit.response.id() == target.id())
+            .map(|hit| hit.response);
+    }
+    for hit in hits {
+        if hit.response.secondary_clicked() {
+            selection.menu_target = Some(hit.response);
+            selection.menu_side = Some(hit.side);
+        }
+        if pressed && hit.response.pressed() && !pressed_this_frame {
+            pressed_this_frame = true;
+            let at = pointer.unwrap_or((0.0, 0.0));
+            let now = ui.elapsed();
+            let count = match selection.last_press {
+                Some((time, pos, count))
+                    if now.saturating_sub(time) <= Duration::from_millis(500)
+                        && (at.0 - pos.0).abs() <= 4.0
+                        && (at.1 - pos.1).abs() <= 4.0 =>
+                {
+                    count + 1
+                }
+                _ => 1,
+            };
+            selection.last_press = Some((now, at, count));
+            let Some(text) = diff_row_side_text(&document.rows[hit.row], hit.side) else {
+                continue;
+            };
+            let byte = diff_hit_byte(ui, hit, text, at);
+            match count {
+                2 => {
+                    let word = diff_word_range(text, byte);
+                    selection.anchor = Some(DiffSelectionPos {
+                        row: hit.row,
+                        side: hit.side,
+                        byte: word.start,
+                    });
+                    selection.focus = Some(DiffSelectionPos {
+                        row: hit.row,
+                        side: hit.side,
+                        byte: word.end,
+                    });
+                }
+                n if n >= 3 => {
+                    selection.anchor = Some(DiffSelectionPos {
+                        row: hit.row,
+                        side: hit.side,
+                        byte: 0,
+                    });
+                    selection.focus = Some(DiffSelectionPos {
+                        row: hit.row,
+                        side: hit.side,
+                        byte: text.len(),
+                    });
+                }
+                _ => {
+                    let pos = DiffSelectionPos {
+                        row: hit.row,
+                        side: hit.side,
+                        byte,
+                    };
+                    if shift && let Some(anchor) = selection.anchor {
+                        let focus = if anchor.side == pos.side {
+                            DiffSelectionPos {
+                                row: pos.row,
+                                side: anchor.side,
+                                byte: pos.byte,
+                            }
+                        } else {
+                            DiffSelectionPos {
+                                row: pos.row,
+                                side: anchor.side,
+                                byte: 0,
+                            }
+                        };
+                        selection.focus = Some(focus);
+                    } else {
+                        selection.anchor = Some(pos);
+                        selection.focus = Some(pos);
+                    }
+                }
+            }
+            selection.dragging = true;
+            changed = true;
+        }
+    }
+    if selection.dragging
+        && down
+        && !pressed_this_frame
+        && let Some(anchor) = selection.anchor
+        && let Some(pointer) = pointer
+        && let Some(target) = diff_drag_target(hits, pointer, anchor.side)
+        && let Some(text) = diff_row_side_text(&document.rows[target.row], anchor.side)
+    {
+        let byte = diff_hit_byte(ui, target, text, pointer);
+        let focus = DiffSelectionPos {
+            row: target.row,
+            side: anchor.side,
+            byte,
+        };
+        if selection.focus != Some(focus) {
+            selection.focus = Some(focus);
+            changed = true;
+        }
+    }
+    if released {
+        selection.dragging = false;
+    }
+
+    if let Some(target) = selection.menu_target {
+        let locale = ui.locale();
+        let copy_enabled = selection.has_selection();
+        let mut menu_copy = false;
+        let mut menu_select_all = false;
+        let _ = ui.context_menu(&target).children(|ui| {
+            if ui
+                .menu_item(locale.copy)
+                .shortcut(Shortcut::command('c'))
+                .disabled(!copy_enabled)
+                .clicked()
+            {
+                menu_copy = true;
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item(locale.select_all)
+                .shortcut(Shortcut::command('a'))
+                .clicked()
+            {
+                menu_select_all = true;
+            }
+        });
+        if menu_copy {
+            let text = selection.selected_text(document);
+            if !text.is_empty() {
+                ui.copy_text(text);
+            }
+        }
+        if menu_select_all {
+            select_all_diff(document, selection, selection.menu_side);
+            changed = true;
+        }
+    }
+    if selection.has_selection() && ui.shortcut_pressed(Shortcut::command('c')) {
+        let text = selection.selected_text(document);
+        if !text.is_empty() {
+            ui.copy_text(text);
+        }
+    }
+    if changed {
+        ui.request_repaint();
+    }
 }
 
 fn draw_diff_column_header(ui: &mut Ui<'_>, palette: &Palette) {

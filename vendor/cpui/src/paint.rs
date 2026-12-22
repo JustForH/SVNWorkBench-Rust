@@ -281,14 +281,15 @@ fn paint_node<A: App>(
             let selected = (text.start + selection.start, text.start + selection.end);
             let m = frame.metrics(face);
             let line = metrics.line;
+            let area = clip.intersect(inner);
             let highlight = |frame: &mut Frame<'_>, (a, s): (u32, &str), dir, x: f32, top: f32| {
                 let lo = selected.0.max(a) as usize - a as usize;
                 let hi = (selected.1.min(a + s.len() as u32)).saturating_sub(a) as usize;
                 if lo < hi {
                     let (bands, n) = spans(frame, face, s, dir, lo..hi);
                     for &(x1, x2) in &bands[..n] {
-                        let band = Rect::new(x + x1, top, x2 - x1, line);
-                        frame.rect_clipped(band, 0.0, theme.selection, clip);
+                        let band = Rect::new(x + x1, top, x2 - x1, metrics.advance);
+                        frame.rect_clipped(band, 0.0, theme.selection, area);
                     }
                 }
             };
@@ -356,6 +357,7 @@ fn paint_node<A: App>(
             };
             let m = frame.metrics(face);
             let line = (m.ascent + m.descent).ceil();
+            let band_height = (*advance).max(line);
             let color = if *placeholder {
                 theme.muted_foreground
             } else {
@@ -374,7 +376,7 @@ fn paint_node<A: App>(
                 .all(|pair| pair[0].0.end <= pair[1].0.start);
             for (i, &(a, b)) in lines.iter().enumerate() {
                 let top = inner.y + i as f32 * advance - scroll.1;
-                if top + line < area.y || top > area.bottom() {
+                if top + band_height < area.y || top > area.bottom() {
                     continue;
                 }
                 let baseline = baseline_of(frame, top, &m, line);
@@ -392,7 +394,7 @@ fn paint_node<A: App>(
                     let (bands, n) =
                         spans(frame, face, s, dir, (lo - a) as usize..(hi - a) as usize);
                     for &(x1, x2) in &bands[..n] {
-                        let band = Rect::new(x0 + x1, top, x2 - x1, line);
+                        let band = Rect::new(x0 + x1, top, x2 - x1, band_height);
                         frame.rect_clipped(band, 0.0, *color, area);
                     }
                 }
@@ -402,14 +404,14 @@ fn paint_node<A: App>(
                     let range = (lo.min(b) - a) as usize..(hi.max(lo) - a) as usize;
                     let (bands, n) = spans(frame, face, s, dir, range);
                     for &(x1, x2) in &bands[..n] {
-                        let band = Rect::new(x0 + x1, top, x2 - x1, line);
+                        let band = Rect::new(x0 + x1, top, x2 - x1, band_height);
                         frame.rect_clipped(band, 0.0, theme.selection, area);
                     }
                     if sel.end > b {
                         let tail = *size * 0.3;
                         let end = x0 + frame.caret_x(face, s, dir, s.len());
                         let x = if dir.is_rtl() { end - tail } else { end };
-                        let band = Rect::new(x, top, tail, line);
+                        let band = Rect::new(x, top, tail, band_height);
                         frame.rect_clipped(band, 0.0, theme.selection, area);
                     }
                 }
