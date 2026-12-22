@@ -90,6 +90,8 @@
 
 环境要求：Linux x86_64 或 ARM64（amd64 / arm64）、glibc ≥ 2.23、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行，仓库集合根网页索引需要 `curl`，`zenity` / `kdialog` 为可选的目录选择对话框（测试还需 `svnadmin`）。
 
+> 首次运行前请确认系统已安装 `svn` 与 `curl`（Debian/Ubuntu 可执行 `sudo apt install subversion curl`）。使用 AppImage 时还需系统提供 X11/Wayland 相关图形库（如 `libxkbcommon-x11`）；缺少这些依赖时，SVN 功能不可用，应用也可能无法打开窗口。
+
 ```bash
 cargo run -p svnwb --bin svnworkbench
 cargo build -p svnwb && ./target/debug/svnworkbench
