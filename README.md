@@ -29,7 +29,7 @@
 - 仓库集合根：`svn list` 识别为集合根时回退 HTTP(S) 网页索引（curl，2 MiB / 30 秒上限，复用同源缓存凭据并支持信任证书）；集合根禁止检出、导出与查看记录。
 - 操作条与右键菜单：检出到…、导出到…（目标已存在时确认 `--force`）、查看内容、刷新节点、复制解码后的地址、查看提交记录。
 - 检出/更新选择框：文件级勾选、文件夹/文件类型图标、20px 自绘复选框（28px 点击热区）、懒加载展开、全部勾选/全部取消/反选、排除/恢复清单、同源工作副本状态初始化勾选、异源/文件占用/非空非工作副本校验；通过逐层 `set-depth`（exclude/immediates/infinity）执行检出与增量更新。
-- 查看内容：`svn cat` 原始字节 → 自动识别编码并支持手动切换、二进制提示、2 万行截断、只读等宽文本显示；按文件扩展名/shebang 轻量识别 C/C++、Python、Rust、Java、Go、JavaScript/TypeScript、C#、Kotlin、Swift、Shell、JSON/JSONC、XML、HTML、CSS/SCSS/Less、SQL、YAML、TOML 并按当前主题进行语法高亮；支持放大/还原（放大后随应用窗口尺寸自适应，底部按钮不被裁切）；支持 `Ctrl+F` 聚焦搜索框，ASCII 大小写不敏感（中文等非 ASCII 精确匹配）、全部匹配高亮与当前匹配强调（匹配区间保留搜索背景与默认前景，避免与语法色叠加影响可读性）、Enter/Shift+Enter 或上/下一个循环定位并滚动到匹配处。
+- 查看内容：`svn cat` 原始字节 → 自动识别编码并支持手动切换、二进制提示、2 万行截断、只读等宽文本显示；按文件扩展名/shebang 轻量识别 C/C++、Python、Rust、Java、Go、JavaScript/TypeScript、C#、Kotlin、Swift、Shell、JSON/JSONC、XML、HTML、CSS/SCSS/Less、SQL、YAML、TOML、INI/CFG/CONF/Properties 并按当前主题进行语法高亮；支持放大/还原（放大后随应用窗口尺寸自适应，底部按钮不被裁切）；支持 `Ctrl+F` 聚焦搜索框，ASCII 大小写不敏感（中文等非 ASCII 精确匹配）、全部匹配高亮与当前匹配强调（匹配区间保留搜索背景与默认前景，避免与语法色叠加影响可读性）、Enter/Shift+Enter 或上/下一个循环定位并滚动到匹配处。
 
 ### 提交历史与差异
 

@@ -30,6 +30,7 @@ pub enum Language {
     Sql,
     Yaml,
     Toml,
+    Ini,
 }
 
 /// token 语义类型；对应的前景色由界面主题决定。
@@ -98,6 +99,7 @@ fn language_from_extension(ext: &str) -> Option<Language> {
         "sql" | "psql" | "mysql" => Language::Sql,
         "yml" | "yaml" => Language::Yaml,
         "toml" => Language::Toml,
+        "ini" | "cfg" | "conf" | "properties" => Language::Ini,
         _ => return None,
     })
 }
@@ -108,6 +110,7 @@ fn language_from_name(name: &str) -> Option<Language> {
         | ".zprofile" | ".zlogin" | ".zlogout" | ".kshrc" | ".ashrc" | "pkgbuild" | "apkbuild" => {
             Language::Shell
         }
+        ".editorconfig" => Language::Ini,
         _ => return None,
     })
 }
@@ -443,6 +446,7 @@ pub fn tokenize(language: Option<Language>, text: &str) -> Vec<Token> {
         Language::Sql => lex_sql(&mut lexer),
         Language::Yaml => lex_yaml(&mut lexer),
         Language::Toml => lex_toml(&mut lexer),
+        Language::Ini => lex_ini(&mut lexer),
         other => lex_clike(&mut lexer, other),
     }
     lexer.tokens
@@ -3058,6 +3062,192 @@ fn lex_toml(lx: &mut Lexer) {
     }
 }
 
+fn ini_find_separator(lx: &Lexer, start: usize, end: usize) -> Option<usize> {
+    let mut quote = 0u8;
+    let mut at = start;
+    while at < end {
+        let byte = lx.bytes[at];
+        if quote != 0 {
+            if byte == b'\\' && quote == b'"' {
+                at += 2;
+                continue;
+            }
+            if byte == quote {
+                quote = 0;
+            }
+            at += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = byte,
+            b'=' | b':' => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+fn ini_find_comment(lx: &Lexer, start: usize, end: usize) -> Option<usize> {
+    let mut quote = 0u8;
+    let mut at = start;
+    while at < end {
+        let byte = lx.bytes[at];
+        if quote != 0 {
+            if byte == b'\\' && quote == b'"' {
+                at += 2;
+                continue;
+            }
+            if byte == quote {
+                quote = 0;
+            }
+            at += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"') {
+            quote = byte;
+            at += 1;
+            continue;
+        }
+        if matches!(byte, b';' | b'#' | b'!')
+            && at > start
+            && lx.bytes[at - 1].is_ascii_whitespace()
+            && lx.bytes[start..at]
+                .iter()
+                .any(|byte| !byte.is_ascii_whitespace())
+        {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn lex_ini_value(lx: &mut Lexer, start: usize, end: usize) {
+    let mut at = start;
+    while at < end {
+        let Some(&byte) = lx.bytes.get(at) else { break };
+        if byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'!') {
+            at += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"') {
+            let token_start = at;
+            at += 1;
+            while at < end {
+                let current = lx.bytes[at];
+                if current == byte {
+                    at += 1;
+                    break;
+                }
+                if current == b'\\' && byte == b'"' {
+                    at += 1;
+                    if at < end {
+                        at += 1;
+                    }
+                    continue;
+                }
+                at += 1;
+            }
+            lx.push(token_start, at, TokenKind::String);
+            continue;
+        }
+        if byte.is_ascii_digit()
+            || (matches!(byte, b'+' | b'-' | b'.')
+                && lx.bytes.get(at + 1).is_some_and(u8::is_ascii_digit))
+        {
+            let token_start = at;
+            if matches!(byte, b'+' | b'-' | b'.') {
+                at += 1;
+            }
+            while at < end && (lx.bytes[at].is_ascii_digit() || lx.bytes[at] == b'_') {
+                at += 1;
+            }
+            if at < end
+                && lx.bytes[at] == b'.'
+                && lx.bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
+            {
+                at += 1;
+                while at < end && (lx.bytes[at].is_ascii_digit() || lx.bytes[at] == b'_') {
+                    at += 1;
+                }
+            }
+            lx.push(token_start, at, TokenKind::Number);
+            continue;
+        }
+        if is_word_start(byte) {
+            let token_start = at;
+            at += 1;
+            while at < end && is_word_char(lx.bytes[at]) {
+                at += 1;
+            }
+            let word = &lx.text[token_start..at];
+            if matches!(
+                word.to_ascii_lowercase().as_str(),
+                "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none"
+            ) {
+                lx.push(token_start, at, TokenKind::Constant);
+            }
+            continue;
+        }
+        at += 1;
+    }
+}
+
+fn lex_ini(lx: &mut Lexer) {
+    let len = lx.bytes.len();
+    let mut line_start = 0usize;
+    while line_start < len {
+        let mut line_end = line_start;
+        while line_end < len && lx.bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let mut content_end = line_end;
+        if content_end > line_start && lx.bytes[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        let mut first = line_start;
+        while first < content_end && matches!(lx.bytes[first], b' ' | b'\t') {
+            first += 1;
+        }
+        if first < content_end {
+            let byte = lx.bytes[first];
+            if matches!(byte, b';' | b'#' | b'!') {
+                lx.push(first, content_end, TokenKind::Comment);
+            } else if byte == b'[' {
+                let mut close = first + 1;
+                while close < content_end && lx.bytes[close] != b']' {
+                    close += 1;
+                }
+                let header_end = (close + 1).min(content_end);
+                lx.push(first, header_end, TokenKind::Property);
+                if let Some(comment) = ini_find_comment(lx, header_end, content_end) {
+                    lx.push(comment, content_end, TokenKind::Comment);
+                }
+            } else if let Some(separator) = ini_find_separator(lx, first, content_end) {
+                let mut key_end = separator;
+                while key_end > first && lx.bytes[key_end - 1].is_ascii_whitespace() {
+                    key_end -= 1;
+                }
+                if key_end > first {
+                    lx.push(first, key_end, TokenKind::Property);
+                }
+                let value_start = separator + 1;
+                let comment = ini_find_comment(lx, value_start, content_end);
+                let value_end = comment.unwrap_or(content_end);
+                lex_ini_value(lx, value_start, value_end);
+                if let Some(comment) = comment {
+                    lx.push(comment, content_end, TokenKind::Comment);
+                }
+            }
+        }
+        if line_end >= len {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3155,6 +3345,9 @@ mod tests {
             ("https://example.com/query.sql", Language::Sql),
             ("https://example.com/ci.yml", Language::Yaml),
             ("https://example.com/Cargo.toml", Language::Toml),
+            ("https://example.com/config.ini", Language::Ini),
+            ("https://example.com/settings.CFG", Language::Ini),
+            ("https://example.com/.editorconfig", Language::Ini),
         ] {
             assert_eq!(language_for_url(url, ""), Some(language), "{url}");
         }
@@ -3280,6 +3473,18 @@ fn main() { let s = r#"hi"#; println!("{}", s); }"###;
         assert!(kinds_for(toml, &toml_tokens, TokenKind::Number).contains(&"1"));
         assert!(kinds_for(toml, &toml_tokens, TokenKind::Constant).contains(&"true"));
 
+        let ini = "[server]\nhost = \"localhost\" ; 注释\nport = 8080\nenabled = true\n; 全行注释\n[中文]\n路径 = \"/tmp/中文\"\n";
+        let ini_tokens = tokenize_language(Language::Ini, ini);
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Property).contains(&"[server]"));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Property).contains(&"host"));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Property).contains(&"路径"));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::String).contains(&"\"localhost\""));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::String).contains(&"\"/tmp/中文\""));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Number).contains(&"8080"));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Constant).contains(&"true"));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Comment).contains(&"; 注释"));
+        assert!(kinds_for(ini, &ini_tokens, TokenKind::Comment).contains(&"; 全行注释"));
+
         let samples: &[(Language, &str, TokenKind, &str)] = &[
             (
                 Language::C,
@@ -3366,6 +3571,7 @@ fn main() { let s = r#"hi"#; println!("{}", s); }"###;
             Language::Sql,
             Language::Yaml,
             Language::Toml,
+            Language::Ini,
         ];
         for language in samples {
             for text in [
