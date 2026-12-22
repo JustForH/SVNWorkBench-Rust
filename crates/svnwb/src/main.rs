@@ -47,8 +47,147 @@ fn main() {
         }
     }
 
+    if let Err(message) = preflight() {
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
+
     if let Err(err) = svnwb_app::run(started_at, wc) {
         eprintln!("SVNWorkBench 启动失败：{err}");
         std::process::exit(1);
+    }
+}
+
+/// 启动前依赖预检。
+///
+/// 图形库缺失时，底层窗口库会在加载动态库时直接 panic，用户只看到
+/// 「点了没反应」或一串堆栈。这里提前检查关键动态库，缺失时用
+/// 人话说明缺什么、怎么装，并以普通错误退出。`svn` 命令缺失只警告
+/// 不拦截：主界面仍可打开，SVN 功能会不可用。
+fn preflight() -> Result<(), String> {
+    if !command_available("svn") {
+        eprintln!(
+            "警告：未找到 svn 命令，SVN 功能将不可用。\
+             Debian/Ubuntu 可执行 sudo apt install subversion 安装。"
+        );
+    }
+    preflight_gui_libs()
+}
+
+#[cfg(target_os = "linux")]
+fn preflight_gui_libs() -> Result<(), String> {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_wayland && !has_x11 {
+        // 没有图形会话时交给窗口库自己报错，这里不猜测。
+        return Ok(());
+    }
+    let required: &[&str] = if has_wayland && !has_x11 {
+        &["libxkbcommon.so.0"]
+    } else {
+        &[
+            "libxkbcommon-x11.so.0",
+            "libxcb-xkb.so.1",
+            "libxkbcommon.so.0",
+        ]
+    };
+    let cache = std::fs::read("/etc/ld.so.cache").unwrap_or_default();
+    let search_dirs = library_search_dirs();
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|name| !soname_available(name, &cache, &search_dirs))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing_libs_message(&missing))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preflight_gui_libs() -> Result<(), String> {
+    Ok(())
+}
+
+fn missing_libs_message(missing: &[&str]) -> String {
+    format!(
+        "SVNWorkBench 无法启动：缺少图形库 {}。\n\
+         Debian/Ubuntu 可执行：sudo apt install libxkbcommon-x11-0 libxcb-xkb1\n\
+         UOS/麒麟等发行版请用系统软件包管理器安装同名软件包后重试。",
+        missing.join("、")
+    )
+}
+
+/// 动态库是否可用：在 ld.so 缓存中出现，或在搜索目录中存在同名文件。
+fn soname_available(name: &str, ld_cache: &[u8], search_dirs: &[std::path::PathBuf]) -> bool {
+    if !ld_cache.is_empty()
+        && ld_cache
+            .windows(name.len())
+            .any(|window| window == name.as_bytes())
+    {
+        return true;
+    }
+    search_dirs.iter().any(|dir| dir.join(name).exists())
+}
+
+fn library_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("LD_LIBRARY_PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    for dir in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/usr/local/lib",
+        "/lib",
+    ] {
+        dirs.push(std::path::PathBuf::from(dir));
+    }
+    dirs
+}
+
+fn command_available(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soname_found_in_ld_cache() {
+        let cache = b"....libxkbcommon-x11.so.0....libxcb-xkb.so.1....";
+        assert!(soname_available("libxkbcommon-x11.so.0", cache, &[]));
+        assert!(soname_available("libxcb-xkb.so.1", cache, &[]));
+        assert!(!soname_available("libxkbcommon.so.0", cache, &[]));
+    }
+
+    #[test]
+    fn soname_found_in_search_dir() {
+        let dir = std::env::temp_dir().join("svnwb-preflight-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libxkbcommon.so.0"), b"").unwrap();
+        assert!(soname_available(
+            "libxkbcommon.so.0",
+            &[],
+            std::slice::from_ref(&dir)
+        ));
+        assert!(!soname_available("libxcb-xkb.so.1", &[], &[dir]));
+    }
+
+    #[test]
+    fn missing_message_names_libs_and_install_command() {
+        let message = missing_libs_message(&["libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]);
+        assert!(message.contains("libxkbcommon-x11.so.0"));
+        assert!(message.contains("libxcb-xkb.so.1"));
+        assert!(message.contains("sudo apt install"));
+        assert!(!message.contains("panic"));
     }
 }
