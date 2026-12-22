@@ -1037,6 +1037,57 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.type_text("zz");
     harness.advance(Duration::from_millis(30));
     assert!(harness.find(Role::Label, "无匹配").is_some());
+
+    // 放大/还原差异窗口：大窗口下使用几乎整个应用窗口，并随窗口尺寸变化。
+    harness.resize(1440, 900);
+    let normal_rect = harness
+        .find(Role::Dialog, "差异对比 · a.txt")
+        .expect("diff dialog after resize")
+        .rect();
+    harness.click(Role::Button, "放大");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Button, "还原").is_some());
+    let expanded_rect = harness
+        .find(Role::Dialog, "差异对比 · a.txt")
+        .expect("expanded diff dialog")
+        .rect();
+    assert!(
+        expanded_rect.w > normal_rect.w + 200.0,
+        "放大的差异窗口应明显加宽：{normal_rect:?} -> {expanded_rect:?}"
+    );
+    assert!(
+        expanded_rect.h > normal_rect.h + 100.0,
+        "放大的差异窗口应明显加高：{normal_rect:?} -> {expanded_rect:?}"
+    );
+    assert!(
+        expanded_rect.x >= 0.0
+            && expanded_rect.y >= 0.0
+            && expanded_rect.x + expanded_rect.w <= 1440.0
+            && expanded_rect.y + expanded_rect.h <= 900.0,
+        "放大的差异窗口应位于窗口内：{expanded_rect:?}"
+    );
+    harness.resize(1680, 1020);
+    let larger_rect = harness
+        .find(Role::Dialog, "差异对比 · a.txt")
+        .expect("resized expanded diff dialog")
+        .rect();
+    assert!(
+        larger_rect.w > expanded_rect.w + 150.0 && larger_rect.h > expanded_rect.h + 80.0,
+        "放大状态应随应用窗口继续扩展：{expanded_rect:?} -> {larger_rect:?}"
+    );
+    harness.click(Role::Button, "还原");
+    harness.advance(Duration::from_millis(30));
+    let restored_rect = harness
+        .find(Role::Dialog, "差异对比 · a.txt")
+        .expect("restored diff dialog")
+        .rect();
+    assert!(harness.find(Role::Button, "放大").is_some());
+    assert!(
+        restored_rect.w <= 1080.0 && restored_rect.h < larger_rect.h,
+        "还原后应回到标准尺寸：{restored_rect:?}"
+    );
+    harness.resize(1120, 780);
+
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(!harness.app.diff_view_open());

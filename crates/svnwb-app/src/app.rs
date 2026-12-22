@@ -133,6 +133,7 @@ struct DiffViewState {
     selected_change: Option<usize>,
     pending_jump: Option<usize>,
     search: SearchState,
+    expanded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2650,6 +2651,7 @@ impl WorkbenchApp {
             selected_change,
             pending_jump,
             search: SearchState::default(),
+            expanded: false,
         });
     }
 
@@ -5342,7 +5344,20 @@ impl WorkbenchApp {
         let title = format!("差异对比 · {}", diff.title);
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
-        let _ = ui.dialog(key).w(1080.0).title(title).children(|ui| {
+        let (window_width, window_height) = ui.window_size();
+        let expanded = diff.expanded;
+        let dialog_width = if expanded {
+            (window_width - 32.0).max(0.0)
+        } else {
+            1080.0
+        };
+        let list_height = if expanded {
+            let reserved = if truncated { 278.0 } else { 250.0 };
+            (window_height - reserved).max(240.0)
+        } else {
+            440.0
+        };
+        let _ = ui.dialog(key).w(dialog_width).title(title).children(|ui| {
             let change_count = document.change_count();
             let selected_change = diff.selected_change;
             let change_label = if change_count == 0 {
@@ -5541,8 +5556,10 @@ impl WorkbenchApp {
                     .rounded(8.0)
                     .children(|ui| {
                         draw_diff_column_header(ui, &palette_rows);
-                        ui.list(rows_for.rows.len()).row_height(24.0).h(440.0).show(
-                            move |ui, row_index| {
+                        ui.list(rows_for.rows.len())
+                            .row_height(24.0)
+                            .h(list_height)
+                            .show(move |ui, row_index| {
                                 let row = &rows_for.rows[row_index];
                                 draw_diff_row(
                                     ui,
@@ -5555,8 +5572,7 @@ impl WorkbenchApp {
                                     match_bg,
                                     current_bg,
                                 );
-                            },
-                        )
+                            })
                     });
                 if let Some(row) = jump_line.take() {
                     let row = row.min(document.rows.len().saturating_sub(1));
@@ -5573,6 +5589,19 @@ impl WorkbenchApp {
                     .text_size(13.0)
                     .text_color(color(palette.dim));
                 ui.spacer();
+                let (expand_label, expand_icon) = if expanded {
+                    ("还原", IconName::WindowRestore)
+                } else {
+                    ("放大", IconName::WindowMaximize)
+                };
+                if ui
+                    .button(expand_label)
+                    .icon(expand_icon)
+                    .outline()
+                    .clicked()
+                {
+                    diff.expanded = !diff.expanded;
+                }
                 if ui
                     .button("复制全部")
                     .icon(IconName::Copy)
