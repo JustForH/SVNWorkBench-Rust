@@ -5352,7 +5352,8 @@ impl WorkbenchApp {
             1080.0
         };
         let list_height = if expanded {
-            let reserved = if truncated { 278.0 } else { 250.0 };
+            // 预留标题、工具栏、搜索框、表头、底部按钮与面板内边距，避免底栏被裁切。
+            let reserved = if truncated { 308.0 } else { 280.0 };
             (window_height - reserved).max(240.0)
         } else {
             440.0

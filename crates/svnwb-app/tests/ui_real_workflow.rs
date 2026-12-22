@@ -1066,6 +1066,16 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
             && expanded_rect.y + expanded_rect.h <= 900.0,
         "放大的差异窗口应位于窗口内：{expanded_rect:?}"
     );
+    for name in ["还原", "复制全部", "关闭"] {
+        let button = harness.get(Role::Button, name).rect();
+        assert!(
+            button.x >= expanded_rect.x
+                && button.y >= expanded_rect.y
+                && button.x + button.w <= expanded_rect.x + expanded_rect.w - 8.0
+                && button.y + button.h <= expanded_rect.y + expanded_rect.h - 8.0,
+            "放大后按钮“{name}”不应被弹窗边缘遮挡：button={button:?} dialog={expanded_rect:?}"
+        );
+    }
     harness.resize(1680, 1020);
     let larger_rect = harness
         .find(Role::Dialog, "差异对比 · a.txt")
@@ -1075,6 +1085,16 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         larger_rect.w > expanded_rect.w + 150.0 && larger_rect.h > expanded_rect.h + 80.0,
         "放大状态应随应用窗口继续扩展：{expanded_rect:?} -> {larger_rect:?}"
     );
+    for name in ["还原", "复制全部", "关闭"] {
+        let button = harness.get(Role::Button, name).rect();
+        assert!(
+            button.x >= larger_rect.x
+                && button.y >= larger_rect.y
+                && button.x + button.w <= larger_rect.x + larger_rect.w - 8.0
+                && button.y + button.h <= larger_rect.y + larger_rect.h - 8.0,
+            "继续放大后按钮“{name}”不应被弹窗边缘遮挡：button={button:?} dialog={larger_rect:?}"
+        );
+    }
     harness.click(Role::Button, "还原");
     harness.advance(Duration::from_millis(30));
     let restored_rect = harness
