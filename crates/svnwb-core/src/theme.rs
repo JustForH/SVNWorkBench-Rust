@@ -78,6 +78,9 @@ impl fmt::Display for Rgb {
 
 const WHITE: Rgb = Rgb::new(255, 255, 255);
 const BLACK: Rgb = Rgb::new(0, 0, 0);
+/// 浅色差异视图整行背景（新增 / 删除）。
+const DIFF_ADDED_BG_LIGHT: Rgb = Rgb::new(0xE6, 0xFF, 0xEC);
+const DIFF_DELETED_BG_LIGHT: Rgb = Rgb::new(0xFF, 0xEB, 0xE9);
 
 /// 与 Python `round()` 对齐：恰好 .5 时取偶数。
 fn py_round(value: f64) -> u8 {
@@ -316,12 +319,12 @@ const DAY_TOKENS: ThemeTokens = ThemeTokens {
         hex(0x16805F),
     ],
     diff_added: DiffTone {
-        bg: hex(0xE7F2EB),
+        bg: DIFF_ADDED_BG_LIGHT,
         inline_bg: hex(0xC5E0D2),
         fg: hex(0x2F6654),
     },
     diff_deleted: DiffTone {
-        bg: hex(0xF8EAE8),
+        bg: DIFF_DELETED_BG_LIGHT,
         inline_bg: hex(0xECC8C2),
         fg: hex(0x8E4740),
     },
@@ -348,12 +351,12 @@ const PAPER_TOKENS: ThemeTokens = ThemeTokens {
         hex(0x157A5A),
     ],
     diff_added: DiffTone {
-        bg: hex(0xE9F1E8),
+        bg: DIFF_ADDED_BG_LIGHT,
         inline_bg: hex(0xC7DEC9),
         fg: hex(0x356653),
     },
     diff_deleted: DiffTone {
-        bg: hex(0xF6E7E2),
+        bg: DIFF_DELETED_BG_LIGHT,
         inline_bg: hex(0xE9C8BE),
         fg: hex(0x8D473B),
     },
@@ -707,8 +710,8 @@ pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
     let warning = ensure_contrast(Rgb::new(0x9a, 0x62, 0x00), panel, 3.0);
     let error = ensure_contrast(spec.primary, panel, 3.0);
     let dim = spec.text_dim.mix(panel, 0.25);
-    let diff_added = soft_diff_tone(status_add, panel, spec.text, dark);
-    let diff_deleted = soft_diff_tone(status_del, panel, spec.text, dark);
+    let diff_added = soft_diff_tone(status_add, panel, spec.text, dark, DIFF_ADDED_BG_LIGHT);
+    let diff_deleted = soft_diff_tone(status_del, panel, spec.text, dark, DIFF_DELETED_BG_LIGHT);
     build_palette(PaletteSeed {
         dark,
         frame,
@@ -733,9 +736,9 @@ pub fn palette_for_spec(spec: &ThemeSpec) -> Palette {
 }
 
 /// 自定义主题按状态色向正文色靠拢，生成低饱和的差异红/绿与同色系底色。
-fn soft_diff_tone(accent: Rgb, card: Rgb, text: Rgb, dark: bool) -> DiffTone {
+fn soft_diff_tone(accent: Rgb, card: Rgb, text: Rgb, dark: bool, light_bg: Rgb) -> DiffTone {
     let soft = accent.mix(text, if dark { 0.30 } else { 0.25 });
-    let bg = card.mix(soft, if dark { 0.18 } else { 0.14 });
+    let bg = if dark { card.mix(soft, 0.18) } else { light_bg };
     let inline_bg = bg.mix(soft, if dark { 0.28 } else { 0.24 });
     let fg = ensure_contrast(ensure_contrast(soft, bg, 4.0), inline_bg, 4.0);
     DiffTone { bg, inline_bg, fg }
@@ -862,6 +865,15 @@ mod tests {
                 p.diff.deleted_fg.r > p.diff.deleted_fg.g,
                 "{name} 删除差异应保持红色倾向"
             );
+        }
+    }
+
+    #[test]
+    fn light_themes_use_reference_diff_row_backgrounds() {
+        for name in ["晴昼", "宣纸"] {
+            let p = palette_for(name);
+            assert_eq!(p.diff.added_bg.to_hex(), "#e6ffec", "{name} 新增行背景");
+            assert_eq!(p.diff.deleted_bg.to_hex(), "#ffebe9", "{name} 删除行背景");
         }
     }
 
