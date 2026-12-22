@@ -209,10 +209,7 @@ mod tests {
 
     #[test]
     fn wayland_requires_libxkbcommon() {
-        assert_eq!(
-            missing_gui_libs(true, |_| false),
-            vec!["libxkbcommon.so.0"]
-        );
+        assert_eq!(missing_gui_libs(true, |_| false), vec!["libxkbcommon.so.0"]);
         assert!(missing_gui_libs(true, |_| true).is_empty());
     }
 
