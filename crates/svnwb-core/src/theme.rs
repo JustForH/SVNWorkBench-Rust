@@ -411,7 +411,7 @@ pub struct LogColors {
     pub info: Rgb,
 }
 
-/// 差异视图配色（新增绿 / 删除中性灰 / hunk 蓝）。
+/// 差异视图配色（新增绿 / 删除红 / hunk 蓝）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffColors {
     pub added_bg: Rgb,
@@ -527,9 +527,8 @@ fn build_palette(seed: PaletteSeed) -> Palette {
     } else {
         accent_fill.readable_on()
     };
-    let deleted_diff = if dark { hex(0x9DA1A8) } else { hex(0x70737D) };
     let added_bg = card.mix(git[1], mix_amt(0.14, 0.20));
-    let deleted_bg = card.mix(ink, mix_amt(0.065, 0.075));
+    let deleted_bg = card.mix(git[2], mix_amt(0.14, 0.20));
     let tree_bg = TreeBackgrounds {
         modified: card.mix(git[0], mix_amt(0.10, 0.16)),
         added: card.mix(git[1], mix_amt(0.10, 0.16)),
@@ -594,7 +593,7 @@ fn build_palette(seed: PaletteSeed) -> Palette {
             added_bg,
             deleted_bg,
             added_fg: ensure_contrast(git[1], added_bg, 4.0),
-            deleted_fg: ensure_contrast(deleted_diff, deleted_bg, 4.0),
+            deleted_fg: ensure_contrast(git[2], deleted_bg, 4.0),
             hunk_fg: ensure_contrast(accent, card, 3.5),
             meta_fg: muted,
             header_fg: muted,
@@ -775,6 +774,14 @@ mod tests {
                     "{name} {label} 对比度不足"
                 );
             }
+            assert!(
+                contrast_ratio(p.diff.added_fg, p.diff.added_bg) >= 4.0,
+                "{name} 新增差异文字对比度不足"
+            );
+            assert!(
+                contrast_ratio(p.diff.deleted_fg, p.diff.deleted_bg) >= 4.0,
+                "{name} 删除差异文字对比度不足"
+            );
         }
     }
 

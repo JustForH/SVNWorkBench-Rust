@@ -5342,7 +5342,6 @@ impl WorkbenchApp {
         let title = format!("差异对比 · {}", diff.title);
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
-        let inline_bg = color(palette.accent).alpha(0.34);
         let _ = ui.dialog(key).w(1080.0).title(title).children(|ui| {
             let change_count = document.change_count();
             let selected_change = diff.selected_change;
@@ -5553,7 +5552,6 @@ impl WorkbenchApp {
                                     current_index,
                                     selected_change_row,
                                     &palette_rows,
-                                    inline_bg,
                                     match_bg,
                                     current_bg,
                                 );
@@ -7337,7 +7335,16 @@ fn diff_cell_colors(
             palette.diff.added_fg,
             palette.diff.added_fg,
         ),
-        DiffRowKind::Modified => (palette.tree_bg.modified, palette.text, palette.muted),
+        DiffRowKind::Modified if left => (
+            palette.tree_bg.deleted,
+            palette.diff.deleted_fg,
+            palette.diff.deleted_fg,
+        ),
+        DiffRowKind::Modified => (
+            palette.tree_bg.added,
+            palette.diff.added_fg,
+            palette.diff.added_fg,
+        ),
         _ => base,
     }
 }
@@ -7400,10 +7407,11 @@ fn draw_diff_row(
     current_match: usize,
     selected_change: Option<usize>,
     palette: &Palette,
-    inline_bg: Color,
     match_bg: Color,
     current_bg: Color,
 ) {
+    let deleted_inline_bg = color(palette.tree.deleted).alpha(0.38);
+    let added_inline_bg = color(palette.tree.added).alpha(0.38);
     if row.is_full_width() {
         let (bg, fg) = match row.kind {
             DiffRowKind::FileHeader => (palette.head_bg, palette.diff.meta_fg),
@@ -7427,7 +7435,7 @@ fn draw_diff_row(
                     &entries,
                     current_match,
                     fg,
-                    inline_bg,
+                    deleted_inline_bg,
                     match_bg,
                     current_bg,
                 );
@@ -7459,7 +7467,7 @@ fn draw_diff_row(
             left_bg,
             left_fg,
             left_line_fg,
-            inline_bg,
+            deleted_inline_bg,
             match_bg,
             current_bg,
         );
@@ -7477,7 +7485,7 @@ fn draw_diff_row(
             right_bg,
             right_fg,
             right_line_fg,
-            inline_bg,
+            added_inline_bg,
             match_bg,
             current_bg,
         );
