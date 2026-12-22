@@ -7322,7 +7322,8 @@ fn draw_diff_text(
             .text_size(13.5)
             .text_color(color(fg))
             .truncate()
-            .w_fill();
+            .w_fill()
+            .selectable();
         return;
     }
     let spans = diff_cell_spans(text, inline, entries, current_match);
@@ -7341,7 +7342,8 @@ fn draw_diff_text(
     })
     .w_fill()
     .truncate()
-    .text_size(13.5);
+    .text_size(13.5)
+    .selectable();
 }
 
 fn diff_cell_colors(

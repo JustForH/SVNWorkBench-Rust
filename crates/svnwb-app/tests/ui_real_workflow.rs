@@ -1038,6 +1038,107 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.advance(Duration::from_millis(30));
     assert!(harness.find(Role::Label, "无匹配").is_some());
 
+    // 差异内容可像文件预览窗口那样拖选并复制。
+    let diff_dialog_rect = harness
+        .find(Role::Dialog, "差异对比 · a.txt")
+        .expect("diff dialog")
+        .rect();
+    let cell = harness
+        .all(Role::Label)
+        .into_iter()
+        .find(|element| {
+            if element.name() != Some("line3") {
+                return false;
+            }
+            let r = element.rect();
+            r.x >= diff_dialog_rect.x
+                && r.y >= diff_dialog_rect.y
+                && r.x + r.w <= diff_dialog_rect.x + diff_dialog_rect.w
+                && r.y + r.h <= diff_dialog_rect.y + diff_dialog_rect.h
+        })
+        .expect("差异单元格文本");
+    let cell_rect = cell.rect();
+    let mid_y = cell_rect.y + cell_rect.h / 2.0;
+    harness.press_at((cell_rect.x + 1.0, mid_y));
+    harness.move_to((cell_rect.x + cell_rect.w - 1.0, mid_y));
+    harness.release_at((cell_rect.x + cell_rect.w - 1.0, mid_y));
+    let copied = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied.clipboard.as_deref(),
+        Some("line3"),
+        "差异单元格文本应可拖选并复制"
+    );
+
+    // 带行内差异高亮的修改行（富文本）同样可选择复制。
+    let inline_cell = harness
+        .all(Role::Label)
+        .into_iter()
+        .find(|element| {
+            if element.name() != Some("line2 local") {
+                return false;
+            }
+            let r = element.rect();
+            r.x >= diff_dialog_rect.x
+                && r.y >= diff_dialog_rect.y
+                && r.x + r.w <= diff_dialog_rect.x + diff_dialog_rect.w
+                && r.y + r.h <= diff_dialog_rect.y + diff_dialog_rect.h
+        })
+        .expect("带行内差异的单元格文本");
+    let inline_rect = inline_cell.rect();
+    let inline_y = inline_rect.y + inline_rect.h / 2.0;
+    harness.press_at((inline_rect.x + 1.0, inline_y));
+    harness.move_to((inline_rect.x + inline_rect.w - 1.0, inline_y));
+    harness.release_at((inline_rect.x + inline_rect.w - 1.0, inline_y));
+    let copied_inline = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_inline.clipboard.as_deref(),
+        Some("line2 local"),
+        "带行内差异的单元格文本应可拖选并复制"
+    );
+
+    // 双击选词、右键菜单（复制/全选）同样可用，且不会关闭差异窗口。
+    harness.double_click(Role::Label, "line2 local");
+    let copied_word = harness.shortcut(cpui::Shortcut::command('c'));
+    assert_eq!(
+        copied_word.clipboard.as_deref(),
+        Some("local"),
+        "双击应选中单词并可复制"
+    );
+    let menu_cell = harness
+        .all(Role::Label)
+        .into_iter()
+        .find(|element| {
+            if element.name() != Some("line1") {
+                return false;
+            }
+            let r = element.rect();
+            r.x >= diff_dialog_rect.x
+                && r.y >= diff_dialog_rect.y
+                && r.x + r.w <= diff_dialog_rect.x + diff_dialog_rect.w
+                && r.y + r.h <= diff_dialog_rect.y + diff_dialog_rect.h
+        })
+        .expect("差异单元格文本");
+    let menu_rect = menu_cell.rect();
+    harness.secondary_click_at((menu_rect.x + 4.0, menu_rect.y + menu_rect.h / 2.0));
+    harness.advance(Duration::from_millis(30));
+    let menu_items: Vec<String> = harness
+        .all(Role::MenuItem)
+        .iter()
+        .filter_map(|element| element.name().map(str::to_owned))
+        .collect();
+    assert!(
+        menu_items.iter().any(|name| name == "Copy")
+            && menu_items.iter().any(|name| name == "Select All"),
+        "右键应打开文本菜单（复制/全选），实际：{menu_items:?}"
+    );
+    assert!(harness.app.diff_view_open(), "右键菜单不应关闭差异窗口");
+    harness.key(cpui::Key::Escape);
+    harness.advance(Duration::from_millis(30));
+    assert!(
+        harness.app.diff_view_open(),
+        "关闭右键菜单后差异窗口应仍然打开"
+    );
+
     // 放大/还原差异窗口：大窗口下使用几乎整个应用窗口，并随窗口尺寸变化。
     harness.resize(1440, 900);
     let normal_rect = harness
