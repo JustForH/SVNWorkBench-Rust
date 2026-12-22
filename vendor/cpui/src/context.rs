@@ -577,6 +577,8 @@ pub struct Context {
     pub(crate) input_lines: Vec<(u32, u32)>,
     /// Byte ranges of inputs' values highlighted in a color, see `Content::Input`.
     pub(crate) input_highlights: Vec<(std::ops::Range<u32>, Color)>,
+    /// Byte ranges of inputs' values drawn in a foreground color, see `Content::Input`.
+    pub(crate) input_foregrounds: Vec<(std::ops::Range<u32>, Color)>,
     /// The options and tabs disabled, by position, and the days of calendars, as noted while the
     /// widgets that name them are set up.
     pub(crate) disabled_items: Vec<u32>,
@@ -879,6 +881,7 @@ impl Context {
             edits: IdMap::default(),
             input_lines: Vec::new(),
             input_highlights: Vec::new(),
+            input_foregrounds: Vec::new(),
             disabled_items: Vec::new(),
             disabled_days: Vec::new(),
             scratch_lines: Vec::new(),
@@ -1352,6 +1355,7 @@ impl Context {
         self.links.clear();
         self.input_lines.clear();
         self.input_highlights.clear();
+        self.input_foregrounds.clear();
         self.disabled_items.clear();
         self.disabled_days.clear();
         self.focusables.clear();

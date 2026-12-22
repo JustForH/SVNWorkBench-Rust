@@ -339,6 +339,7 @@ fn paint_node<A: App>(
             selection,
             lines,
             highlights,
+            foregrounds,
             caret_at,
             scroll,
             advance,
@@ -366,6 +367,11 @@ fn paint_node<A: App>(
             let x0 = inner.x - scroll.0;
             let value = &strings[text.start as usize..text.end as usize];
             let mut paragraphs = crate::wrap::Paragraphs::new(value);
+            let foregrounds =
+                &ctx.input_foregrounds[foregrounds.start as usize..foregrounds.end as usize];
+            let sorted_foregrounds = foregrounds
+                .windows(2)
+                .all(|pair| pair[0].0.end <= pair[1].0.start);
             for (i, &(a, b)) in lines.iter().enumerate() {
                 let top = inner.y + i as f32 * advance - scroll.1;
                 if top + line < area.y || top > area.bottom() {
@@ -407,7 +413,63 @@ fn paint_node<A: App>(
                         frame.rect_clipped(band, 0.0, theme.selection, area);
                     }
                 }
-                frame.text_line(face, (x0, baseline), s, dir, color, area);
+                let mut pen = x0;
+                if foregrounds.is_empty() || dir.is_rtl() {
+                    frame.text_line(face, (pen, baseline), s, dir, color, area);
+                } else {
+                    let start = (a - text.start) as usize;
+                    let end = (b - text.start) as usize;
+                    let mut runs = Vec::new();
+                    if sorted_foregrounds {
+                        let first = foregrounds
+                            .partition_point(|(range, _)| range.end as usize <= start);
+                        for (range, fg) in &foregrounds[first..] {
+                            if range.start as usize >= end {
+                                break;
+                            }
+                            let lo = (range.start as usize).max(start);
+                            let hi = (range.end as usize).min(end);
+                            if lo < hi {
+                                runs.push((lo - start, hi - start, *fg));
+                            }
+                        }
+                    } else {
+                        for (range, fg) in foregrounds {
+                            let lo = (range.start as usize).max(start).min(end);
+                            let hi = (range.end as usize).max(lo).min(end);
+                            if lo < hi {
+                                runs.push((lo - start, hi - start, *fg));
+                            }
+                        }
+                        runs.sort_unstable_by_key(|&(lo, _, _)| lo);
+                    }
+                    if runs.is_empty() {
+                        frame.text_line(face, (pen, baseline), s, dir, color, area);
+                    } else {
+                        let mut pos = 0;
+                        for (lo, hi, fg) in runs {
+                            let lo = lo.max(pos);
+                            if lo >= hi || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+                                continue;
+                            }
+                            if lo > pos {
+                                pen = frame.text_in(
+                                    face,
+                                    (pen, baseline),
+                                    s,
+                                    pos..lo,
+                                    color,
+                                    area,
+                                );
+                            }
+                            pen = frame.text_in(face, (pen, baseline), s, lo..hi, fg, area);
+                            pos = hi;
+                        }
+                        if pos < s.len() {
+                            frame.text_in(face, (pen, baseline), s, pos..s.len(), color, area);
+                        }
+                    }
+                }
                 // A composition is underlined, the segment being converted more heavily.
                 for (range, thickness) in [(preedit, 1.0), (converting, 2.0)] {
                     let (lo, hi) = (

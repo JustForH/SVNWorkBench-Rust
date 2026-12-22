@@ -88,6 +88,47 @@ fn make_harness(app: WorkbenchApp) -> Harness<WorkbenchApp> {
     Harness::with(setup, app)
 }
 
+/// 统计查看内容弹窗只读文本框内接近某个 token 语义色的像素数。
+fn syntax_pixels_in_textarea(
+    harness: &Harness<WorkbenchApp>,
+    kind: svnwb_app::syntax::TokenKind,
+) -> usize {
+    let target = svnwb_app::theme::syntax_colors(&harness.app.current_palette()).for_token(kind);
+    let target = [
+        (target.r * 255.0).round() as i32,
+        (target.g * 255.0).round() as i32,
+        (target.b * 255.0).round() as i32,
+    ];
+    let textareas = harness.all(Role::MultilineTextInput);
+    assert_eq!(textareas.len(), 1, "查看内容弹窗应只有一个多行文本框");
+    let rect = textareas[0].rect();
+    let snapshot = harness.snapshot();
+    let width = snapshot.width as usize;
+    let height = snapshot.height as usize;
+    let x0 = (rect.x.floor().max(0.0) as usize).min(width);
+    let y0 = (rect.y.floor().max(0.0) as usize).min(height);
+    let x1 = ((rect.x + rect.w).ceil().max(0.0) as usize).min(width);
+    let y1 = ((rect.y + rect.h).ceil().max(0.0) as usize).min(height);
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pixel = snapshot.pixels[y * width + x];
+            let rgb = [
+                ((pixel >> 16) & 0xff) as i32,
+                ((pixel >> 8) & 0xff) as i32,
+                (pixel & 0xff) as i32,
+            ];
+            let distance = (rgb[0] - target[0]).abs()
+                + (rgb[1] - target[1]).abs()
+                + (rgb[2] - target[2]).abs();
+            if distance <= 24 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 fn pump_until(
     harness: &mut Harness<WorkbenchApp>,
     what: &str,
@@ -1225,4 +1266,174 @@ fn repo_browser_address_bar_decodes_percent_encoded_paths() {
         !shown.contains('%'),
         "转到后地址栏不应包含百分号编码: {shown}"
     );
+}
+
+#[test]
+fn cat_dialog_syntax_highlighting_survives_search_and_encoding_switch() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping cat syntax UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    assert!(
+        Command::new("svnadmin")
+            .args(["create", repo.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url = format!("file://{}", repo.display());
+    let seed = tmp.path().join("seed");
+    let out = Command::new("svn")
+        .args(["checkout", &url, seed.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    fs::write(
+        seed.join("main.cpp"),
+        "// 示例\n#include <vector>\nint add(int a, int b) {\n    return a + b + 42;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        seed.join("script.py"),
+        "@cache\ndef greet(name: str) -> str:\n    \"\"\"你好\"\"\"\n    return f\"hi {name}\" # 注释\n",
+    )
+    .unwrap();
+    run_svn(&seed, &["add", "main.cpp", "script.py"]);
+    run_svn(&seed, &["commit", "-m", "add code samples"]);
+
+    let app = build_app(tmp.path(), Some(&seed), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+
+    harness.click(Role::Button, "仓库浏览");
+    pump_browser(&mut harness, "code listing", |app| {
+        app.browser_open() && app.browser_item_names().len() == 2
+    });
+    let names = harness.app.browser_item_names();
+    assert!(
+        names
+            .iter()
+            .any(|(name, is_dir)| name == "main.cpp" && !is_dir),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|(name, is_dir)| name == "script.py" && !is_dir),
+        "{names:?}"
+    );
+
+    // 打开 C++ 文件：语法高亮前景色与搜索高亮并存，搜索计数/跳转不受影响
+    harness.double_click(Role::Label, "  main.cpp");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if !harness.app.browser_busy()
+            && harness.find(Role::Dialog, "查看内容 · main.cpp").is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cpp cat dialog did not appear");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(harness.find(Role::Label, "共 5 行").is_some());
+    assert!(harness.find(Role::Button, "编码").is_some());
+    for kind in [
+        svnwb_app::syntax::TokenKind::Macro,
+        svnwb_app::syntax::TokenKind::Comment,
+        svnwb_app::syntax::TokenKind::Keyword,
+        svnwb_app::syntax::TokenKind::Type,
+        svnwb_app::syntax::TokenKind::Function,
+        svnwb_app::syntax::TokenKind::Number,
+        svnwb_app::syntax::TokenKind::String,
+    ] {
+        assert!(
+            syntax_pixels_in_textarea(&harness, kind) >= 5,
+            "C++ 弹窗未以语法色绘制 {kind:?}"
+        );
+    }
+
+    harness.shortcut(cpui::Shortcut::command('f'));
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(
+        harness
+            .focused()
+            .and_then(|focused| focused.name().map(str::to_owned)),
+        Some("搜索内容".to_owned())
+    );
+    harness.type_text("return");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 1/1 处").is_some());
+    // 切换编码后语法缓存失效并重建，弹窗仍保持稳定；再切回自动识别
+    harness.click(Role::Button, "编码");
+    harness.advance(Duration::from_millis(30));
+    harness.click(Role::MenuItem, "GB18030");
+    harness.advance(Duration::from_millis(30));
+    assert!(
+        harness.all(Role::Label).iter().any(|label| {
+            label
+                .name()
+                .is_some_and(|name| name.contains("编码 GB18030"))
+        }),
+        "切换编码后状态说明应显示所选编码"
+    );
+    assert!(harness.find(Role::Dialog, "查看内容 · main.cpp").is_some());
+    assert!(harness.find(Role::Label, "第 1/1 处").is_some());
+    harness.click(Role::Button, "编码");
+    harness.advance(Duration::from_millis(30));
+    harness.click(Role::MenuItem, "自动识别");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "共 5 行").is_some());
+    harness.frame();
+    assert!(
+        syntax_pixels_in_textarea(&harness, svnwb_app::syntax::TokenKind::Type) >= 5,
+        "切换编码后语法高亮应重新绘制"
+    );
+
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(harness.find(Role::Dialog, "查看内容 · main.cpp").is_none());
+
+    // 打开 Python 文件同样正常显示并支持搜索
+    harness.double_click(Role::Label, "  script.py");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if !harness.app.browser_busy()
+            && harness.find(Role::Dialog, "查看内容 · script.py").is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "python cat dialog did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(harness.find(Role::Label, "共 4 行").is_some());
+    for kind in [
+        svnwb_app::syntax::TokenKind::Macro,
+        svnwb_app::syntax::TokenKind::Comment,
+        svnwb_app::syntax::TokenKind::Keyword,
+        svnwb_app::syntax::TokenKind::Type,
+        svnwb_app::syntax::TokenKind::Function,
+        svnwb_app::syntax::TokenKind::String,
+    ] {
+        assert!(
+            syntax_pixels_in_textarea(&harness, kind) >= 5,
+            "Python 弹窗未以语法色绘制 {kind:?}"
+        );
+    }
+    harness.shortcut(cpui::Shortcut::command('f'));
+    harness.advance(Duration::from_millis(30));
+    harness.type_text("greet");
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.find(Role::Label, "第 1/1 处").is_some());
+    harness.click(Role::Button, "关闭");
+    harness.frame();
+    assert!(harness.find(Role::Dialog, "查看内容 · script.py").is_none());
 }

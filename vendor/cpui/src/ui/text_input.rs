@@ -56,6 +56,8 @@ pub struct TextInput<'v> {
     min_text: f32,
     /// In `Context::input_highlights`.
     highlights: Range<u32>,
+    /// In `Context::input_foregrounds`.
+    foregrounds: Range<u32>,
 }
 
 /// A text input's caret and selection, read with [`Ui::text_selection`].
@@ -225,6 +227,10 @@ impl<'a> Ui<'a> {
             clearable: false,
             highlights: {
                 let at = self.ctx.input_highlights.len() as u32;
+                at..at
+            },
+            foregrounds: {
+                let at = self.ctx.input_foregrounds.len() as u32;
                 at..at
             },
             size: Size::Medium,
@@ -594,6 +600,27 @@ impl Element<'_, '_, TextInput<'_>> {
         let end = highlights.len() as u32;
         self.with(|i| i.highlights.end = end)
     }
+
+    /// Draws the bytes `range` of the value in `color`, as syntax highlighting; call it once
+    /// for each range. Ranges not given use the input's normal text color, and ranges past the
+    /// value are clipped. A password is drawn in its normal color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let mut code = String::from("fn main() {}");
+    /// # cpui::doctest::show(move |ui| {
+    /// let keyword = ui.theme().accent;
+    /// let mut input = ui.textarea(&mut code).mono();
+    /// input = input.text_color_range(0..2, keyword);
+    /// # });
+    /// ```
+    pub fn text_color_range(self, range: Range<usize>, color: Color) -> Self {
+        let foregrounds = &mut self.ui.ctx.input_foregrounds;
+        foregrounds.push((range.start as u32..range.end as u32, color));
+        let end = foregrounds.len() as u32;
+        self.with(|i| i.foregrounds.end = end)
+    }
 }
 
 impl Widget for TextInput<'_> {
@@ -621,6 +648,7 @@ impl Widget for TextInput<'_> {
             size: control,
             min_text,
             highlights,
+            foregrounds,
         } = self;
         let rows = if password { None } else { rows };
         let id = ui.next_id(Kind::Input);
@@ -949,7 +977,7 @@ impl Widget for TextInput<'_> {
         let start = composition.as_ref().map(|c| editor.point(c.range.start));
         let shown = (focused, composition.as_ref());
         let (element, text, placeholder_shown, caret) =
-            editor.element(ui, (placeholder, highlights), shown, caret_point, scroll);
+            editor.element(ui, (placeholder, highlights, foregrounds), shown, caret_point, scroll);
         let caret = start.map_or(caret, |(x, y)| {
             let (x, y) = ((x - scroll.0).max(0.0), (y - scroll.1).max(0.0));
             Rect::new(x, y, caret.w, caret.h)

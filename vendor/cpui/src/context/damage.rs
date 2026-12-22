@@ -528,6 +528,7 @@ impl Context {
                 selection,
                 lines,
                 highlights,
+                foregrounds,
                 caret_at,
                 scroll,
                 advance,
@@ -549,6 +550,11 @@ impl Context {
                 }
                 let highlights = highlights.start as usize..highlights.end as usize;
                 for (range, color) in &self.input_highlights[highlights] {
+                    range.hash(&mut h);
+                    hash_color(Some(*color), &mut h);
+                }
+                let foregrounds = foregrounds.start as usize..foregrounds.end as usize;
+                for (range, color) in &self.input_foregrounds[foregrounds] {
                     range.hash(&mut h);
                     hash_color(Some(*color), &mut h);
                 }

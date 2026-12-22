@@ -41,7 +41,8 @@ use crate::sample::sample_changes;
 use crate::search::{
     LineMatches, SearchState, find_matches, line_segments, match_counter_label, step_match,
 };
-use crate::theme::{color, cpui_theme};
+use crate::syntax::{Token, for_each_visible_token, language_for_url, tokenize};
+use crate::theme::{color, cpui_theme, syntax_colors};
 use crate::theme_registry::ThemeRegistry;
 use crate::widgets::change_list::{self, ChangeListFrame, RowClick};
 
@@ -460,6 +461,13 @@ struct CatState {
     encoding: Option<&'static str>,
     loading: bool,
     search: SearchState,
+    syntax: Option<CatSyntax>,
+}
+
+#[derive(Debug, Clone)]
+struct CatSyntax {
+    encoding: Option<&'static str>,
+    tokens: Vec<Token>,
 }
 
 #[derive(Debug, Clone)]
@@ -2191,6 +2199,7 @@ impl WorkbenchApp {
                         {
                             cat.raw = raw;
                             cat.loading = false;
+                            cat.syntax = None;
                         }
                     }
                     Err(err) => {
@@ -2293,6 +2302,7 @@ impl WorkbenchApp {
             encoding: None,
             loading: true,
             search: SearchState::default(),
+            syntax: None,
         });
         self.browser_pending += 1;
         self.browser.cat(&url, self.trust_cert);
@@ -5419,6 +5429,25 @@ impl WorkbenchApp {
         } else {
             text
         };
+        let syntax_palette = syntax_colors(&palette);
+        let syntax_cache = if searchable {
+            match cat.syntax.take() {
+                Some(cache) if cache.encoding == cat.encoding => cache,
+                _ => {
+                    let language = language_for_url(&cat.url, &shown);
+                    CatSyntax {
+                        encoding: cat.encoding,
+                        tokens: tokenize(language, &shown),
+                    }
+                }
+            }
+        } else {
+            cat.syntax = None;
+            CatSyntax {
+                encoding: cat.encoding,
+                tokens: Vec::new(),
+            }
+        };
         let mut close = false;
         let mut encoding_choice: Option<Option<&'static str>> = None;
         let mut search_dirty = false;
@@ -5502,24 +5531,33 @@ impl WorkbenchApp {
                     }
                 });
             }
-            let mut area = ui
-                .textarea(&mut shown)
-                .read_only()
-                .mono()
-                .no_wrap()
-                .multiline(20)
-                .w_fill();
-            if searchable {
-                for (index, range) in matches.iter().enumerate() {
-                    let highlight = if index == cat.search.current {
-                        current_bg
-                    } else {
-                        match_bg
-                    };
-                    area = area.highlight(range.clone(), highlight);
+            let area = {
+                let mut builder = Some(
+                    ui.textarea(&mut shown)
+                        .read_only()
+                        .mono()
+                        .no_wrap()
+                        .multiline(20)
+                        .w_fill(),
+                );
+                if searchable {
+                    for_each_visible_token(&syntax_cache.tokens, &matches, |range, kind| {
+                        let input = builder.take().expect("textarea builder");
+                        builder =
+                            Some(input.text_color_range(range, syntax_palette.for_token(kind)));
+                    });
+                    for (index, range) in matches.iter().enumerate() {
+                        let highlight = if index == cat.search.current {
+                            current_bg
+                        } else {
+                            match_bg
+                        };
+                        let input = builder.take().expect("textarea builder");
+                        builder = Some(input.highlight(range.clone(), highlight));
+                    }
                 }
-            }
-            let area = area.response();
+                builder.take().expect("textarea builder").response()
+            };
             if let Some(range) = jump_to.take() {
                 ui.select_text(&area, range);
             }
@@ -5570,7 +5608,10 @@ impl WorkbenchApp {
         if let Some(choice) = encoding_choice {
             cat.encoding = choice;
             cat.search.current = 0;
+            cat.syntax = None;
             ui.request_repaint();
+        } else {
+            cat.syntax = Some(syntax_cache);
         }
         self.cat = Some(cat);
     }

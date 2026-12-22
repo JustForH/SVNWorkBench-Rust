@@ -4,7 +4,9 @@
 //! 主按钮用 accent_fill，链接/图标用更亮的 accent，语义状态色保持一致。
 
 use cpui::{Color, Theme};
-use svnwb_core::theme::{Palette, Rgb};
+use svnwb_core::theme::{Palette, Rgb, ensure_contrast};
+
+use crate::syntax::TokenKind;
 
 /// `Rgb` → CPUI `Color`。
 pub fn color(rgb: Rgb) -> Color {
@@ -22,6 +24,55 @@ fn mix_ink(rgb: Rgb, dark: bool, amount: f64) -> Rgb {
         Rgb::new(0, 0, 0)
     };
     rgb.mix(ink, amount)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntaxColors {
+    pub comment: Color,
+    pub keyword: Color,
+    pub ty: Color,
+    pub string: Color,
+    pub number: Color,
+    pub constant: Color,
+    pub function: Color,
+    pub macro_color: Color,
+    pub property: Color,
+    pub tag: Color,
+}
+
+impl SyntaxColors {
+    pub fn for_token(&self, kind: TokenKind) -> Color {
+        match kind {
+            TokenKind::Comment => self.comment,
+            TokenKind::Keyword => self.keyword,
+            TokenKind::Type => self.ty,
+            TokenKind::String => self.string,
+            TokenKind::Number => self.number,
+            TokenKind::Constant => self.constant,
+            TokenKind::Function => self.function,
+            TokenKind::Macro => self.macro_color,
+            TokenKind::Property => self.property,
+            TokenKind::Tag => self.tag,
+        }
+    }
+}
+
+/// 由主题色板派生语法高亮前景色；在弹窗文本底色 `popup_bg` 上保持可读。
+pub fn syntax_colors(palette: &Palette) -> SyntaxColors {
+    let bg = palette.popup_bg;
+    let readable = |rgb: Rgb| ensure_contrast(rgb, bg, 4.5);
+    SyntaxColors {
+        comment: color(ensure_contrast(palette.muted, bg, 4.0)),
+        keyword: color(readable(palette.accent)),
+        ty: color(readable(palette.warning.mix(palette.error, 0.22))),
+        string: color(readable(palette.success)),
+        number: color(readable(palette.warning)),
+        constant: color(readable(palette.warning.mix(palette.error, 0.45))),
+        function: color(readable(palette.success.mix(palette.accent, 0.35))),
+        macro_color: color(readable(palette.error.mix(palette.warning, 0.20))),
+        property: color(readable(palette.accent.mix(palette.success, 0.35))),
+        tag: color(readable(palette.error)),
+    }
 }
 
 /// 由语义色板生成一套 CPUI 主题。
@@ -108,5 +159,44 @@ mod tests {
         assert!(t.is_dark());
         assert_eq!(t.background, Color::hex(0x15171c));
         assert_eq!(t.surface, Color::hex(0x23272e));
+    }
+
+    #[test]
+    fn syntax_colors_are_readable_and_distinct_for_all_themes() {
+        let kinds = [
+            TokenKind::Comment,
+            TokenKind::Keyword,
+            TokenKind::Type,
+            TokenKind::String,
+            TokenKind::Number,
+            TokenKind::Constant,
+            TokenKind::Function,
+            TokenKind::Macro,
+            TokenKind::Property,
+            TokenKind::Tag,
+        ];
+        let to_rgb = |color: Color| {
+            Rgb::new(
+                (color.r * 255.0).round() as u8,
+                (color.g * 255.0).round() as u8,
+                (color.b * 255.0).round() as u8,
+            )
+        };
+        for name in ["晴昼", "宣纸", "夜航", "远山"] {
+            let palette = palette_for(name);
+            let syntax = syntax_colors(&palette);
+            for kind in kinds {
+                let ink = syntax.for_token(kind);
+                assert_eq!(ink.a, 1.0);
+                assert!(
+                    svnwb_core::theme::contrast_ratio(to_rgb(ink), palette.popup_bg) >= 4.0,
+                    "{name} {kind:?} 对比度不足"
+                );
+            }
+            assert_ne!(syntax.keyword, syntax.string);
+            assert_ne!(syntax.keyword, syntax.ty);
+            assert_ne!(syntax.string, syntax.number);
+            assert_ne!(syntax.function, syntax.property);
+        }
     }
 }

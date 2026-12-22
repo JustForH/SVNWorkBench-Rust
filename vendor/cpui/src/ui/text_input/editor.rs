@@ -845,7 +845,7 @@ impl<'v> Editor<'v, '_> {
     pub(super) fn element(
         &mut self,
         ui: &mut Ui<'_>,
-        (placeholder, highlights): (Range<u32>, Range<u32>),
+        (placeholder, highlights, foregrounds): (Range<u32>, Range<u32>, Range<u32>),
         (focused, composition): (bool, Option<&Composition>),
         caret_point: (f32, f32),
         scroll: (f32, f32),
@@ -907,6 +907,10 @@ impl<'v> Editor<'v, '_> {
             highlights: match placeholder_shown || password {
                 true => 0..0,
                 false => highlights,
+            },
+            foregrounds: match placeholder_shown || password {
+                true => 0..0,
+                false => foregrounds,
             },
             caret_at,
             scroll,
