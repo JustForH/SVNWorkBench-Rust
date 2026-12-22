@@ -5510,7 +5510,7 @@ impl WorkbenchApp {
                 let (expand_label, expand_icon) = if expanded {
                     ("还原", IconName::WindowRestore)
                 } else {
-                    ("放大", IconName::WindowMaximize)
+                    ("放大", IconName::ZoomIn)
                 };
                 if ui
                     .button(expand_label)
@@ -5882,7 +5882,7 @@ impl WorkbenchApp {
                 let (expand_label, expand_icon) = if expanded {
                     ("还原", IconName::WindowRestore)
                 } else {
-                    ("放大", IconName::WindowMaximize)
+                    ("放大", IconName::ZoomIn)
                 };
                 if ui
                     .button(expand_label)
