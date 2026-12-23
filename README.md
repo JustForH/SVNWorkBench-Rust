@@ -4,7 +4,7 @@
 
 面向 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，支持 X11 与 Wayland）构建。界面提供四套内置明暗主题、圆角卡片布局与图标化工作流；所有 SVN 操作均调用系统 `svn` 命令行。
 
-当前版本 **v0.9.9**：新增 Linux 文件管理器右键集成——提供 UOS / deepin（dde-file-manager）、Kylin V10 / MATE（Caja）、Kylin V10 SP1（Peony 原生插件）三套安装/卸载脚本，右键目录、文件或空白处即可用对应目录启动 SVNWorkBench。
+当前版本 **v0.10.0**：内置只读双栏差异对比，支持红绿改动高亮、修改点跳转闪烁与跨行选中复制；查看内容新增多语言及 INI 语法高亮、搜索高亮与放大还原；检出/更新窗口支持目录懒加载展开、浏览选择本地目录与建议路径预填，并补充启动前运行库预检。
 
 ## 功能
 
@@ -116,12 +116,12 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 - `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
 - 打包脚本同时把右键菜单脚本复制到 `dist/right-menu/`（与 `.deb` / AppImage 同目录）；AppImage 用户可把 AppImage 路径作为脚本第一个参数传入。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc 或 Subversion，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench_0.9.9-1_amd64.deb`、`dist/SVNWorkBench-0.9.9-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench_0.9.9-1_arm64.deb`、`dist/SVNWorkBench-0.9.9-aarch64.AppImage`。
+- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench_0.10.0-1_amd64.deb`、`dist/SVNWorkBench-0.10.0-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench_0.10.0-1_arm64.deb`、`dist/SVNWorkBench-0.10.0-aarch64.AppImage`。
 - CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
 
 ### GitHub Release 自动构建
 
-`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.9.9`）时运行：
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.10.0`）时运行：
 
 1. 校验 tag 与 `Cargo.toml` 的 workspace 版本一致（`v<version>`）。
 2. 在 `ubuntu-24.04`（amd64）与 `ubuntu-24.04-arm`（arm64）runner 上，用原生架构的 `ubuntu:16.04` 容器调用 `scripts/release-baseline-build.sh`，以 glibc 2.23 为基线构建 `.deb` 与 AppImage；旧版 Ubuntu 16.04 根证书过期时使用 runner 提供的最新 CA 证书。
