@@ -53,7 +53,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libxkbcommon-dev libwayland-dev libwayland-bin \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libfontconfig1-dev \
-            xvfb weston fonts-noto-cjk
+            xvfb weston fonts-noto-cjk \
+            libxkbcommon-x11-0 libxcb-xkb1
       - name: Build release
         run: cargo build --release --locked -p svnwb
       - name: X11 smoke
