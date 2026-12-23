@@ -5131,14 +5131,16 @@ impl WorkbenchApp {
                     browse_folder = true;
                 }
             });
-            let notice_color = match state.local_kind {
-                LocalKind::Other | LocalKind::Unknown | LocalKind::File => palette.tree.deleted,
-                LocalKind::Same => palette.log.info,
-                _ => palette.muted,
-            };
-            ui.text(state.notice.as_str())
-                .text_sm()
-                .text_color(color(notice_color));
+            if !state.notice.is_empty() {
+                let notice_color = match state.local_kind {
+                    LocalKind::Other | LocalKind::Unknown | LocalKind::File => palette.tree.deleted,
+                    LocalKind::Same => palette.log.info,
+                    _ => palette.muted,
+                };
+                ui.text(state.notice.as_str())
+                    .text_sm()
+                    .text_color(color(notice_color));
+            }
             let mut bulk: Option<CheckoutUiAction> = None;
             ui.row().w_fill().gap(6.0).items_center().children(|ui| {
                 if ui.button("全部勾选").outline().small().clicked() {

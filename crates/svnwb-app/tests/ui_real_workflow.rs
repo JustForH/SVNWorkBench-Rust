@@ -730,6 +730,12 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         "本地目录行应提供可用的“浏览”目录选择按钮：{browse:?} dialog={:?}",
         checkout_dialog.rect()
     );
+    let select_all = harness.get(Role::Button, "全部勾选").rect();
+    let folder_gap = select_all.y - (browse.y + browse.h);
+    assert!(
+        folder_gap <= 20.0,
+        "本地目录行与批量勾选按钮之间不应留下过大的空白：{folder_gap}px"
+    );
     // 展开子目录 sub 应懒加载并显示其下的 note.txt。
     harness.click(Role::Button, "▸");
     let expand_deadline = Instant::now() + Duration::from_secs(10);
