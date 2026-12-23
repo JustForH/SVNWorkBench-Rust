@@ -722,6 +722,25 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         "检出弹窗应加宽，实际 {}",
         checkout_dialog.rect().w
     );
+    // 展开子目录 sub 应懒加载并显示其下的 note.txt。
+    harness.click(Role::Button, "▸");
+    let expand_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if !harness.app.browser_busy() && harness.find(Role::Button, "note.txt").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < expand_deadline,
+            "checkout dialog did not load children after expanding sub"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        harness.find(Role::Button, "note.txt").is_some(),
+        "展开子目录后应显示 note.txt"
+    );
+
     // 批量勾选：全部取消 → 全部勾选 → 取消勾选第一行（目录 sub 排在前）
     let checked_count = |h: &Harness<WorkbenchApp>| {
         h.all(Role::Button)
@@ -734,13 +753,13 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     assert_eq!(checked_count(&harness), 0);
     harness.click(Role::Button, "全部勾选");
     harness.advance(Duration::from_millis(30));
-    assert_eq!(checked_count(&harness), 2);
+    assert_eq!(checked_count(&harness), 3);
     let checked = harness
         .all(Role::Button)
         .into_iter()
         .filter(|b| b.name() == Some("☑"))
         .collect::<Vec<_>>();
-    assert_eq!(checked.len(), 2);
+    assert_eq!(checked.len(), 3);
     assert!(
         checked[0].rect().w >= 26.0,
         "检出复选框命中区应放大，实际宽 {}",

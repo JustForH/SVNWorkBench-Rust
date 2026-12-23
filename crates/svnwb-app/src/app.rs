@@ -2438,7 +2438,16 @@ impl WorkbenchApp {
         }
         match result {
             Ok(listing) => {
+                if !is_root && let Some(node) = state.nodes.get_mut(&parent_rel) {
+                    node.children_loaded = true;
+                    node.error = None;
+                }
                 let same = state.local_kind == LocalKind::Same;
+                let parent_checked = is_root
+                    || state
+                        .nodes
+                        .get(&parent_rel)
+                        .is_some_and(|node| node.checked);
                 for item in listing.items {
                     let rel = if is_root {
                         item.name.clone()
@@ -2451,7 +2460,7 @@ impl WorkbenchApp {
                     let checked = if same {
                         state.have.contains(&rel)
                     } else {
-                        !is_excluded(&rel, &state.initial_excludes)
+                        parent_checked && !is_excluded(&rel, &state.initial_excludes)
                     };
                     let is_dir = item.is_dir();
                     state.nodes.insert(
@@ -2461,7 +2470,7 @@ impl WorkbenchApp {
                             name: item.name,
                             is_dir,
                             url: item.url,
-                            children_loaded: true,
+                            children_loaded: !is_dir,
                             expanded: false,
                             loading: false,
                             checked,
