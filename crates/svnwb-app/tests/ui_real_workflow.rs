@@ -722,6 +722,14 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         "检出弹窗应加宽，实际 {}",
         checkout_dialog.rect().w
     );
+    let browse = harness.get(Role::Button, "浏览").rect();
+    assert!(
+        browse.w > 0.0
+            && browse.x >= checkout_dialog.rect().x
+            && browse.x + browse.w <= checkout_dialog.rect().x + checkout_dialog.rect().w,
+        "本地目录行应提供可用的“浏览”目录选择按钮：{browse:?} dialog={:?}",
+        checkout_dialog.rect()
+    );
     // 展开子目录 sub 应懒加载并显示其下的 note.txt。
     harness.click(Role::Button, "▸");
     let expand_deadline = Instant::now() + Duration::from_secs(10);

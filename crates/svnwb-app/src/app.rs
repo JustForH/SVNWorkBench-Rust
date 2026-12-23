@@ -3175,6 +3175,22 @@ impl WorkbenchApp {
             }
             _ => {}
         }
+        match ui.file_dialog_outcome("checkout_folder") {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                if let (Some(path), Some(state)) = (paths.first(), self.checkout.as_mut()) {
+                    state.dst = path.display().to_string();
+                    ui.request_repaint();
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.notify(
+                    NoticeKind::Warn,
+                    "系统没有可用的目录选择对话框（需要 xdg-desktop-portal / zenity / kdialog）；可直接手动输入路径",
+                );
+                ui.request_repaint();
+            }
+            _ => {}
+        }
     }
 
     fn draw_top_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) -> Option<ThemeAction> {
@@ -5089,6 +5105,7 @@ impl WorkbenchApp {
         let mut confirm = false;
         let mut pending_urls: Vec<String> = Vec::new();
         let mut changed = false;
+        let mut browse_folder = false;
         let palette = palette.clone();
         let title = format!("检出 / 更新 · {}", short_url(&state.url));
         let _ = ui.dialog(key).w(780.0).title(title).children(|ui| {
@@ -5103,6 +5120,16 @@ impl WorkbenchApp {
                     .w_fill()
                     .aria_label("本地目录")
                     .placeholder("/path/to/local/checkout");
+                if ui
+                    .button("浏览")
+                    .icon(IconName::FolderOpen)
+                    .outline()
+                    .small()
+                    .tooltip("选择本地目录")
+                    .clicked()
+                {
+                    browse_folder = true;
+                }
             });
             let notice_color = match state.local_kind {
                 LocalKind::Other | LocalKind::Unknown | LocalKind::File => palette.tree.deleted,
@@ -5308,6 +5335,20 @@ impl WorkbenchApp {
                 self.checkout = None;
                 self.status_text = "已取消检出/更新".into();
             }
+            ui.request_repaint();
+            return;
+        }
+        if browse_folder {
+            let mut dialog = FileDialog::open_folder().title("选择检出目录");
+            let current = state.dst.trim();
+            if !current.is_empty() {
+                let path = PathBuf::from(current);
+                if path.is_dir() {
+                    dialog = dialog.directory(path);
+                }
+            }
+            ui.show_file_dialog("checkout_folder", dialog);
+            self.checkout = Some(state);
             ui.request_repaint();
             return;
         }
