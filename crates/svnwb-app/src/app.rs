@@ -2387,6 +2387,38 @@ impl WorkbenchApp {
         self.browser.cat(&url, self.trust_cert);
     }
 
+    fn default_checkout_dst(&self, url: &str) -> String {
+        let target = url.trim_end_matches('/');
+        let decoded = decode_svn_url(target);
+        let name = decoded
+            .rsplit('/')
+            .next()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            .map(str::to_owned);
+        if let Some(wc) = self.current_wc()
+            && wc.is_dir()
+        {
+            let same_source = !self.svn_url.trim().is_empty()
+                && decode_svn_url(self.svn_url.trim_end_matches('/')) == decoded;
+            if same_source {
+                return wc.display().to_string();
+            }
+            if let Some(name) = &name
+                && let Some(parent) = wc.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                return parent.join(name).display().to_string();
+            }
+        }
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        match (base, name) {
+            (Some(base), Some(name)) => base.join(name).display().to_string(),
+            _ => String::new(),
+        }
+    }
+
     fn open_checkout(&mut self, url: String) {
         if self.browser_collection_roots.contains(&url) || self.preview_data {
             self.notify(NoticeKind::Warn, "仓库集合根不是具体仓库，不能直接检出");
@@ -2400,9 +2432,10 @@ impl WorkbenchApp {
             .as_ref()
             .map(|c| c.settings().excludes.clone())
             .unwrap_or_default();
+        let dst = self.default_checkout_dst(&url);
         self.checkout = Some(CheckoutState {
             url: url.clone(),
-            dst: String::new(),
+            dst,
             nodes: BTreeMap::new(),
             selected: None,
             loading_root: true,
@@ -2479,11 +2512,11 @@ impl WorkbenchApp {
                     );
                 }
                 if is_root {
-                    state.notice = if state.nodes.is_empty() {
-                        "（空目录）".into()
-                    } else {
-                        String::new()
-                    };
+                    if state.nodes.is_empty() {
+                        state.notice = "（空目录）".into();
+                    } else if state.dst.trim().is_empty() {
+                        state.notice = "请填写本地目录".into();
+                    }
                 }
             }
             Err(err) => {
@@ -5113,51 +5146,55 @@ impl WorkbenchApp {
                 .text_sm()
                 .text_color(color(palette.muted))
                 .truncate();
-            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                ui.text("本地目录").text_color(color(palette.text));
-                let _ = ui
-                    .text_input(&mut state.dst)
-                    .w_fill()
-                    .aria_label("本地目录")
-                    .placeholder("/path/to/local/checkout");
-                if ui
-                    .button("浏览")
-                    .icon(IconName::FolderOpen)
-                    .outline()
-                    .small()
-                    .tooltip("选择本地目录")
-                    .clicked()
-                {
-                    browse_folder = true;
-                }
-            });
-            if !state.notice.is_empty() {
-                let notice_color = match state.local_kind {
-                    LocalKind::Other | LocalKind::Unknown | LocalKind::File => palette.tree.deleted,
-                    LocalKind::Same => palette.log.info,
-                    _ => palette.muted,
-                };
-                ui.text(state.notice.as_str())
-                    .text_sm()
-                    .text_color(color(notice_color));
-            }
             let mut bulk: Option<CheckoutUiAction> = None;
-            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                if ui.button("全部勾选").outline().small().clicked() {
-                    bulk = Some(CheckoutUiAction::SelectAll);
+            ui.column().w_fill().gap(8.0).children(|ui| {
+                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                    ui.text("本地目录").text_color(color(palette.text));
+                    let _ = ui
+                        .text_input(&mut state.dst)
+                        .w_fill()
+                        .aria_label("本地目录")
+                        .placeholder("/path/to/local/checkout");
+                    if ui
+                        .button("浏览")
+                        .icon(IconName::FolderOpen)
+                        .outline()
+                        .small()
+                        .tooltip("选择本地目录")
+                        .clicked()
+                    {
+                        browse_folder = true;
+                    }
+                });
+                if !state.notice.is_empty() {
+                    let notice_color = match state.local_kind {
+                        LocalKind::Other | LocalKind::Unknown | LocalKind::File => {
+                            palette.tree.deleted
+                        }
+                        LocalKind::Same => palette.log.info,
+                        _ => palette.muted,
+                    };
+                    ui.text(state.notice.as_str())
+                        .text_sm()
+                        .text_color(color(notice_color));
                 }
-                if ui.button("全部取消").outline().small().clicked() {
-                    bulk = Some(CheckoutUiAction::SelectNone);
-                }
-                if ui.button("反选").outline().small().clicked() {
-                    bulk = Some(CheckoutUiAction::Invert);
-                }
-                ui.spacer();
-                let total = state.nodes.len();
-                let checked = state.nodes.values().filter(|n| n.checked).count();
-                ui.text(format!("已勾选 {checked}/{total}"))
-                    .text_sm()
-                    .text_color(color(palette.muted));
+                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                    if ui.button("全部勾选").outline().small().clicked() {
+                        bulk = Some(CheckoutUiAction::SelectAll);
+                    }
+                    if ui.button("全部取消").outline().small().clicked() {
+                        bulk = Some(CheckoutUiAction::SelectNone);
+                    }
+                    if ui.button("反选").outline().small().clicked() {
+                        bulk = Some(CheckoutUiAction::Invert);
+                    }
+                    ui.spacer();
+                    let total = state.nodes.len();
+                    let checked = state.nodes.values().filter(|n| n.checked).count();
+                    ui.text(format!("已勾选 {checked}/{total}"))
+                        .text_sm()
+                        .text_color(color(palette.muted));
+                });
             });
             ui.column()
                 .w_fill()

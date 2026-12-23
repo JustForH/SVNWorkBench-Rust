@@ -730,10 +730,27 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         "本地目录行应提供可用的“浏览”目录选择按钮：{browse:?} dialog={:?}",
         checkout_dialog.rect()
     );
+    let default_dst = format!("{}", tmp.path().join("docs").display());
+    let dst_value = harness
+        .get(Role::TextInput, "本地目录")
+        .node
+        .value()
+        .map(str::to_owned);
+    assert_eq!(
+        dst_value.as_deref(),
+        Some(default_dst.as_str()),
+        "检出窗口应预填建议的本地目录"
+    );
+    assert!(
+        harness
+            .find(Role::Label, "目标目录不存在，将开始首次检出")
+            .is_some(),
+        "默认目录下方应显示目录状态提示"
+    );
     let select_all = harness.get(Role::Button, "全部勾选").rect();
     let folder_gap = select_all.y - (browse.y + browse.h);
     assert!(
-        folder_gap <= 20.0,
+        folder_gap <= 40.0,
         "本地目录行与批量勾选按钮之间不应留下过大的空白：{folder_gap}px"
     );
     // 展开子目录 sub 应懒加载并显示其下的 note.txt。
@@ -786,6 +803,8 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     let dst = tmp.path().join("docs-wc");
     let dst_input = harness.get(Role::TextInput, "本地目录").center();
     harness.click_at(dst_input);
+    harness.shortcut(cpui::Shortcut::command('a'));
+    harness.advance(Duration::from_millis(20));
     harness.type_text(&dst.display().to_string());
     for _ in 0..4 {
         harness.advance(Duration::from_millis(60));
