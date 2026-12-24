@@ -1033,6 +1033,164 @@ fn repo_browser_parent_row_blank_and_tree_context_actions() {
         "双击左侧目录应展开该目录树节点（折叠按钮数 {folded_arrows}）"
     );
 }
+
+#[test]
+fn repo_browser_search_and_resizable_columns() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping browser search/resize UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::write(wc.join("alpha.txt"), "alpha\n").unwrap();
+    fs::write(wc.join("notes.TXT"), "notes\n").unwrap();
+    fs::write(wc.join("readme.md"), "readme\n").unwrap();
+    run_svn(&wc, &["add", "alpha.txt", "notes.TXT", "readme.md"]);
+    run_svn(&wc, &["commit", "-m", "search files"]);
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    h.click(Role::Button, "仓库浏览");
+    pump_browser(&mut h, "root", |app| {
+        app.browser_open() && app.browser_item_names().len() == 5
+    });
+    h.click(Role::Button, "名称");
+    h.advance(Duration::from_millis(60));
+    let root_names = |h: &Harness<WorkbenchApp>| -> Vec<String> {
+        h.app
+            .browser_item_names()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    };
+    assert_eq!(
+        root_names(&h),
+        vec!["a.txt", "alpha.txt", "notes.TXT", "readme.md", "sub"]
+    );
+
+    // 搜索当前目录：名称大小写不敏感过滤，显示计数，上下键切换并回车打开当前匹配。
+    let search = h.get(Role::TextInput, "搜索当前目录").center();
+    h.click_at(search);
+    h.type_text("TXT");
+    h.advance(Duration::from_millis(60));
+    assert_eq!(root_names(&h), vec!["a.txt", "alpha.txt", "notes.TXT"]);
+    assert!(
+        h.find(Role::Label, "第 1/3 项").is_some(),
+        "搜索应显示当前匹配计数"
+    );
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(40));
+    assert!(h.find(Role::Label, "第 2/3 项").is_some());
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(40));
+    assert!(h.find(Role::Label, "第 3/3 项").is_some());
+    h.key(cpui::Key::Up);
+    h.advance(Duration::from_millis(40));
+    assert!(h.find(Role::Label, "第 2/3 项").is_some());
+    h.key(cpui::Key::Enter);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        h.advance(Duration::from_millis(60));
+        if !h.app.browser_busy() && h.find(Role::Dialog, "查看内容 · alpha.txt").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "search Enter did not open alpha.txt"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.click(Role::Button, "关闭");
+    h.advance(Duration::from_millis(60));
+    assert!(h.find(Role::Dialog, "查看内容 · alpha.txt").is_none());
+
+    // Esc 清空搜索恢复完整列表；无匹配时显示提示与计数。
+    let search = h.get(Role::TextInput, "搜索当前目录").center();
+    h.click_at(search);
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(60));
+    assert_eq!(root_names(&h).len(), 5);
+    assert!(
+        h.get(Role::TextInput, "搜索当前目录")
+            .node
+            .value()
+            .unwrap_or_default()
+            .is_empty()
+    );
+    h.click_at(h.get(Role::TextInput, "搜索当前目录").center());
+    h.type_text("missing");
+    h.advance(Duration::from_millis(60));
+    assert!(root_names(&h).is_empty());
+    assert!(h.find(Role::Label, "无匹配").is_some());
+    assert!(h.find(Role::Label, "没有匹配的条目").is_some());
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(60));
+    assert_eq!(root_names(&h).len(), 5);
+
+    // 搜索后回车进入目录：导航到新目录时清空搜索。
+    h.click_at(h.get(Role::TextInput, "搜索当前目录").center());
+    h.type_text("SUB");
+    h.advance(Duration::from_millis(60));
+    assert_eq!(root_names(&h), vec!["sub"]);
+    h.key(cpui::Key::Enter);
+    pump_browser(&mut h, "search enter dir", |app| {
+        app.browser_item_names() == vec![("b.txt".to_owned(), false)]
+    });
+    assert!(
+        h.get(Role::TextInput, "搜索当前目录")
+            .node
+            .value()
+            .unwrap_or_default()
+            .is_empty(),
+        "进入目录后应清空搜索"
+    );
+    h.double_click(Role::Label, "返回上一层");
+    pump_browser(&mut h, "back to root", |app| {
+        app.browser_item_names().len() == 5
+    });
+
+    // 拖动“名称/后缀”分隔线调整相邻两列，总宽与排序不变；双击分隔线恢复默认列宽。
+    let suffix_before = h.get(Role::Button, "后缀").rect();
+    let date_before = h.get(Role::Button, "日期").rect();
+    let y = suffix_before.y + suffix_before.h / 2.0;
+    let boundary_x = suffix_before.x - 2.0;
+    h.drag_at((boundary_x, y), (boundary_x - 40.0, y));
+    for _ in 0..3 {
+        h.advance(Duration::from_millis(20));
+    }
+    let suffix_after = h.get(Role::Button, "后缀").rect();
+    assert!(
+        suffix_after.x < suffix_before.x - 20.0,
+        "向左拖动名称/后缀分隔线应缩窄名称列：before={suffix_before:?} after={suffix_after:?}"
+    );
+    let date_after = h.get(Role::Button, "日期").rect();
+    assert!(
+        (date_after.right() - date_before.right()).abs() < 2.0,
+        "拖动列宽后总宽应保持不变：before={date_before:?} after={date_after:?}"
+    );
+    assert_eq!(
+        root_names(&h),
+        vec!["a.txt", "alpha.txt", "notes.TXT", "readme.md", "sub"],
+        "拖动分隔线不应触发排序"
+    );
+
+    let reset_x = suffix_after.x - 2.0;
+    let reset_y = suffix_after.y + suffix_after.h / 2.0;
+    h.click_at((reset_x, reset_y));
+    h.click_at((reset_x, reset_y));
+    for _ in 0..3 {
+        h.advance(Duration::from_millis(20));
+    }
+    let suffix_reset = h.get(Role::Button, "后缀").rect();
+    assert!(
+        (suffix_reset.x - suffix_before.x).abs() < 3.0,
+        "双击分隔线应恢复默认列宽：before={suffix_before:?} reset={suffix_reset:?}"
+    );
+}
+
 fn labels_inside_dialog(harness: &Harness<WorkbenchApp>, dialog: &str, text: &str) -> usize {
     let rect = harness
         .find(Role::Dialog, dialog)

@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Align, App, Color, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key, Locale,
-    Options, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, accesskit::Role,
+    Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
+    Locale, Options, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, accesskit::Role,
 };
 use svnwb_config::{ConfigStore, RECENT_WC_LIMIT, push_recent_wc_path};
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
@@ -35,8 +35,9 @@ use svnwb_svn::{
 };
 
 use crate::browser::{
-    BrowserItem, BrowserReply, BrowserService, BrowserSortColumn, BrowserSortState, Listing,
-    sort_browser_items,
+    BROWSER_COLUMN_COUNT, BrowserColumnLayout, BrowserItem, BrowserReply, BrowserService,
+    BrowserSortColumn, BrowserSortState, Listing, browser_search_counter_label,
+    filter_browser_items, sort_browser_items,
 };
 use crate::icons::{checkout_row_icon, file_icon, status_icon, theme_icon};
 
@@ -567,6 +568,21 @@ struct BrowserTreeResponses {
 }
 
 #[derive(Debug, Clone)]
+struct BrowserColumnDrag {
+    boundary: usize,
+    start_x: f32,
+    available: f32,
+    start_layout: BrowserColumnLayout,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BrowserHeaderAction {
+    sort_clicked: bool,
+    drag_started: bool,
+    reset_columns: bool,
+}
+
+#[derive(Debug, Clone)]
 enum BrowserMenuAction {
     Checkout(String),
     Export(String),
@@ -699,6 +715,9 @@ pub struct WorkbenchApp {
     browser_pending_recent: Option<String>,
     browser_recent: Vec<String>,
     browser_sort: Option<BrowserSortState>,
+    browser_search: SearchState,
+    browser_columns: BrowserColumnLayout,
+    browser_column_drag: Option<BrowserColumnDrag>,
     browser_ctx_url: Option<String>,
     browser_row_resp: BTreeMap<String, Response>,
     browser_tree_ctx_url: Option<String>,
@@ -873,6 +892,9 @@ impl WorkbenchApp {
             browser_pending_recent: None,
             browser_recent,
             browser_sort: None,
+            browser_search: SearchState::default(),
+            browser_columns: BrowserColumnLayout::default(),
+            browser_column_drag: None,
             browser_ctx_url: None,
             browser_row_resp: BTreeMap::new(),
             browser_tree_ctx_url: None,
@@ -2015,7 +2037,7 @@ impl WorkbenchApp {
     }
 
     fn sorted_browser_items(&self) -> Vec<BrowserItem> {
-        let mut items = self.browser_items.clone();
+        let mut items = filter_browser_items(&self.browser_items, &self.browser_search.query);
         if let Some(sort) = self.browser_sort {
             sort_browser_items(&mut items, sort);
         }
@@ -2035,15 +2057,19 @@ impl WorkbenchApp {
         });
     }
 
-    /// 仓库浏览列标签：点击切换升/降序，活动列显示箭头。
+    /// 仓库浏览列标签：点击切换升/降序，活动列显示箭头；拖动右侧分隔线调整相邻列宽，双击重置。
+    #[allow(clippy::too_many_arguments)]
     fn browser_sort_header(
         ui: &mut Ui<'_>,
         palette: &Palette,
         label: &str,
-        width: Sizing,
+        width: f32,
         column: BrowserSortColumn,
         current: Option<BrowserSortState>,
-    ) -> bool {
+        indent: f32,
+        resizable: bool,
+        handle_active: bool,
+    ) -> BrowserHeaderAction {
         let palette = palette.clone();
         let active = current.filter(|state| state.column == column);
         let description = match active {
@@ -2051,7 +2077,13 @@ impl WorkbenchApp {
             Some(_) => "当前降序，点击切换为升序",
             None => "点击按此列升序排序",
         };
-        ui.canvas(width, 30.0)
+        let description = if resizable {
+            format!("{description}；拖动右侧分隔线调整列宽，双击重置")
+        } else {
+            description.to_owned()
+        };
+        let response = ui
+            .canvas(width.max(1.0), 30.0)
             .aria_role(Role::Button)
             .aria_label(label)
             .aria_description(description)
@@ -2075,7 +2107,7 @@ impl WorkbenchApp {
                 } else {
                     palette.dim
                 };
-                p.text(font, (0.0, (h - 18.0) / 2.0), label, color(text_color));
+                p.text(font, (indent, (h - 18.0) / 2.0), label, color(text_color));
                 if let Some(state) = active {
                     let text_width = p.measure(font, label);
                     p.icon(
@@ -2084,7 +2116,7 @@ impl WorkbenchApp {
                         } else {
                             IconName::ArrowDown
                         },
-                        Rect::new(text_width + 4.0, (h - 12.0) / 2.0, 12.0, 12.0),
+                        Rect::new(indent + text_width + 4.0, (h - 12.0) / 2.0, 12.0, 12.0),
                         color(if hovered {
                             palette.accent
                         } else {
@@ -2092,8 +2124,41 @@ impl WorkbenchApp {
                         }),
                     );
                 }
-            })
-            .clicked()
+                if resizable {
+                    let line_color = if handle_active {
+                        palette.accent
+                    } else if hovered {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    };
+                    p.rounded(
+                        Rect::new((w - 2.0).max(0.0), 6.0, 2.0, (h - 12.0).max(0.0)),
+                        1.0,
+                        color(line_color),
+                    );
+                }
+            });
+        let pointer = ui.pointer();
+        let rect = response.rect();
+        let near_edge = resizable
+            && pointer.is_some_and(|(x, _)| {
+                rect.w > 0.0 && x >= rect.right() - 7.0 && x <= rect.right() + 1.0
+            });
+        if handle_active || near_edge {
+            ui.set_cursor(CursorIcon::ResizeHorizontal);
+        }
+        let mut action = BrowserHeaderAction::default();
+        if near_edge {
+            if response.double_clicked() {
+                action.reset_columns = true;
+            } else if response.pressed() && !handle_active {
+                action.drag_started = true;
+            }
+        } else if response.clicked() {
+            action.sort_clicked = true;
+        }
+        action
     }
 
     fn record_recent(&mut self, url: &str) {
@@ -2142,6 +2207,8 @@ impl WorkbenchApp {
         self.browser_collection_roots.clear();
         self.reset_browser_context();
         self.browser_selected = None;
+        self.browser_search = SearchState::default();
+        self.browser_column_drag = None;
         self.browser_items.clear();
         self.browser_error = None;
         self.browser_loading = true;
@@ -2171,9 +2238,14 @@ impl WorkbenchApp {
     }
 
     fn browser_navigate_dir(&mut self, url: &str) {
+        let changed_dir = self.browser_url != url;
         self.browser_url = url.to_owned();
         self.browser_url_input = decode_svn_url(url);
         self.browser_selected = Some(url.to_owned());
+        if changed_dir {
+            self.browser_search = SearchState::default();
+        }
+        self.browser_column_drag = None;
         self.reset_browser_context();
         self.browser_error = None;
         if let Some(DirLoad::Loaded(items)) = self.browser_dirs.get(url) {
@@ -2753,6 +2825,8 @@ impl WorkbenchApp {
         self.browser_loading = false;
         self.browser_error = None;
         self.browser_sort = None;
+        self.browser_search = SearchState::default();
+        self.browser_column_drag = None;
         self.reset_browser_context();
         self.browser_pending_recent = None;
     }
@@ -4263,6 +4337,26 @@ impl WorkbenchApp {
         let current_collection_root = self
             .browser_collection_roots
             .contains(self.browser_url.trim_end_matches('/'));
+        let pointer = ui.pointer();
+        let mut drag_was_active = false;
+        if let Some(drag) = self.browser_column_drag.take() {
+            drag_was_active = true;
+            if let Some((x, _)) = pointer {
+                let mut layout = drag.start_layout.clone();
+                layout.drag_boundary(drag.boundary, x - drag.start_x, drag.available);
+                self.browser_columns = layout;
+            }
+            if ui.input().down {
+                self.browser_column_drag = Some(drag);
+            }
+        }
+        let columns_snapshot = self.browser_columns.clone();
+        // 右侧列表面板内宽 = 窗口宽 - 外层左右边距(20) - 侧栏(220) - 间距(10) -
+        // 工作区卡片内边距(28) - 左侧目录树(236) - 间距(10) - 列表左右内边距(16)。
+        // 不用 available_width：仓库浏览首次打开时该控件尚未测量，会暂时返回窗口宽并撑宽布局。
+        const BROWSER_COLUMN_CHROME: f32 = 20.0 + 220.0 + 10.0 + 28.0 + 236.0 + 10.0 + 16.0;
+        let (window_width, _) = ui.window_size();
+        let header_available = (window_width - BROWSER_COLUMN_CHROME).max(0.0);
         ui.column().w_fill().h_fill().gap(10.0).children(|ui| {
             // 页头
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
@@ -4468,13 +4562,18 @@ impl WorkbenchApp {
             let mut tree_actions: Vec<(bool, String)> = Vec::new();
             let mut tree_resp: BTreeMap<String, BrowserTreeResponses> = BTreeMap::new();
             let mut tree_ctx_new: Option<(String, BrowserTreePart)> = None;
-            let items = self.sorted_browser_items();
+            let mut items: Vec<BrowserItem> = Vec::new();
+            let mut column_widths = [0.0f32; BROWSER_COLUMN_COUNT];
+            let mut drag_start: Option<(usize, f32, f32)> = None;
+            let mut reset_columns = false;
+            let mut search_open_item: Option<BrowserItem> = None;
+            let mut scroll_row: Option<usize> = None;
             let mut list_actions: Vec<(u8, usize)> = Vec::new();
             let mut row_resp: BTreeMap<String, Response> = BTreeMap::new();
             let mut card_resp: Option<Response> = None;
             let mut list_resp: Option<Response> = None;
             let mut parent_go = false;
-            let selected_url = self.browser_selected.clone();
+            let mut selected_url = self.browser_selected.clone();
             let loading = self.browser_loading;
             let error = self.browser_error.clone();
             ui.row().w_fill().h_fill().gap(10.0).children(|ui| {
@@ -4633,6 +4732,85 @@ impl WorkbenchApp {
                     .rounded(10.0)
                     .gap(0.0)
                     .children_with_response(|ui| {
+                        // 搜索当前目录
+                        ui.row()
+                            .w_fill()
+                            .px(8.0)
+                            .pt(8.0)
+                            .pb(4.0)
+                            .gap(6.0)
+                            .items_center()
+                            .children(|ui| {
+                                let input = ui
+                                    .text_input(&mut self.browser_search.query)
+                                    .icon(IconName::Search)
+                                    .small()
+                                    .w_fill()
+                                    .aria_label("搜索当前目录")
+                                    .placeholder("搜索当前目录（↑↓ 定位，Enter 打开，Esc 清除）")
+                                    .clearable()
+                                    .response();
+                                let mut changed = input.changed();
+                                let focused = input.focused();
+                                if ui.key_pressed(Key::Escape) {
+                                    if !self.browser_search.query.is_empty() {
+                                        self.browser_search.query.clear();
+                                        changed = true;
+                                        ui.request_repaint();
+                                    } else if focused {
+                                        ui.clear_focus();
+                                    }
+                                }
+                                let visible = self.sorted_browser_items();
+                                let total = visible.len();
+                                let query_active = !self.browser_search.query.trim().is_empty();
+                                let current = self.browser_search.normalize(total, changed);
+                                if query_active && total > 0 {
+                                    self.browser_selected = Some(visible[current].url.clone());
+                                    let up = ui.key_pressed_on(&input, Key::Up)
+                                        || ui.key_pressed(Key::Up);
+                                    let down = ui.key_pressed_on(&input, Key::Down)
+                                        || ui.key_pressed(Key::Down);
+                                    let forward = if down {
+                                        Some(true)
+                                    } else if up {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(forward) = forward
+                                        && let Some(next) =
+                                            step_match(total, self.browser_search.current, forward)
+                                    {
+                                        self.browser_search.current = next;
+                                        self.browser_selected = Some(visible[next].url.clone());
+                                        scroll_row = Some(next);
+                                    }
+                                }
+                                if changed && query_active {
+                                    scroll_row = Some(self.browser_search.current);
+                                }
+                                if query_active {
+                                    let label = browser_search_counter_label(
+                                        &self.browser_search.query,
+                                        total,
+                                        self.browser_search.current,
+                                    );
+                                    ui.text(label.as_str()).text_sm().text_color(color(
+                                        if total == 0 {
+                                            palette.error
+                                        } else {
+                                            palette.muted
+                                        },
+                                    ));
+                                    if input.submitted() && total > 0 {
+                                        search_open_item =
+                                            Some(visible[self.browser_search.current].clone());
+                                    }
+                                }
+                                selected_url = self.browser_selected.clone();
+                                items = visible;
+                            });
                         ui.row()
                             .w_fill()
                             .h(30.0)
@@ -4640,18 +4818,43 @@ impl WorkbenchApp {
                             .gap(0.0)
                             .items_center()
                             .children(|ui| {
-                                let headers: [(&str, Sizing, BrowserSortColumn); 6] = [
-                                    ("名称", Sizing::FILL, BrowserSortColumn::Name),
-                                    ("后缀", Sizing::Fixed(52.0), BrowserSortColumn::Suffix),
-                                    ("版本", Sizing::Fixed(48.0), BrowserSortColumn::Revision),
-                                    ("作者", Sizing::Fixed(86.0), BrowserSortColumn::Author),
-                                    ("大小", Sizing::Fixed(68.0), BrowserSortColumn::Size),
-                                    ("日期", Sizing::Fixed(136.0), BrowserSortColumn::Date),
+                                column_widths = columns_snapshot.widths(header_available);
+                                let headers: [(&str, BrowserSortColumn); BROWSER_COLUMN_COUNT] = [
+                                    ("名称", BrowserSortColumn::Name),
+                                    ("后缀", BrowserSortColumn::Suffix),
+                                    ("版本", BrowserSortColumn::Revision),
+                                    ("作者", BrowserSortColumn::Author),
+                                    ("大小", BrowserSortColumn::Size),
+                                    ("日期", BrowserSortColumn::Date),
                                 ];
-                                for (label, width, column) in headers {
-                                    if Self::browser_sort_header(
-                                        ui, palette, label, width, column, sort_state,
-                                    ) {
+                                for (i, (label, column)) in headers.into_iter().enumerate() {
+                                    let handle_active = self
+                                        .browser_column_drag
+                                        .as_ref()
+                                        .is_some_and(|drag| drag.boundary == i);
+                                    let action = Self::browser_sort_header(
+                                        ui,
+                                        palette,
+                                        label,
+                                        column_widths[i],
+                                        column,
+                                        sort_state,
+                                        if column == BrowserSortColumn::Name {
+                                            22.0
+                                        } else {
+                                            0.0
+                                        },
+                                        i + 1 < BROWSER_COLUMN_COUNT,
+                                        handle_active,
+                                    );
+                                    if action.reset_columns {
+                                        reset_columns = true;
+                                    }
+                                    if action.drag_started {
+                                        let start_x = ui.pointer().map(|(x, _)| x).unwrap_or(0.0);
+                                        drag_start = Some((i, start_x, header_available));
+                                    }
+                                    if action.sort_clicked {
                                         sort_clicked = Some(column);
                                     }
                                 }
@@ -4711,7 +4914,7 @@ impl WorkbenchApp {
                                             .text_color(color(palette.muted));
                                     }
                                 });
-                        } else if loading && items.is_empty() {
+                        } else if loading && self.browser_items.is_empty() {
                             ui.container(
                                 Style::column()
                                     .fill()
@@ -4728,6 +4931,7 @@ impl WorkbenchApp {
                                     .text_color(color(palette.muted));
                             });
                         } else if items.is_empty() {
+                            let search_active = !self.browser_search.query.trim().is_empty();
                             ui.container(
                                 Style::column()
                                     .fill()
@@ -4736,12 +4940,24 @@ impl WorkbenchApp {
                                     .gap(6.0),
                             )
                             .children(|ui| {
-                                ui.icon(IconName::Inbox)
-                                    .size(30.0)
-                                    .text_color(color(palette.dim));
-                                ui.text("空目录")
-                                    .text_size(14.0)
-                                    .text_color(color(palette.muted));
+                                if search_active {
+                                    ui.icon(IconName::Search)
+                                        .size(28.0)
+                                        .text_color(color(palette.dim));
+                                    ui.text("没有匹配的条目")
+                                        .text_size(14.0)
+                                        .text_color(color(palette.muted));
+                                    ui.text("按 Esc 或点击清除按钮恢复完整列表")
+                                        .text_size(13.0)
+                                        .text_color(color(palette.dim));
+                                } else {
+                                    ui.icon(IconName::Inbox)
+                                        .size(30.0)
+                                        .text_color(color(palette.dim));
+                                    ui.text("空目录")
+                                        .text_size(14.0)
+                                        .text_color(color(palette.muted));
+                                }
                             });
                         } else {
                             let resp =
@@ -4782,21 +4998,23 @@ impl WorkbenchApp {
                                                 ui.container(Style::row().w(6.0)).children(|_| {});
                                                 ui.text(item.name.as_str())
                                                     .aria_label(aria_name)
-                                                    .w_fill()
+                                                    .w((column_widths[0] - 22.0).max(0.0))
                                                     .text_size(15.0)
                                                     .text_color(color(palette.text))
                                                     .truncate();
                                                 ui.text(svnwb_core::xml::file_suffix(&item.name))
-                                                    .w(52.0)
+                                                    .w(column_widths[1])
                                                     .text_size(13.5)
-                                                    .text_color(color(palette.dim));
+                                                    .text_color(color(palette.dim))
+                                                    .truncate();
                                                 ui.text(item.revision.as_str())
-                                                    .w(48.0)
+                                                    .w(column_widths[2])
                                                     .mono()
                                                     .text_size(13.5)
-                                                    .text_color(color(palette.muted));
+                                                    .text_color(color(palette.muted))
+                                                    .truncate();
                                                 ui.text(item.author.as_str())
-                                                    .w(86.0)
+                                                    .w(column_widths[3])
                                                     .text_size(13.5)
                                                     .text_color(color(palette.muted))
                                                     .truncate();
@@ -4804,11 +5022,12 @@ impl WorkbenchApp {
                                                     (!item.size.is_empty())
                                                         .then_some(item.size.as_str()),
                                                 ))
-                                                .w(68.0)
+                                                .w(column_widths[4])
                                                 .text_size(13.5)
-                                                .text_color(color(palette.muted));
+                                                .text_color(color(palette.muted))
+                                                .truncate();
                                                 ui.text(svnwb_core::xml::fmt_date(&item.date))
-                                                    .w(136.0)
+                                                    .w(column_widths[5])
                                                     .text_size(13.5)
                                                     .text_color(color(palette.muted))
                                                     .truncate();
@@ -4824,6 +5043,9 @@ impl WorkbenchApp {
                                             }
                                         }
                                     });
+                            if let Some(row) = scroll_row {
+                                ui.scroll_to_row(&resp, row);
+                            }
                             list_resp = Some(resp);
                         }
                     });
@@ -4833,7 +5055,22 @@ impl WorkbenchApp {
             self.browser_tree_resp = tree_resp;
             self.browser_card_resp = card_resp;
             self.browser_list_resp = list_resp;
-            if let Some(column) = sort_clicked {
+            if reset_columns {
+                self.browser_columns.reset();
+                self.browser_column_drag = None;
+            } else if let Some((boundary, start_x, available)) = drag_start {
+                self.browser_columns = columns_snapshot.clone();
+                self.browser_column_drag = Some(BrowserColumnDrag {
+                    boundary,
+                    start_x,
+                    available,
+                    start_layout: columns_snapshot,
+                });
+            }
+            if let Some(column) = sort_clicked
+                && !drag_was_active
+                && !reset_columns
+            {
                 self.toggle_browser_sort(column);
                 ui.request_repaint();
             }
@@ -4853,7 +5090,7 @@ impl WorkbenchApp {
             }
             // 应用列表操作
             let mut ctx_new: Option<String> = None;
-            let mut open_item: Option<BrowserItem> = None;
+            let mut open_item: Option<BrowserItem> = search_open_item;
             let mut select_url: Option<String> = None;
             for (kind, row) in list_actions {
                 if let Some(item) = items.get(row) {
@@ -4872,12 +5109,22 @@ impl WorkbenchApp {
                 self.browser_tree_ctx_part = part;
             }
             if let Some(url) = select_url {
-                self.browser_selected = Some(url);
+                self.browser_selected = Some(url.clone());
+                if !self.browser_search.query.trim().is_empty()
+                    && let Some(index) = items.iter().position(|item| item.url == url)
+                {
+                    self.browser_search.current = index;
+                }
                 self.clear_browser_menus();
             }
             if let Some(url) = ctx_new {
                 self.clear_browser_menus();
                 self.browser_selected = Some(url.clone());
+                if !self.browser_search.query.trim().is_empty()
+                    && let Some(index) = items.iter().position(|item| item.url == url)
+                {
+                    self.browser_search.current = index;
+                }
                 self.browser_ctx_url = Some(url);
             }
             if let Some(item) = open_item {
