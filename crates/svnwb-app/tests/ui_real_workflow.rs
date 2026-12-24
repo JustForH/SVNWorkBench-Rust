@@ -208,14 +208,12 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     assert_eq!(saved.settings().dst, wc.display().to_string());
     assert_eq!(saved.settings().svn_url, url);
 
-    // 空列表点击提交 → 状态栏警告，不弹确认框
-    harness.click(Role::Button, "提交");
-    harness.frame();
-    assert!(harness.find(Role::Dialog, "确认提交").is_none());
-    assert_eq!(
-        harness.app.toast_text(),
-        Some("请先勾选要提交的条目（默认一条都不勾选）")
+    // 空列表时提交按钮不可点击（未勾选条目、未填写提交说明）。
+    assert!(
+        harness.get(Role::Button, "提交").node.is_disabled(),
+        "不满足提交条件时提交按钮应禁用"
     );
+    assert!(harness.find(Role::Dialog, "确认提交").is_none());
 
     // 本地改动：修改 + 未版本控制 + 忽略（*.so）
     fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
@@ -263,9 +261,18 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     click_row_checkbox(&mut harness, &a_row);
     click_row_checkbox(&mut harness, &notes_row);
     assert_eq!(harness.app.change_list().checked_count(), 2);
+    assert!(
+        harness.get(Role::Button, "提交").node.is_disabled(),
+        "仅勾选条目但未填写提交说明时提交按钮应禁用"
+    );
     let commit_input = harness.get(Role::TextInput, "提交说明").center();
     harness.click_at(commit_input);
     harness.type_text("stage3 commit");
+    harness.frame();
+    assert!(
+        !harness.get(Role::Button, "提交").node.is_disabled(),
+        "勾选条目并填写提交说明后提交按钮应可点击"
+    );
     harness.click(Role::Button, "提交");
     harness.frame();
     let confirm = harness.find(Role::Dialog, "确认提交").unwrap();
@@ -1071,9 +1078,11 @@ fn repo_browser_search_and_resizable_columns() {
         vec!["a.txt", "alpha.txt", "notes.TXT", "readme.md", "sub"]
     );
 
-    // 搜索当前目录：名称大小写不敏感过滤，显示计数，上下键切换并回车打开当前匹配。
-    let search = h.get(Role::TextInput, "搜索当前目录").center();
-    h.click_at(search);
+    // 搜索当前目录：Ctrl+F 聚焦搜索框，名称大小写不敏感过滤，显示计数，上下键切换并回车打开当前匹配。
+    h.shortcut(cpui::Shortcut::command('f'));
+    h.advance(Duration::from_millis(30));
+    let focused = h.focused().expect("Ctrl+F 后搜索框应获得焦点");
+    assert_eq!(focused.name(), Some("搜索当前目录"));
     h.type_text("TXT");
     h.advance(Duration::from_millis(60));
     assert_eq!(root_names(&h), vec!["a.txt", "alpha.txt", "notes.TXT"]);

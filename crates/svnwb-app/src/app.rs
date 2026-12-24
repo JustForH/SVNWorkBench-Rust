@@ -3866,6 +3866,12 @@ impl WorkbenchApp {
                         .w_fill()
                         .aria_label("提交说明")
                         .placeholder("描述本次提交（必填）…");
+                    let busy = !self.preview_data
+                        && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
+                    let can_commit = checked > 0
+                        && !self.commit_message.trim().is_empty()
+                        && (self.preview_data || self.current_wc().is_some())
+                        && !busy;
                     ui.text(format!("已勾选 {checked} / {total}"))
                         .text_size(13.5)
                         .text_color(color(palette.muted));
@@ -3874,6 +3880,7 @@ impl WorkbenchApp {
                         .icon(IconName::Commit)
                         .primary()
                         .w(94.0)
+                        .disabled(!can_commit)
                         .clicked()
                     {
                         if self.preview_data {
@@ -4741,6 +4748,7 @@ impl WorkbenchApp {
                             .gap(6.0)
                             .items_center()
                             .children(|ui| {
+                                let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
                                 let input = ui
                                     .text_input(&mut self.browser_search.query)
                                     .icon(IconName::Search)
@@ -4750,6 +4758,9 @@ impl WorkbenchApp {
                                     .placeholder("搜索当前目录（↑↓ 定位，Enter 打开，Esc 清除）")
                                     .clearable()
                                     .response();
+                                if focus_search {
+                                    ui.focus(&input);
+                                }
                                 let mut changed = input.changed();
                                 let focused = input.focused();
                                 if ui.key_pressed(Key::Escape) {

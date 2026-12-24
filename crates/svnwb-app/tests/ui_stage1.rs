@@ -412,19 +412,33 @@ fn change_list_context_menu_exposes_quick_actions() {
 fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     let mut harness = harness(builtin_app("晴昼"));
 
-    // 没有勾选：提交被拦截，不打开对话框。
+    // 没有勾选：提交按钮禁用，不打开对话框。
+    assert!(
+        harness.get(Role::Button, "提交").node.is_disabled(),
+        "未勾选条目时提交按钮应禁用"
+    );
     harness.click(Role::Button, "提交");
     assert!(harness.find(Role::Dialog, "确认提交").is_none());
 
-    // 勾选一项但不写说明：仍被拦截。
+    // 勾选一项但不写说明：仍禁用。
     click_row_checkbox(&mut harness, LOGO);
+    harness.frame();
+    assert!(
+        harness.get(Role::Button, "提交").node.is_disabled(),
+        "未填写提交说明时提交按钮应禁用"
+    );
     harness.click(Role::Button, "提交");
     assert!(harness.find(Role::Dialog, "确认提交").is_none());
 
-    // 填写说明后打开确认框。
+    // 填写说明后按钮可点击并打开确认框。
     let input = harness.get(Role::TextInput, "提交说明").center();
     harness.click_at(input);
     harness.type_text("fix: logo missing");
+    harness.frame();
+    assert!(
+        !harness.get(Role::Button, "提交").node.is_disabled(),
+        "满足提交条件后提交按钮应可点击"
+    );
     harness.click(Role::Button, "提交");
     harness.frame();
     let commit_dialog = harness.find(Role::Dialog, "确认提交").unwrap();
