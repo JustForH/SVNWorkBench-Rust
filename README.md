@@ -2,11 +2,40 @@
 
 <img src="assets/svnworkbench-128.png" width="88" height="88" align="right" alt="SVNWorkBench 应用图标">
 
-面向 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 0.3.0（Winit + 软件渲染，支持 X11 与 Wayland）构建。界面提供四套内置明暗主题、圆角卡片布局与图标化工作流；所有 SVN 操作均调用系统 `svn` 命令行。
+**国产 Linux 上没有 TortoiseSVN，我写了一个。**
 
-当前版本 **v0.10.0**：内置只读双栏差异对比，支持红绿改动高亮、修改点跳转闪烁与跨行选中复制；查看内容新增多语言及 INI 语法高亮、搜索高亮与放大还原；检出/更新窗口支持目录懒加载展开、浏览选择本地目录与建议路径预填，并补充启动前运行库预检。
+SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subversion 桌面工作台，把 TortoiseSVN 那套完整流程搬了过来：工作副本改动勾选提交、仓库浏览与稀疏检出、内置双栏差异对比、提交历史与反向合并撤销，还有文件管理器右键菜单（UOS/deepin、麒麟 Caja、麒麟 SP1 Peony 都适配）。使用 Rust 与 [CPUI](https://github.com/DEEIX-AI/cpui) 构建（X11 与 Wayland 都支持），所有 SVN 操作调用系统 `svn` 命令行。
 
-## 功能
+![工作副本主界面](docs/images/workspace-light.png)
+
+## 下载
+
+最新版 **v0.10.0**，x86_64 / ARM64 都有 `.deb` 和 AppImage：
+
+- GitHub Releases：https://github.com/JustForH/SVNWorkBench-Rust/releases
+- Gitee 镜像（国内下载快）：https://gitee.com/JustFor_H/SVNWorkBench-Rust
+
+以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）。
+
+## 为什么做这个
+
+单位换国产系统后，SVN 还在用，顺手的图形客户端没了。命令行能干活，但改动勾选、看差异、查历史这些日常操作，还是图形界面快。于是用 Rust 写了这个，所有 SVN 操作调用系统 `svn` 命令行，不自带协议实现，行为和命令行一致。
+
+## 主要功能
+
+- **工作副本**：改动列表按状态分组显示，勾选后批量添加/提交/还原/删除/更新，提交说明与已勾选计数整合在底部输入条
+- **仓库浏览**：懒加载目录树 + 条目列表，搜索、排序、检出/导出、稀疏检出（按深度勾选）
+- **差异对比**：内置只读双栏 diff，红绿高亮、修改点跳转、跨行选中复制，不依赖外部 meld
+- **提交历史**：版本列表、改动文件、整版本/单文件对比、反向合并撤销某个版本
+- **TortoiseSVN 风格工作流**：更新到版本、清理、冲突解决（五种策略）、切换/重定位、创建分支/标签
+- **右键菜单**：UOS/deepin 文件管理器、麒麟 Caja、麒麟 SP1 Peony 三套集成
+- **界面**：四套内置明暗主题 + 自定义 JSON 主题，Ctrl+K 命令面板，X11 与 Wayland 都支持
+
+![仓库浏览](docs/images/repository-browser.png)
+
+![差异对比](docs/images/diff-dialog.png)
+
+## 功能详情
 
 ### 工作副本与本地改动
 
