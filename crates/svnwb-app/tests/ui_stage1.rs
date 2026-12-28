@@ -272,18 +272,18 @@ fn custom_json_theme_loads_and_switches_without_losing_state() {
 }
 
 #[test]
-fn log_panel_starts_collapsed_and_toggles_without_blocking() {
+fn terminal_starts_collapsed_and_toggles_without_blocking() {
     let mut harness = harness(builtin_app("晴昼"));
-    assert!(harness.find(Role::Button, "▸ 运行日志 · 4 行").is_some());
+    assert!(harness.find(Role::Button, "▸ 终端 · 4 行").is_some());
     assert!(
         harness
             .find(Role::Label, "SVNWorkBench 阶段 3 · 工作副本页")
             .is_none(),
-        "折叠时日志正文不应出现在界面树里"
+        "折叠时终端正文不应出现在界面树里"
     );
 
-    harness.click(Role::Button, "▸ 运行日志 · 4 行");
-    assert!(harness.find(Role::Button, "▾ 运行日志 · 4 行").is_some());
+    harness.click(Role::Button, "▸ 终端 · 4 行");
+    assert!(harness.find(Role::Button, "▾ 终端 · 4 行").is_some());
     assert!(
         harness
             .find(Role::Label, "SVNWorkBench 阶段 3 · 工作副本页")
@@ -291,8 +291,13 @@ fn log_panel_starts_collapsed_and_toggles_without_blocking() {
     );
 
     harness.click(Role::Button, "清空显示");
-    assert!(harness.find(Role::Button, "▾ 运行日志 · 0 行").is_some());
-    assert!(harness.find(Role::Label, "（暂无日志）").is_some());
+    assert!(harness.find(Role::Button, "▾ 终端 · 0 行").is_some());
+    // 清空后终端只剩提示符行，可直接打字。
+    assert!(
+        harness
+            .find(Role::TextInput, "终端提示符行，输入 svn 子命令")
+            .is_some()
+    );
 }
 
 #[test]

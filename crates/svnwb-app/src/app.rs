@@ -55,7 +55,7 @@ use crate::sample::sample_changes;
 use crate::search::{
     DiffMatchCell, DiffMatches, SearchState, find_matches, match_counter_label, step_match,
 };
-use crate::svn_command::parse_svn_command;
+use crate::svn_command::{TerminalLine, parse_svn_command};
 use crate::syntax::{Token, for_each_visible_token, language_for_url, tokenize};
 use crate::theme::{color, cpui_theme, syntax_colors};
 use crate::theme_registry::ThemeRegistry;
@@ -76,7 +76,7 @@ enum NoticeKind {
     Info,
 }
 
-/// 运行日志行类型。
+/// 终端输出行类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogKind {
     Cmd,
@@ -474,7 +474,7 @@ impl PaletteCommand {
         (
             Self::SvnCommandPanel,
             IconName::Terminal,
-            "SVN 命令面板（执行 svn 子命令）",
+            "终端（执行 svn 子命令）",
         ),
     ];
 }
@@ -829,25 +829,23 @@ pub struct WorkbenchApp {
     wc_change: Option<WcChangeState>,
     branch_tag: Option<BranchTagState>,
     command_palette: Option<CommandPaletteState>,
-    /// SVN 命令面板（底部抽屉）是否展开。
-    svn_panel_open: bool,
-    /// 命令面板输入（不含固定前缀 `svn`）。
-    svn_command_input: String,
-    /// 命令面板执行历史（最新在前，持久化到配置）。
+    /// 终端提示符行编辑状态（不含固定前缀 `svn`）。
+    terminal_line: TerminalLine,
+    /// 终端命令执行历史（最新在前，持久化到配置）。
     svn_command_history: Vec<String>,
-    /// 命令面板收藏命令（持久化到配置）。
+    /// 终端收藏命令（持久化到配置）。
     svn_command_favorites: Vec<String>,
     /// 历史翻阅位置：`None` 表示正在编辑新输入，`Some(i)` 表示停在历史第 i 条。
     svn_history_cursor: Option<usize>,
     /// 开始翻历史前的新输入草稿，翻回底部时恢复。
     svn_history_draft: String,
-    /// 抽屉刚展开时请求把焦点给命令输入框（只生效一帧）。
-    svn_panel_focus_pending: bool,
+    /// 终端刚展开时请求把焦点给提示符行（只生效一帧）。
+    terminal_focus_pending: bool,
     workspace_dialog: Option<WorkspaceDialogState>,
     alias_dialog: Option<AliasDialogState>,
 
-    log_expanded: bool,
-    log_auto_open: bool,
+    terminal_expanded: bool,
+    terminal_auto_open: bool,
     log_lines: Vec<LogLine>,
     status_text: String,
     toast: Option<(String, NoticeKind)>,
@@ -1047,17 +1045,16 @@ impl WorkbenchApp {
             wc_change: None,
             branch_tag: None,
             command_palette: None,
-            svn_panel_open: false,
-            svn_command_input: String::new(),
+            terminal_line: TerminalLine::new(),
             svn_command_history,
             svn_command_favorites,
             svn_history_cursor: None,
             svn_history_draft: String::new(),
-            svn_panel_focus_pending: false,
+            terminal_focus_pending: false,
             workspace_dialog: None,
             alias_dialog: None,
-            log_expanded: false,
-            log_auto_open: false,
+            terminal_expanded: false,
+            terminal_auto_open: false,
             log_lines: initial_log_lines(),
             status_text: if startup_pending {
                 "正在读取工作副本，请稍候…".into()
@@ -1132,12 +1129,12 @@ impl WorkbenchApp {
         &self.status_text
     }
 
-    /// 运行日志栏当前是否展开（测试/只读检查）。
-    pub fn log_panel_expanded(&self) -> bool {
-        self.log_expanded
+    /// 终端当前是否展开（测试/只读检查）。
+    pub fn terminal_expanded(&self) -> bool {
+        self.terminal_expanded
     }
 
-    /// 当前界面运行日志文本（不含磁盘文件，仅内存事件）。
+    /// 当前终端输出文本（不含磁盘文件，仅内存事件）。
     pub fn log_text(&self) -> String {
         self.log_lines
             .iter()
@@ -1740,26 +1737,29 @@ impl WorkbenchApp {
         self.note_svn_task_started();
     }
 
-    /// 启动 SVN 命令时自动展开运行日志栏；若用户已手动展开则保持不动。
+    /// 启动 SVN 命令时自动展开终端；若用户已手动展开则保持不动。
     fn note_svn_task_started(&mut self) {
-        if !self.log_expanded {
-            self.log_expanded = true;
-            self.log_auto_open = true;
+        if !self.terminal_expanded {
+            self.terminal_expanded = true;
+            self.terminal_auto_open = true;
         }
     }
 
-    /// 手动开合运行日志栏：清除自动折叠标记，之后任务结束不再自动改变。
-    fn toggle_log_panel_manual(&mut self) {
-        self.log_expanded = !self.log_expanded;
-        self.log_auto_open = false;
+    /// 手动开合终端：清除自动折叠标记，之后任务结束不再自动改变。
+    fn toggle_terminal_manual(&mut self) {
+        self.terminal_expanded = !self.terminal_expanded;
+        self.terminal_auto_open = false;
     }
 
-    /// 全部任务链结束后，仅折叠由任务自动展开的日志栏。
-    fn maybe_collapse_svn_log(&mut self) {
-        if self.log_auto_open && !self.preview_data && !self.hub.is_busy() && self.pending.is_none()
+    /// 全部任务链结束后，仅折叠由任务自动展开的终端。
+    fn maybe_collapse_terminal(&mut self) {
+        if self.terminal_auto_open
+            && !self.preview_data
+            && !self.hub.is_busy()
+            && self.pending.is_none()
         {
-            self.log_expanded = false;
-            self.log_auto_open = false;
+            self.terminal_expanded = false;
+            self.terminal_auto_open = false;
         }
     }
 
@@ -2109,7 +2109,7 @@ impl WorkbenchApp {
             Ok(value) => self.on_task_success(pending, value),
             Err(err) => self.on_task_error(pending, err),
         }
-        self.maybe_collapse_svn_log();
+        self.maybe_collapse_terminal();
     }
 
     fn on_task_error(&mut self, pending: Option<PendingKind>, err: TaskError) {
@@ -2162,7 +2162,7 @@ impl WorkbenchApp {
             err.message.lines().next().unwrap_or("任务失败").to_owned(),
             NoticeKind::Error,
         ));
-        self.status_text = "就绪 · 任务失败（详情见运行日志）".into();
+        self.status_text = "就绪 · 任务失败（详情见终端）".into();
         if was_custom_command {
             // 自定义命令可能已部分改动工作副本，失败后也刷新状态列表。
             self.start_status(true);
@@ -3203,27 +3203,26 @@ impl WorkbenchApp {
         });
     }
 
-    /// 开合 SVN 命令面板抽屉；展开时同时展开运行日志，方便看输出。
-    fn toggle_svn_command_panel(&mut self) {
-        self.svn_panel_open = !self.svn_panel_open;
-        if self.svn_panel_open {
-            self.svn_panel_focus_pending = true;
-        }
-        if self.svn_panel_open && !self.log_expanded {
-            self.log_expanded = true;
-            self.log_auto_open = false;
+    /// 开合终端（Ctrl+` / 顶栏按钮）；展开时聚焦提示符行，手动开合后不再自动折叠。
+    fn toggle_terminal(&mut self) {
+        self.terminal_expanded = !self.terminal_expanded;
+        self.terminal_auto_open = false;
+        if self.terminal_expanded {
+            self.terminal_focus_pending = true;
         }
     }
 
-    fn open_svn_command_panel(&mut self) {
-        if !self.svn_panel_open {
-            self.toggle_svn_command_panel();
+    fn open_terminal(&mut self) {
+        if !self.terminal_expanded {
+            self.toggle_terminal();
+        } else {
+            self.terminal_focus_pending = true;
         }
     }
 
-    /// 执行命令面板输入：解析后经 Hub 在当前工作副本目录运行，输出进运行日志。
+    /// 执行提示符行输入：解析后经 Hub 在当前工作副本目录运行，输出进终端。
     fn execute_svn_command(&mut self) {
-        let input = self.svn_command_input.trim().to_owned();
+        let input = self.terminal_line.text().trim().to_owned();
         let args = match parse_svn_command(&input) {
             Ok(args) => args,
             Err(err) => {
@@ -3248,7 +3247,7 @@ impl WorkbenchApp {
             PendingKind::CustomCommand { command },
         ) {
             self.record_svn_command_history(&input);
-            self.svn_command_input.clear();
+            self.terminal_line.clear();
             self.svn_history_cursor = None;
             self.svn_history_draft.clear();
         }
@@ -3301,13 +3300,14 @@ impl WorkbenchApp {
         }
         let next = match self.svn_history_cursor {
             None => {
-                self.svn_history_draft = self.svn_command_input.clone();
+                self.svn_history_draft = self.terminal_line.text().to_owned();
                 0
             }
             Some(index) => (index + 1).min(self.svn_command_history.len() - 1),
         };
         self.svn_history_cursor = Some(next);
-        self.svn_command_input = self.svn_command_history[next].clone();
+        let command = self.svn_command_history[next].clone();
+        self.terminal_line.set(command);
     }
 
     /// 历史下翻：翻回底部恢复草稿。
@@ -3316,16 +3316,18 @@ impl WorkbenchApp {
             None => {}
             Some(0) => {
                 self.svn_history_cursor = None;
-                self.svn_command_input = std::mem::take(&mut self.svn_history_draft);
+                let draft = std::mem::take(&mut self.svn_history_draft);
+                self.terminal_line.set(draft);
             }
             Some(index) => {
                 self.svn_history_cursor = Some(index - 1);
-                self.svn_command_input = self.svn_command_history[index - 1].clone();
+                let command = self.svn_command_history[index - 1].clone();
+                self.terminal_line.set(command);
             }
         }
     }
 
-    /// 在系统终端打开当前工作副本（命令面板兜底入口）。
+    /// 在系统终端打开当前工作副本（终端兜底入口）。
     fn open_terminal_at_wc(&mut self) {
         let Some(wc) = self.current_wc() else {
             self.notify(NoticeKind::Warn, "请先打开一个工作副本，再打开终端");
@@ -3356,7 +3358,7 @@ impl WorkbenchApp {
             PaletteCommand::BranchTag => self.open_branch_tag_dialog(),
             PaletteCommand::Lock => self.open_lock_dialog(LockDialogAction::Lock),
             PaletteCommand::Unlock => self.open_lock_dialog(LockDialogAction::Unlock),
-            PaletteCommand::SvnCommandPanel => self.open_svn_command_panel(),
+            PaletteCommand::SvnCommandPanel => self.open_terminal(),
             PaletteCommand::Credentials => self.open_credentials(),
             PaletteCommand::WorkspaceSettings => self.open_workspace_dialog(),
             PaletteCommand::CycleTheme => {
@@ -4128,14 +4130,14 @@ impl WorkbenchApp {
                     self.open_command_palette();
                 }
                 if ui
-                    .button("SVN 命令面板")
+                    .button("终端")
                     .icon(IconName::Terminal)
                     .ghost()
                     .icon_only()
-                    .tooltip("SVN 命令面板 (Ctrl+`)")
+                    .tooltip("终端 (Ctrl+`)")
                     .clicked()
                 {
-                    self.toggle_svn_command_panel();
+                    self.toggle_terminal();
                 }
 
                 let theme_button = ui
@@ -4265,10 +4267,10 @@ impl WorkbenchApp {
                             toggle_trust = true;
                         }
                         if ui
-                            .menu_item(if self.log_expanded {
-                                "收起运行日志"
+                            .menu_item(if self.terminal_expanded {
+                                "收起终端"
                             } else {
-                                "展开运行日志"
+                                "展开终端"
                             })
                             .icon(IconName::PanelBottom)
                             .clicked()
@@ -4288,7 +4290,7 @@ impl WorkbenchApp {
             Some("branch") => self.open_branch_tag_dialog(),
             Some("cleanup") => self.open_cleanup_dialog(),
             Some("resolve") => self.open_resolve_dialog(),
-            Some("toggle_log") => self.toggle_log_panel_manual(),
+            Some("toggle_log") => self.toggle_terminal_manual(),
             Some("workspace_settings") => self.open_workspace_dialog(),
             _ => {}
         }
@@ -4788,28 +4790,89 @@ impl WorkbenchApp {
             });
     }
 
-    fn draw_log_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+    /// 底部终端：所有操作输出统一打进终端流，最后一行是提示符行直接打字。
+    ///
+    /// 没有独立输入框：提示符行是一块接 IME 的 canvas，键盘/输入法事件
+    /// 翻译成 `TerminalLine` 编辑动作，块光标随光标位置绘制并闪烁。
+    fn draw_terminal(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let theme = ui.theme();
-        ui.column().w_fill().gap(4.0).children(|ui| {
+        let spacing = theme.spacing;
+        let busy = !self.preview_data
+            && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
+        let current_is_favorite = self
+            .svn_command_favorites
+            .iter()
+            .any(|c| c == self.terminal_line.text().trim());
+        let favorites = self.svn_command_favorites.clone();
+        let mut pick_favorite: Option<String> = None;
+        let mut toggle_favorite = false;
+        let mut open_system_terminal = false;
+        let mut copy_all = false;
+
+        ui.column().w_fill().gap(spacing - 4.0).children(|ui| {
             ui.row()
                 .w_fill()
                 .h(theme.row_height - 4.0)
-                .gap(theme.spacing - 2.0)
+                .gap(spacing - 2.0)
                 .items_center()
                 .children(|ui| {
-                    let arrow = if self.log_expanded { "▾" } else { "▸" };
+                    let arrow = if self.terminal_expanded { "▾" } else { "▸" };
                     if ui
-                        .button(format!("{arrow} 运行日志 · {} 行", self.log_lines.len()))
+                        .button(format!("{arrow} 终端 · {} 行", self.log_lines.len()))
+                        .icon(IconName::Terminal)
                         .ghost()
                         .small()
+                        .tooltip("展开/收起终端 (Ctrl+`)")
                         .clicked()
                     {
-                        self.toggle_log_panel_manual();
+                        self.toggle_terminal_manual();
+                        if self.terminal_expanded {
+                            self.terminal_focus_pending = true;
+                        }
                     }
-                    ui.text("执行 SVN 命令时自动展开，完成后自动折叠")
+                    ui.text("直接在提示符行输入 svn 子命令，↑↓ 翻历史")
                         .text_size(13.5)
                         .text_color(color(palette.dim));
                     ui.spacer();
+                    if self.terminal_expanded {
+                        if ui
+                            .button(if current_is_favorite {
+                                "取消收藏"
+                            } else {
+                                "收藏"
+                            })
+                            .ghost()
+                            .small()
+                            .tooltip(if current_is_favorite {
+                                "取消收藏当前命令"
+                            } else {
+                                "收藏提示符行当前命令"
+                            })
+                            .clicked()
+                        {
+                            toggle_favorite = true;
+                        }
+                        if ui
+                            .button("在系统终端打开")
+                            .icon(IconName::ExternalLink)
+                            .ghost()
+                            .small()
+                            .tooltip("在系统终端打开当前工作副本")
+                            .clicked()
+                        {
+                            open_system_terminal = true;
+                        }
+                        if ui
+                            .button("复制全部")
+                            .icon(IconName::Copy)
+                            .ghost()
+                            .small()
+                            .tooltip("复制终端全部输出")
+                            .clicked()
+                        {
+                            copy_all = true;
+                        }
+                    }
                     if ui
                         .button("清空显示")
                         .icon(IconName::Eraser)
@@ -4818,28 +4881,48 @@ impl WorkbenchApp {
                         .clicked()
                     {
                         self.log_lines.clear();
-                        self.status_text = "已清空日志显示".into();
+                        self.status_text = "已清空终端显示".into();
                     }
                 });
 
-            if self.log_expanded {
+            if self.terminal_expanded {
+                if !favorites.is_empty() {
+                    ui.row()
+                        .w_fill()
+                        .gap(spacing - 2.0)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Star)
+                                .size(13.0)
+                                .text_color(color(palette.dim));
+                            for favorite in &favorites {
+                                if ui
+                                    .button(format!("svn {favorite}"))
+                                    .outline()
+                                    .small()
+                                    .tooltip("填入提示符行")
+                                    .clicked()
+                                {
+                                    pick_favorite = Some(favorite.clone());
+                                }
+                            }
+                        });
+                }
                 let palette_snapshot = palette.clone();
+                let prompt = self.terminal_prompt();
+                let line_text = self.terminal_line.text().to_owned();
+                let caret = self.terminal_line.caret();
+                let blink_on = (self.started_at.elapsed().as_millis() / 530).is_multiple_of(2);
+                let mut prompt_response = None;
                 ui.column()
                     .w_fill()
                     .bg(color(palette.head_bg))
-                    .rounded(8.0)
-                    .p(theme.spacing)
+                    .rounded(theme.radius)
+                    .p(spacing)
                     .gap(2.0)
                     .children(|ui| {
-                        // 命令面板抽屉展开时少显示几行日志，避免把状态栏挤出窗口。
-                        let visible = if self.svn_panel_open { 4 } else { 8 };
+                        let visible = 8;
                         let start = self.log_lines.len().saturating_sub(visible);
-                        if self.log_lines[start..].is_empty() {
-                            ui.text("（暂无日志）")
-                                .mono()
-                                .text_size(13.5)
-                                .text_color(color(palette_snapshot.muted));
-                        }
                         for line in &self.log_lines[start..] {
                             let c = log_color(line.kind, &palette_snapshot);
                             ui.text(&line.text)
@@ -4848,9 +4931,224 @@ impl WorkbenchApp {
                                 .text_color(c)
                                 .truncate();
                         }
+                        // 提示符行：canvas 接 IME/键盘，自己绘制提示符、输入与块光标。
+                        let prompt_color = color(palette_snapshot.accent);
+                        let text_color = color(palette_snapshot.text);
+                        let dim_color = color(palette_snapshot.dim);
+                        let line_h = theme.row_height - 10.0;
+                        let response = ui
+                            .canvas(Sizing::FILL, line_h)
+                            .ime()
+                            .keys(&[
+                                Key::Backspace,
+                                Key::Delete,
+                                Key::Left,
+                                Key::Right,
+                                Key::Up,
+                                Key::Down,
+                                Key::Home,
+                                Key::End,
+                                Key::Enter,
+                                Key::WordLeft,
+                                Key::WordRight,
+                                Key::Escape,
+                            ])
+                            .aria_role(Role::TextInput)
+                            .aria_label("终端提示符行，输入 svn 子命令")
+                            .paint(move |p| {
+                                let font = Font::mono(13.5);
+                                let (w, h) = p.size();
+                                let y = (h - 13.5) / 2.0;
+                                let focused = p.response().focused();
+                                let preedit = p
+                                    .ime()
+                                    .map(|ime| ime.preedit().to_owned())
+                                    .unwrap_or_default();
+                                let before = &line_text[..caret];
+                                let after = &line_text[caret..];
+                                let prompt_w = p.measure(font, &prompt);
+                                let before_w = p.measure(font, before);
+                                let preedit_w = p.measure(font, &preedit);
+                                let char_w = p.measure(font, "M");
+                                // 输入过长时横向滚动，保证光标可见。
+                                let caret_x = prompt_w + before_w + preedit_w;
+                                let shift = (caret_x + char_w - w).max(0.0);
+                                let x0 = -shift;
+                                p.text(font, (x0, y), &prompt, prompt_color);
+                                p.text(font, (x0 + prompt_w, y), before, text_color);
+                                let mut x = x0 + caret_x;
+                                if !preedit.is_empty() {
+                                    p.text(
+                                        font,
+                                        (x0 + prompt_w + before_w, y),
+                                        &preedit,
+                                        text_color,
+                                    );
+                                    p.line(
+                                        (x0 + prompt_w + before_w, y + 15.0),
+                                        (x, y + 15.0),
+                                        1.0,
+                                        dim_color,
+                                    );
+                                }
+                                if focused && blink_on {
+                                    // 块光标：半透明填充，光标下字符仍可读。
+                                    p.rect(
+                                        Rect::new(x, y - 1.0, char_w, 16.0),
+                                        prompt_color.alpha(0.45),
+                                    );
+                                } else if !focused {
+                                    p.rect(Rect::new(x, y - 1.0, 1.5, 16.0), dim_color);
+                                }
+                                x += 0.0;
+                                p.text(font, (x, y), after, text_color);
+                                p.ime_caret(Rect::new(x, y, 1.0, 16.0));
+                                if line_text.is_empty() && preedit.is_empty() && !focused {
+                                    p.text(
+                                        font,
+                                        (x + char_w + spacing / 2.0, y),
+                                        "点击此处或按 Ctrl+` 后直接输入，例如 status",
+                                        dim_color,
+                                    );
+                                }
+                            });
+                        prompt_response = Some(response);
                     });
+                if let Some(response) = prompt_response {
+                    if self.terminal_focus_pending {
+                        ui.focus(&response);
+                        self.terminal_focus_pending = false;
+                    }
+                    self.handle_terminal_keys(ui, &response, busy);
+                    // 光标闪烁需要周期重绘。
+                    ui.request_repaint_after(Duration::from_millis(530));
+                }
             }
         });
+
+        if let Some(favorite) = pick_favorite {
+            self.terminal_line.set(favorite);
+            self.svn_history_cursor = None;
+            self.terminal_focus_pending = true;
+            ui.request_repaint();
+        }
+        if toggle_favorite {
+            let command = self.terminal_line.text().to_owned();
+            self.toggle_svn_command_favorite(&command);
+            self.terminal_focus_pending = true;
+        }
+        if open_system_terminal {
+            self.open_terminal_at_wc();
+        }
+        if copy_all {
+            let text = self.log_text();
+            ui.copy_text(text);
+            self.status_text = "已复制终端全部输出".into();
+        }
+    }
+
+    /// 终端提示符：工作副本名 + 固定 svn 前缀，如 `wc $ svn `。
+    fn terminal_prompt(&self) -> String {
+        match self.current_wc() {
+            Some(wc) => {
+                let name = wc
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| wc.display().to_string());
+                format!("{name} $ svn ")
+            }
+            None => "(未打开工作副本) $ svn ".to_owned(),
+        }
+    }
+
+    /// 提示符行键盘处理：IME 文本插入 + 编辑键 + 历史 + Ctrl+L/C/U/K。
+    fn handle_terminal_keys(&mut self, ui: &mut Ui<'_>, response: &Response, busy: bool) {
+        if !response.focused() {
+            return;
+        }
+        let mut edited = false;
+        if let Some(ime) = ui.ime_on(response) {
+            let text = ime.text().to_owned();
+            if !text.is_empty() {
+                self.terminal_line.insert(&text);
+                edited = true;
+            }
+        }
+        // Ctrl 组合键：直接查本帧 shortcuts（canvas 聚焦时仍可达）。
+        let shortcuts = ui.input().shortcuts.clone();
+        for shortcut in &shortcuts {
+            if *shortcut == Shortcut::command('l') {
+                self.log_lines.clear();
+            } else if *shortcut == Shortcut::command('u') {
+                self.terminal_line.delete_to_start();
+                edited = true;
+            } else if *shortcut == Shortcut::command('k') {
+                self.terminal_line.delete_to_end();
+                edited = true;
+            } else if *shortcut == Shortcut::command('c') {
+                if busy {
+                    self.on_cancel_clicked();
+                    self.append_log(LogKind::Warn, "^C 已请求取消当前任务");
+                } else if !self.terminal_line.is_empty() {
+                    let line = self.terminal_line.text().to_owned();
+                    self.append_log(LogKind::Info, format!("$ svn {line}^C"));
+                    self.terminal_line.clear();
+                    edited = true;
+                }
+            }
+        }
+        if ui.key_pressed_on(response, Key::Backspace) {
+            self.terminal_line.backspace();
+            edited = true;
+        }
+        if ui.key_pressed_on(response, Key::Delete) {
+            self.terminal_line.delete();
+            edited = true;
+        }
+        if ui.key_pressed_on(response, Key::Left) {
+            self.terminal_line.move_left();
+        }
+        if ui.key_pressed_on(response, Key::Right) {
+            self.terminal_line.move_right();
+        }
+        if ui.key_pressed_on(response, Key::WordLeft) {
+            self.terminal_line.move_word_left();
+        }
+        if ui.key_pressed_on(response, Key::WordRight) {
+            self.terminal_line.move_word_right();
+        }
+        if ui.key_pressed_on(response, Key::Home) {
+            self.terminal_line.move_home();
+        }
+        if ui.key_pressed_on(response, Key::End) {
+            self.terminal_line.move_end();
+        }
+        if ui.key_pressed_on(response, Key::Up) {
+            self.svn_history_prev();
+        }
+        if ui.key_pressed_on(response, Key::Down) {
+            self.svn_history_next();
+        }
+        if ui.key_pressed_on(response, Key::Escape) {
+            ui.clear_focus();
+        }
+        if edited {
+            self.svn_history_cursor = None;
+            ui.request_repaint();
+        }
+        if ui.key_pressed_on(response, Key::Enter) {
+            if busy {
+                self.notify(NoticeKind::Warn, "已有任务在运行，Ctrl+C 可取消");
+            } else if self.terminal_line.text().trim().is_empty() {
+                // 空回车：终端里打一个空提示符行。
+                let prompt = self.terminal_prompt();
+                self.append_log(LogKind::Info, prompt.trim_end().to_owned());
+            } else {
+                self.execute_svn_command();
+            }
+            self.terminal_focus_pending = true;
+            ui.request_repaint();
+        }
     }
 
     fn draw_commit_composer(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
@@ -5263,7 +5561,7 @@ impl WorkbenchApp {
                 });
 
             self.draw_commit_composer(ui, palette);
-            self.draw_log_panel(ui, palette);
+            self.draw_terminal(ui, palette);
         });
     }
 
@@ -6516,7 +6814,7 @@ impl WorkbenchApp {
             if let Some(action) = toolbar_action {
                 self.on_browser_action(ui, action);
             }
-            self.draw_log_panel(ui, palette);
+            self.draw_terminal(ui, palette);
         });
     }
 
@@ -9274,203 +9572,6 @@ impl WorkbenchApp {
         }
     }
 
-    /// SVN 命令面板底部抽屉：固定 `svn` 前缀输入、收藏、历史翻阅与终端兜底。
-    fn draw_svn_command_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        if !self.svn_panel_open {
-            return;
-        }
-        let theme = ui.theme();
-        let spacing = theme.spacing;
-        let busy = !self.preview_data
-            && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
-        let wc_label = self
-            .current_wc()
-            .map(|wc| wc.display().to_string())
-            .unwrap_or_else(|| "（未打开工作副本）".to_owned());
-        let current_is_favorite = self
-            .svn_command_favorites
-            .iter()
-            .any(|c| c == self.svn_command_input.trim());
-        let favorites = self.svn_command_favorites.clone();
-        let mut execute = false;
-        let mut toggle_favorite: Option<String> = None;
-        let mut pick_favorite: Option<String> = None;
-        let mut open_terminal = false;
-        let mut close = false;
-        let mut history_prev = false;
-        let mut history_next = false;
-
-        ui.column()
-            .w_fill()
-            .px(spacing + 2.0)
-            .pb(spacing - 2.0)
-            .children(|ui| {
-                ui.column()
-                    .w_fill()
-                    .bg(color(palette.card_bg))
-                    .border(1.0, color(palette.border))
-                    .rounded(theme.radius_lg)
-                    .p(spacing + 2.0)
-                    .gap(spacing - 2.0)
-                    .children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .h(theme.row_height - 4.0)
-                            .gap(spacing - 2.0)
-                            .items_center()
-                            .children(|ui| {
-                                ui.icon(IconName::Terminal)
-                                    .size(15.0)
-                                    .text_color(color(palette.accent));
-                                ui.text("SVN 命令面板")
-                                    .font_bold()
-                                    .text_size(14.5)
-                                    .text_color(color(palette.text));
-                                ui.text(format!("工作目录：{wc_label}"))
-                                    .text_size(13.0)
-                                    .text_color(color(palette.dim))
-                                    .truncate();
-                                ui.spacer();
-                                if ui
-                                    .button("在系统终端打开")
-                                    .icon(IconName::ExternalLink)
-                                    .ghost()
-                                    .small()
-                                    .tooltip("在系统终端打开当前工作副本")
-                                    .clicked()
-                                {
-                                    open_terminal = true;
-                                }
-                                if ui
-                                    .button("收起命令面板")
-                                    .icon(IconName::Close)
-                                    .ghost()
-                                    .small()
-                                    .icon_only()
-                                    .tooltip("收起命令面板 (Ctrl+`)")
-                                    .clicked()
-                                {
-                                    close = true;
-                                }
-                            });
-                        if !favorites.is_empty() {
-                            ui.row()
-                                .w_fill()
-                                .gap(spacing - 2.0)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.icon(IconName::Star)
-                                        .size(13.0)
-                                        .text_color(color(palette.dim));
-                                    for favorite in &favorites {
-                                        if ui
-                                            .button(format!("svn {favorite}"))
-                                            .outline()
-                                            .small()
-                                            .tooltip("填入输入框")
-                                            .clicked()
-                                        {
-                                            pick_favorite = Some(favorite.clone());
-                                        }
-                                    }
-                                });
-                        }
-                        ui.row()
-                            .w_fill()
-                            .gap(spacing - 2.0)
-                            .items_center()
-                            .children(|ui| {
-                                ui.text("svn")
-                                    .mono()
-                                    .font_bold()
-                                    .text_size(14.5)
-                                    .text_color(color(palette.accent));
-                                let mut input = ui
-                                    .text_input(&mut self.svn_command_input)
-                                    .w_fill()
-                                    .mono()
-                                    .aria_label("SVN 子命令")
-                                    .placeholder(
-                                        "输入子命令及参数，例如 propget svn:ignore .（↑↓ 翻历史）",
-                                    );
-                                if self.svn_panel_focus_pending {
-                                    input = input.autofocus();
-                                }
-                                let input_resp = input.response();
-                                if input_resp.submitted() {
-                                    execute = true;
-                                }
-                                if input_resp.changed() {
-                                    self.svn_history_cursor = None;
-                                }
-                                if ui.key_pressed_on(&input_resp, Key::Up) {
-                                    history_prev = true;
-                                }
-                                if ui.key_pressed_on(&input_resp, Key::Down) {
-                                    history_next = true;
-                                }
-                                if ui
-                                    .button(if current_is_favorite {
-                                        "取消收藏"
-                                    } else {
-                                        "收藏"
-                                    })
-                                    .icon(IconName::Star)
-                                    .ghost()
-                                    .small()
-                                    .icon_only()
-                                    .tooltip(if current_is_favorite {
-                                        "取消收藏当前命令"
-                                    } else {
-                                        "收藏当前命令"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_favorite = Some(self.svn_command_input.clone());
-                                }
-                                if ui
-                                    .button("执行")
-                                    .icon(IconName::Terminal)
-                                    .primary()
-                                    .disabled(busy || self.svn_command_input.trim().is_empty())
-                                    .clicked()
-                                {
-                                    execute = true;
-                                }
-                            });
-                    });
-            });
-        self.svn_panel_focus_pending = false;
-        if history_prev {
-            self.svn_history_prev();
-            ui.request_repaint();
-        }
-        if history_next {
-            self.svn_history_next();
-            ui.request_repaint();
-        }
-        if let Some(favorite) = pick_favorite {
-            self.svn_command_input = favorite;
-            self.svn_history_cursor = None;
-            self.svn_panel_focus_pending = true;
-            ui.request_repaint();
-        }
-        if let Some(command) = toggle_favorite {
-            self.toggle_svn_command_favorite(&command);
-        }
-        if open_terminal {
-            self.open_terminal_at_wc();
-        }
-        if close {
-            self.svn_panel_open = false;
-        }
-        if execute {
-            self.execute_svn_command();
-            self.svn_panel_focus_pending = true;
-            ui.request_repaint();
-        }
-    }
-
     fn draw_status_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let spacing = ui.theme().spacing;
         let toast = self.toast.clone();
@@ -10301,7 +10402,7 @@ impl App for WorkbenchApp {
             && self.command_palette.is_none()
             && ui.shortcut_pressed(Shortcut::command('`'))
         {
-            self.toggle_svn_command_panel();
+            self.toggle_terminal();
         }
         let spacing = ui.theme().spacing;
         ui.column()
@@ -10359,7 +10460,6 @@ impl App for WorkbenchApp {
                 self.draw_real_confirm_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
-                self.draw_svn_command_panel(ui, &palette);
                 self.draw_status_bar(ui, &palette);
             });
 
@@ -10507,7 +10607,7 @@ fn initial_log_lines() -> Vec<LogLine> {
             kind: LogKind::Info,
         },
         LogLine {
-            text: "运行 SVN 命令时运行日志自动展开，完成后自动折叠".into(),
+            text: "运行 SVN 命令时终端自动展开，完成后自动折叠".into(),
             kind: LogKind::Info,
         },
     ]

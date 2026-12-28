@@ -382,11 +382,11 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
         app.toast_text() == Some("更新完成") && app.status_text().contains("工作副本干净")
     });
 
-    // 任务链结束后自动折叠的运行日志仍保留事件；点击折叠标题展开后能看到命令日志
+    // 任务链结束后自动折叠的终端仍保留事件；点击折叠标题展开后能看到命令日志
     let log_button = harness
         .all(Role::Button)
         .into_iter()
-        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
+        .find(|e| e.name().is_some_and(|name| name.contains("终端")))
         .expect("log toggle button");
     assert!(log_button.name().is_some_and(|name| name.starts_with("▸")));
     harness.click_at(log_button.center());
@@ -2258,7 +2258,7 @@ fn log_file_context_menu_compares_selected_file() {
 }
 
 #[test]
-fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
+fn terminal_auto_expands_during_svn_and_collapses_after_unless_manual() {
     if !have_tool("svn") || !have_tool("svnadmin") {
         eprintln!("skipping log panel auto test: svn/svnadmin not installed");
         return;
@@ -2271,7 +2271,7 @@ fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
         app.status_text().contains("工作副本干净") && app.svn_url().starts_with("file://")
     });
     assert!(
-        !harness.app.log_panel_expanded(),
+        !harness.app.terminal_expanded(),
         "启动完成后应自动折叠日志栏"
     );
 
@@ -2279,41 +2279,41 @@ fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
     let log_button = harness
         .all(Role::Button)
         .into_iter()
-        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
+        .find(|e| e.name().is_some_and(|name| name.contains("终端")))
         .expect("log toggle button");
     harness.click_at(log_button.center());
     harness.frame();
-    assert!(harness.app.log_panel_expanded());
+    assert!(harness.app.terminal_expanded());
     harness.click(Role::Button, "刷新");
-    assert!(harness.app.log_panel_expanded());
+    assert!(harness.app.terminal_expanded());
     pump_until(&mut harness, "manual-open refresh", |app| {
         app.svn_url().starts_with("file://") && !app.hub_busy()
     });
     assert!(
-        harness.app.log_panel_expanded(),
-        "执行前已手动展开的运行日志，完成后应保持展开"
+        harness.app.terminal_expanded(),
+        "执行前已手动展开的终端，完成后应保持展开"
     );
 
     // 手动收起，再执行 SVN 命令：执行期间自动展开，完成后自动折叠。
     let log_button = harness
         .all(Role::Button)
         .into_iter()
-        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
+        .find(|e| e.name().is_some_and(|name| name.contains("终端")))
         .expect("log toggle button");
     harness.click_at(log_button.center());
     harness.frame();
-    assert!(!harness.app.log_panel_expanded());
+    assert!(!harness.app.terminal_expanded());
     harness.click(Role::Button, "更新");
     assert!(
-        harness.app.log_panel_expanded(),
-        "开始执行 SVN 命令后应自动展开运行日志"
+        harness.app.terminal_expanded(),
+        "开始执行 SVN 命令后应自动展开终端"
     );
     pump_until(&mut harness, "auto collapse update", |app| {
         app.toast_text() == Some("更新完成")
     });
     assert!(
-        !harness.app.log_panel_expanded(),
-        "任务全部完成后应自动折叠运行日志"
+        !harness.app.terminal_expanded(),
+        "任务全部完成后应自动折叠终端"
     );
     assert!(harness.app.log_text().contains("svn --non-interactive"));
     // 不再提供日志文件入口/文件相关按钮
@@ -2626,7 +2626,7 @@ fn change_list_context_menu_opens_external_program_and_reports_failure() {
         h.app.log_text()
     );
 
-    // 打开程序失败时，错误原因必须写入提示与运行日志，不能静默失败。
+    // 打开程序失败时，错误原因必须写入提示与终端，不能静默失败。
     write_opener("#!/bin/sh\necho 'no default application' >&2\nexit 7\n");
     let row = h.get(Role::ListItem, modified.as_str()).center();
     h.move_to(row);
@@ -2788,7 +2788,7 @@ fn real_workflow_lock_and_unlock_clean_and_modified_files() {
             && !app.status_text().contains("已锁定")
     });
 
-    // 锁定不存在的路径：任务失败提示与运行日志都要记录原因。
+    // 锁定不存在的路径：任务失败提示与终端都要记录原因。
     h.click(Role::Button, "锁定");
     wait_until(&mut h, "manual lock dialog", |app| {
         app.workflow_dialog_open() == Some("lock")
