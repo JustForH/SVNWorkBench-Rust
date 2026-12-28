@@ -8869,9 +8869,12 @@ impl WorkbenchApp {
         }
         let mut ok = false;
         let mut cancel = false;
+        let mut enter_submitted = false;
         match &ask {
             AskDialog::Auth { message } => {
                 let details = tail_message(message, 6);
+                let username_missing = self.auth_username.trim().is_empty();
+                let password_missing = self.auth_password.is_empty();
                 let _ = ui.dialog(key).w(580.0).title(title).children(|ui| {
                     ui.scroll()
                         .w_fill()
@@ -8890,19 +8893,39 @@ impl WorkbenchApp {
                                     .truncate();
                             }
                         });
-                    ui.text("用户名").text_sm().text_color(color(palette.muted));
-                    let _ = ui
-                        .text_input(&mut self.auth_username)
-                        .w_fill()
-                        .aria_label("用户名")
-                        .autofocus();
-                    ui.text("密码").text_sm().text_color(color(palette.muted));
-                    let _ = ui
-                        .text_input(&mut self.auth_password)
-                        .w_fill()
-                        .aria_label("密码")
-                        .password()
-                        .revealable();
+                    let username_field = ui.field("用户名").required().when_some(
+                        username_missing.then_some("请输入用户名"),
+                        |field, message| field.error(message),
+                    );
+                    username_field.children(|ui| {
+                        if ui
+                            .text_input(&mut self.auth_username)
+                            .w_fill()
+                            .aria_label("用户名")
+                            .autofocus()
+                            .submitted()
+                        {
+                            enter_submitted = true;
+                        }
+                    });
+                    let password_field = ui.field("密码").required().when_some(
+                        password_missing.then_some("请输入密码"),
+                        |field, message| field.error(message),
+                    );
+                    password_field.children(|ui| {
+                        if ui
+                            .text_input(&mut self.auth_password)
+                            .w_fill()
+                            .aria_label("密码")
+                            .password()
+                            .revealable()
+                            .submitted()
+                        {
+                            enter_submitted = true;
+                        }
+                    });
+                    let can_submit =
+                        !self.auth_username.trim().is_empty() && !self.auth_password.is_empty();
                     ui.checkbox(
                         &mut self.auth_remember,
                         "让 svn 记住密码（明文缓存在 ~/.subversion）",
@@ -8911,10 +8934,13 @@ impl WorkbenchApp {
                         if ui.button("取消").outline().clicked() {
                             cancel = true;
                         }
-                        if ui.button("确定").primary().clicked() {
+                        if ui.button("确定").primary().disabled(!can_submit).clicked() {
                             ok = true;
                         }
                     });
+                    if enter_submitted && can_submit {
+                        ok = true;
+                    }
                 });
             }
             AskDialog::Cert { message } => {

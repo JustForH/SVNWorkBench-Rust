@@ -419,8 +419,7 @@ fn startup_clears_invalid_saved_workcopy_and_stale_url() {
     assert_eq!(reloaded.settings().svn_url, "");
 }
 
-#[test]
-fn auth_dialog_prompts_and_password_is_not_logged() {
+fn open_auth_dialog() -> (tempfile::TempDir, Harness<WorkbenchApp>) {
     let tmp = tempfile::tempdir().unwrap();
     let wc = tmp.path().join("wc");
     fs::create_dir_all(&wc).unwrap();
@@ -458,6 +457,12 @@ printf '%s\n' '<?xml version="1.0"?><info><entry kind="dir" path="." revision="1
         assert!(Instant::now() < deadline, "auth dialog did not appear");
         std::thread::sleep(Duration::from_millis(15));
     }
+    (tmp, harness)
+}
+
+#[test]
+fn auth_dialog_prompts_and_password_is_not_logged() {
+    let (tmp, mut harness) = open_auth_dialog();
     let auth = harness.find(Role::Dialog, "需要 SVN 身份验证").unwrap();
     assert!(
         auth.rect().w >= 560.0,
@@ -500,6 +505,101 @@ printf '%s\n' '<?xml version="1.0"?><info><entry kind="dir" path="." revision="1
         !logs.contains("secret"),
         "password leaked into logs:\n{logs}"
     );
+}
+
+#[test]
+fn auth_dialog_disables_submit_until_username_and_password_filled() {
+    let (_tmp, mut harness) = open_auth_dialog();
+    let invalid = Some(cpui::accesskit::Invalid::True);
+
+    assert!(
+        harness.get(Role::Button, "确定").node.is_disabled(),
+        "用户名和密码均为空时确定按钮应禁用"
+    );
+    assert!(
+        !harness.get(Role::Button, "取消").node.is_disabled(),
+        "取消按钮不受校验影响"
+    );
+    assert_eq!(
+        harness.get(Role::TextInput, "用户名").node.invalid(),
+        invalid
+    );
+    assert_eq!(
+        harness.get(Role::PasswordInput, "密码").node.invalid(),
+        invalid
+    );
+    assert!(harness.find(Role::Label, "请输入用户名").is_some());
+    assert!(harness.find(Role::Label, "请输入密码").is_some());
+
+    // 回车不能绕过校验（用户名带有 autofocus）。
+    harness.key(cpui::Key::Enter);
+    assert!(harness.find(Role::Dialog, "需要 SVN 身份验证").is_some());
+    assert!(
+        !harness.app.log_text().contains("已提交 SVN 身份验证信息"),
+        "空凭据回车不应提交"
+    );
+
+    // 点击禁用状态的确定按钮也不应提交。
+    let submit = harness.get(Role::Button, "确定").center();
+    harness.click_at(submit);
+    assert!(harness.find(Role::Dialog, "需要 SVN 身份验证").is_some());
+    assert!(!harness.app.log_text().contains("已提交 SVN 身份验证信息"));
+
+    // 只有空格的用户名仍视为未填写。
+    let user = harness.get(Role::TextInput, "用户名").center();
+    harness.click_at(user);
+    harness.type_text("   ");
+    assert!(harness.find(Role::Label, "请输入用户名").is_some());
+    assert!(harness.get(Role::Button, "确定").node.is_disabled());
+    harness.key(cpui::Key::Enter);
+    assert!(harness.find(Role::Dialog, "需要 SVN 身份验证").is_some());
+
+    // 只填密码仍不能提交，且密码的错误提示消失。
+    let pass = harness.get(Role::PasswordInput, "密码").center();
+    harness.click_at(pass);
+    harness.type_text("secret");
+    assert!(harness.find(Role::Label, "请输入密码").is_none());
+    assert!(harness.find(Role::Label, "请输入用户名").is_some());
+    assert!(harness.get(Role::Button, "确定").node.is_disabled());
+    harness.key(cpui::Key::Enter);
+    assert!(harness.find(Role::Dialog, "需要 SVN 身份验证").is_some());
+
+    // 两项填齐后错误提示消失，确定按钮立即恢复可用，回车可提交。
+    let user = harness.get(Role::TextInput, "用户名").center();
+    harness.click_at(user);
+    harness.shortcut(cpui::Shortcut::command('a'));
+    harness.type_text("alice");
+    assert!(harness.find(Role::Label, "请输入用户名").is_none());
+    assert!(harness.find(Role::Label, "请输入密码").is_none());
+    assert_eq!(harness.get(Role::TextInput, "用户名").node.invalid(), None);
+    assert_eq!(
+        harness.get(Role::PasswordInput, "密码").node.invalid(),
+        None
+    );
+    assert!(!harness.get(Role::Button, "确定").node.is_disabled());
+
+    harness.key(cpui::Key::Enter);
+    pump_until(&mut harness, "auth retry + status", |app| {
+        !app.hub_busy()
+            && app.svn_url() == "https://example.com/svn/repo"
+            && app.status_text().contains("工作副本干净")
+    });
+    assert!(harness.find(Role::Dialog, "需要 SVN 身份验证").is_none());
+    let logs = harness.app.log_text();
+    assert!(logs.contains("已提交 SVN 身份验证信息"), "{logs}");
+    assert!(
+        !logs.contains("secret"),
+        "password leaked into logs:\n{logs}"
+    );
+}
+
+#[test]
+fn auth_dialog_cancel_stays_available_when_fields_empty() {
+    let (_tmp, mut harness) = open_auth_dialog();
+    assert!(!harness.get(Role::Button, "取消").node.is_disabled());
+    harness.click(Role::Button, "取消");
+    assert!(harness.find(Role::Dialog, "需要 SVN 身份验证").is_none());
+    assert!(harness.app.log_text().contains("已取消身份验证/证书确认"));
 }
 
 fn pump_browser(
