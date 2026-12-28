@@ -76,6 +76,11 @@ pub fn syntax_colors(palette: &Palette) -> SyntaxColors {
 }
 
 /// 由语义色板生成一套 CPUI 主题。
+///
+/// 布局令牌约定：`spacing`（8）与 `row_height`（34）是全界面间距/行高的
+/// 基准，调用处以简单偏移派生具体数值（如 `spacing + 2.0`、`row_height - 4.0`），
+/// 不再写死字面量。以后调整疏密只改这里的基准值，派生处随之变化；
+/// 0–5 的微间距不随密度缩放，仍为字面量。
 pub fn cpui_theme(palette: &Palette) -> Theme {
     let dark = palette.dark;
     let danger = palette.error;
@@ -150,6 +155,27 @@ mod tests {
         assert_eq!(t.radius, 6.0);
         assert_eq!(t.radius_lg, 12.0);
         assert!(t.motion > 0.0);
+    }
+
+    #[test]
+    fn layout_tokens_match_legacy_hardcoded_values() {
+        // 调用处以令牌偏移派生的数值必须与收敛前的硬编码完全相等；
+        // 若有意调整疏密，同步更新这里的期望值。
+        for name in ["晴昼", "宣纸", "夜航", "远山"] {
+            let t = cpui_theme(&palette_for(name));
+            assert_eq!(t.spacing, 8.0, "{name}");
+            assert_eq!(t.spacing - 2.0, 6.0, "{name}");
+            assert_eq!(t.spacing + 2.0, 10.0, "{name}");
+            assert_eq!(t.spacing + 4.0, 12.0, "{name}");
+            assert_eq!(t.spacing + 6.0, 14.0, "{name}");
+            assert_eq!(t.row_height, 34.0, "{name}");
+            assert_eq!(t.row_height - 10.0, 24.0, "{name}");
+            assert_eq!(t.row_height - 6.0, 28.0, "{name}");
+            assert_eq!(t.row_height - 4.0, 30.0, "{name}");
+            assert_eq!(t.row_height - 2.0, 32.0, "{name}");
+            assert_eq!(t.row_height + 4.0, 38.0, "{name}");
+            assert_eq!(t.control_height_sm, 28.0, "{name}");
+        }
     }
 
     #[test]

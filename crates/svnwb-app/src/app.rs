@@ -3853,14 +3853,15 @@ impl WorkbenchApp {
     }
 
     fn draw_top_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) -> Option<ThemeAction> {
+        let theme = ui.theme();
         let mut action = None;
         let mut toggle_trust = false;
         let mut more_action: Option<&'static str> = None;
         ui.row()
             .w_fill()
             .h(48.0)
-            .px(12.0)
-            .gap(6.0)
+            .px(theme.spacing + 4.0)
+            .gap(theme.spacing - 2.0)
             .items_center()
             .bg(color(palette.frame_bg))
             .children(|ui| {
@@ -3901,9 +3902,9 @@ impl WorkbenchApp {
                 if !summary.is_empty() {
                     let pill_palette = palette.clone();
                     ui.row()
-                        .h(28.0)
-                        .px(10.0)
-                        .gap(6.0)
+                        .h(theme.control_height_sm)
+                        .px(theme.spacing + 2.0)
+                        .gap(theme.spacing - 2.0)
                         .items_center()
                         .bg(color(palette.head_bg))
                         .rounded(7.0)
@@ -4113,10 +4114,11 @@ impl WorkbenchApp {
         badge: Option<usize>,
         active: bool,
     ) -> bool {
+        let row_height = ui.theme().row_height;
         let palette = palette.clone();
         let label = label.to_owned();
         let response = ui
-            .canvas(Sizing::FILL, 34.0)
+            .canvas(Sizing::FILL, row_height)
             .aria_role(Role::Button)
             .aria_label(label.as_str())
             .paint(move |p| {
@@ -4270,6 +4272,7 @@ impl WorkbenchApp {
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let spacing = ui.theme().spacing;
         let wc_name = if self.wc_path.trim().is_empty() {
             "尚未设置工作副本".to_owned()
         } else {
@@ -4319,13 +4322,13 @@ impl WorkbenchApp {
             .bg(color(palette.card_bg))
             .border(1.0, color(palette.border))
             .rounded(12.0)
-            .p(10.0)
+            .p(spacing + 2.0)
             .gap(3.0)
             .children(|ui| {
                 // 仓库标识与当前工作副本下拉框合并展示
                 ui.row()
                     .w_fill()
-                    .gap(8.0)
+                    .gap(spacing)
                     .items_center()
                     .pb(4.0)
                     .children(|ui| {
@@ -4571,12 +4574,13 @@ impl WorkbenchApp {
     }
 
     fn draw_list_header(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let theme = ui.theme();
         let checked = self.changes.checked_count();
         let total = self.changes.len();
         ui.row()
             .w_fill()
-            .h(30.0)
-            .px(6.0)
+            .h(theme.row_height - 4.0)
+            .px(theme.spacing - 2.0)
             .gap(0.0)
             .items_center()
             .children(|ui| {
@@ -4595,11 +4599,12 @@ impl WorkbenchApp {
     }
 
     fn draw_log_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let theme = ui.theme();
         ui.column().w_fill().gap(4.0).children(|ui| {
             ui.row()
                 .w_fill()
-                .h(30.0)
-                .gap(6.0)
+                .h(theme.row_height - 4.0)
+                .gap(theme.spacing - 2.0)
                 .items_center()
                 .children(|ui| {
                     let arrow = if self.log_expanded { "▾" } else { "▸" };
@@ -4633,7 +4638,7 @@ impl WorkbenchApp {
                     .w_fill()
                     .bg(color(palette.head_bg))
                     .rounded(8.0)
-                    .p(8.0)
+                    .p(theme.spacing)
                     .gap(2.0)
                     .children(|ui| {
                         let start = self.log_lines.len().saturating_sub(8);
@@ -4657,19 +4662,21 @@ impl WorkbenchApp {
     }
 
     fn draw_commit_composer(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let spacing = ui.theme().spacing;
+        let gap = spacing + 2.0;
         let checked = self.changes.checked_count();
         let total = self.changes.len();
         ui.column()
             .w_fill()
             .bg(color(palette.head_bg))
             .rounded(10.0)
-            .p(10.0)
+            .p(spacing + 2.0)
             .gap(2.0)
             .children(|ui| {
                 ui.text("提交说明")
                     .text_size(13.0)
                     .text_color(color(palette.muted));
-                ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+                ui.row().w_fill().gap(gap).items_center().children(|ui| {
                     let input_resp = ui
                         .text_input(&mut self.commit_message)
                         .w_fill()
@@ -4824,7 +4831,10 @@ impl WorkbenchApp {
     }
 
     fn draw_workspace(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        ui.column().w_fill().h_fill().gap(10.0).children(|ui| {
+        let spacing = ui.theme().spacing;
+        let gap_lg = spacing + 2.0;
+        let gap = spacing;
+        ui.column().w_fill().h_fill().gap(gap_lg).children(|ui| {
             // 页头 + 快速勾选
             let status_counts: Vec<(svnwb_core::status::ItemStatus, usize)> = {
                 let items = self.changes.items();
@@ -4839,7 +4849,7 @@ impl WorkbenchApp {
             let mut quick_action: Option<QuickCheckAction> = None;
             let mut recent_wc_switch: Option<String> = None;
             let mut clear_recent_wc = false;
-            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+            ui.row().w_fill().gap(gap).items_center().children(|ui| {
                 ui.column().w_fill().gap(2.0).children(|ui| {
                     ui.text("本地改动")
                         .font_bold()
@@ -4991,7 +5001,7 @@ impl WorkbenchApp {
                 .bg(color(palette.popup_bg))
                 .border(1.0, color(palette.border))
                 .rounded(10.0)
-                .pt(6.0)
+                .pt(spacing - 2.0)
                 .gap(0.0)
                 .children(|ui| {
                     self.draw_list_header(ui, palette);
@@ -5002,7 +5012,7 @@ impl WorkbenchApp {
                                 .fill()
                                 .items_center()
                                 .justify_center()
-                                .gap(6.0),
+                                .gap(spacing - 2.0),
                         )
                         .children(|ui| {
                             if let Some(notice) = &self.wc_loading_notice {
@@ -5315,6 +5325,7 @@ impl WorkbenchApp {
     }
 
     fn draw_repo_browser(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let browser_row_height = ui.theme().row_height;
         let mismatch_url = self.browser_url.clone();
         let parent_url = self.browser_parent_url();
         let current_collection_root = self
@@ -5610,7 +5621,7 @@ impl WorkbenchApp {
                         }
                         let _ = ui
                             .list(tree_rows.len())
-                            .row_height(30.0)
+                            .row_height(browser_row_height - 4.0)
                             .fill()
                             .show(|ui, row| {
                                 let (url, label, depth, expanded, is_loading, collection) =
@@ -5947,89 +5958,89 @@ impl WorkbenchApp {
                                 }
                             });
                         } else {
-                            let resp =
-                                ui.list(items.len())
-                                    .row_height(34.0)
-                                    .fill()
-                                    .show(|ui, row| {
-                                        let item = &items[row];
-                                        let is_selected =
-                                            selected_url.as_deref() == Some(item.url.as_str());
-                                        let bg = if is_selected {
-                                            palette.up_cur_bg
-                                        } else {
-                                            palette.popup_bg
-                                        };
-                                        let aria_name = if item.is_dir() {
-                                            format!("▸ {}", item.name)
-                                        } else {
-                                            format!("  {}", item.name)
-                                        };
-                                        let ((), resp) = ui
-                                            .row()
-                                            .w_fill()
-                                            .h(34.0)
-                                            .px(8.0)
-                                            .gap(0.0)
-                                            .items_center()
-                                            .rounded(6.0)
-                                            .bg(color(bg))
-                                            .children_with_response(|ui| {
-                                                ui.icon(file_icon(&item.name, item.is_dir()))
-                                                    .size(16.0)
-                                                    .text_color(color(if item.is_dir() {
-                                                        palette.folder
-                                                    } else {
-                                                        palette.muted
-                                                    }));
-                                                ui.container(Style::row().w(6.0)).children(|_| {});
-                                                ui.text(item.name.as_str())
-                                                    .aria_label(aria_name)
-                                                    .w((column_widths[0] - 22.0).max(0.0))
-                                                    .text_size(15.0)
-                                                    .text_color(color(palette.text))
-                                                    .truncate();
-                                                ui.text(svnwb_core::xml::file_suffix(&item.name))
-                                                    .w(column_widths[1])
-                                                    .text_size(13.5)
-                                                    .text_color(color(palette.dim))
-                                                    .truncate();
-                                                ui.text(item.revision.as_str())
-                                                    .w(column_widths[2])
-                                                    .mono()
-                                                    .text_size(13.5)
-                                                    .text_color(color(palette.muted))
-                                                    .truncate();
-                                                ui.text(item.author.as_str())
-                                                    .w(column_widths[3])
-                                                    .text_size(13.5)
-                                                    .text_color(color(palette.muted))
-                                                    .truncate();
-                                                ui.text(svnwb_core::xml::fmt_size(
-                                                    (!item.size.is_empty())
-                                                        .then_some(item.size.as_str()),
-                                                ))
-                                                .w(column_widths[4])
+                            let resp = ui
+                                .list(items.len())
+                                .row_height(browser_row_height)
+                                .fill()
+                                .show(|ui, row| {
+                                    let item = &items[row];
+                                    let is_selected =
+                                        selected_url.as_deref() == Some(item.url.as_str());
+                                    let bg = if is_selected {
+                                        palette.up_cur_bg
+                                    } else {
+                                        palette.popup_bg
+                                    };
+                                    let aria_name = if item.is_dir() {
+                                        format!("▸ {}", item.name)
+                                    } else {
+                                        format!("  {}", item.name)
+                                    };
+                                    let ((), resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(34.0)
+                                        .px(8.0)
+                                        .gap(0.0)
+                                        .items_center()
+                                        .rounded(6.0)
+                                        .bg(color(bg))
+                                        .children_with_response(|ui| {
+                                            ui.icon(file_icon(&item.name, item.is_dir()))
+                                                .size(16.0)
+                                                .text_color(color(if item.is_dir() {
+                                                    palette.folder
+                                                } else {
+                                                    palette.muted
+                                                }));
+                                            ui.container(Style::row().w(6.0)).children(|_| {});
+                                            ui.text(item.name.as_str())
+                                                .aria_label(aria_name)
+                                                .w((column_widths[0] - 22.0).max(0.0))
+                                                .text_size(15.0)
+                                                .text_color(color(palette.text))
+                                                .truncate();
+                                            ui.text(svnwb_core::xml::file_suffix(&item.name))
+                                                .w(column_widths[1])
+                                                .text_size(13.5)
+                                                .text_color(color(palette.dim))
+                                                .truncate();
+                                            ui.text(item.revision.as_str())
+                                                .w(column_widths[2])
+                                                .mono()
                                                 .text_size(13.5)
                                                 .text_color(color(palette.muted))
                                                 .truncate();
-                                                ui.text(svnwb_core::xml::fmt_date(&item.date))
-                                                    .w(column_widths[5])
-                                                    .text_size(13.5)
-                                                    .text_color(color(palette.muted))
-                                                    .truncate();
-                                            });
-                                        row_resp.insert(item.url.clone(), resp);
-                                        if resp.secondary_clicked() {
-                                            list_actions.push((2, row));
-                                        } else if resp.clicked() {
-                                            if resp.clicks() >= 2 {
-                                                list_actions.push((1, row));
-                                            } else {
-                                                list_actions.push((0, row));
-                                            }
+                                            ui.text(item.author.as_str())
+                                                .w(column_widths[3])
+                                                .text_size(13.5)
+                                                .text_color(color(palette.muted))
+                                                .truncate();
+                                            ui.text(svnwb_core::xml::fmt_size(
+                                                (!item.size.is_empty())
+                                                    .then_some(item.size.as_str()),
+                                            ))
+                                            .w(column_widths[4])
+                                            .text_size(13.5)
+                                            .text_color(color(palette.muted))
+                                            .truncate();
+                                            ui.text(svnwb_core::xml::fmt_date(&item.date))
+                                                .w(column_widths[5])
+                                                .text_size(13.5)
+                                                .text_color(color(palette.muted))
+                                                .truncate();
+                                        });
+                                    row_resp.insert(item.url.clone(), resp);
+                                    if resp.secondary_clicked() {
+                                        list_actions.push((2, row));
+                                    } else if resp.clicked() {
+                                        if resp.clicks() >= 2 {
+                                            list_actions.push((1, row));
+                                        } else {
+                                            list_actions.push((0, row));
                                         }
-                                    });
+                                    }
+                                });
                             if let Some(row) = scroll_row {
                                 ui.scroll_to_row(&resp, row);
                             }
@@ -6359,6 +6370,7 @@ impl WorkbenchApp {
     }
 
     fn draw_checkout_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let row_height = ui.theme().row_height;
         let Some(mut state) = self.checkout.take() else {
             return;
         };
@@ -6453,7 +6465,7 @@ impl WorkbenchApp {
                     let mut actions: Vec<CheckoutUiAction> = Vec::new();
                     let _ = ui
                         .list(rows_snapshot.len())
-                        .row_height(34.0)
+                        .row_height(row_height)
                         .fill()
                         .show(|ui, idx| {
                             let row = &rows_snapshot[idx];
@@ -6887,6 +6899,7 @@ impl WorkbenchApp {
             ui.open_dialog(key);
         }
         let palette = self.current_palette();
+        let row_height = ui.theme().row_height;
         let total = diff.lines.len();
         let truncated = total > 20_000;
         let document = Rc::clone(&diff.document);
@@ -7159,7 +7172,7 @@ impl WorkbenchApp {
                         let hits_ref = &mut cell_hits;
                         let selection_rows = &selection_for_rows;
                         ui.list(rows_for.rows.len())
-                            .row_height(24.0)
+                            .row_height(row_height - 10.0)
                             .h(list_height)
                             .show(move |ui, row_index| {
                                 let row = &rows_for.rows[row_index];
@@ -7247,6 +7260,7 @@ impl WorkbenchApp {
     }
 
     fn draw_log_dialog(&mut self, ui: &mut Ui<'_>) {
+        let row_height = ui.theme().row_height;
         // 从提交历史打开对比时保留历史弹窗状态；对比窗口/请求等待期间暂不绘制，
         // 关闭对比窗口后历史弹窗自动恢复，并保留原选中项。
         let log_compare_pending = matches!(self.pending, Some(PendingKind::LogDiff { .. }));
@@ -7319,7 +7333,7 @@ impl WorkbenchApp {
                     let entries_for = entries.clone();
                     let _ = ui
                         .list(entries_for.len())
-                        .row_height(32.0)
+                        .row_height(row_height - 2.0)
                         .fill()
                         .show(|ui, row| {
                             let entry = &entries_for[row];
@@ -7411,7 +7425,7 @@ impl WorkbenchApp {
                     let sel_path = if shown_selected { selected_path } else { None };
                     let _ = ui
                         .list(paths.len())
-                        .row_height(28.0)
+                        .row_height(row_height - 6.0)
                         .fill()
                         .show(|ui, row| {
                             let path = &paths[row];
@@ -7593,6 +7607,7 @@ impl WorkbenchApp {
     }
 
     fn draw_command_palette(&mut self, ui: &mut Ui<'_>) {
+        let row_height = ui.theme().row_height;
         let Some(mut state) = self.command_palette.take() else {
             return;
         };
@@ -7655,7 +7670,7 @@ impl WorkbenchApp {
             let palette_rows = palette.clone();
             let _ = ui
                 .list(filtered.len())
-                .row_height(38.0)
+                .row_height(row_height + 4.0)
                 .h(320.0)
                 .show(|ui, row| {
                     let (cmd, icon, title) = filtered[row];
@@ -8599,6 +8614,7 @@ impl WorkbenchApp {
     }
 
     fn draw_credentials_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let row_height = ui.theme().row_height;
         let Some(mut state) = self.credentials.take() else {
             return;
         };
@@ -8662,7 +8678,7 @@ impl WorkbenchApp {
                         let selected = state.selected;
                         let _ = ui
                             .list(items.len())
-                            .row_height(32.0)
+                            .row_height(row_height - 2.0)
                             .fill()
                             .show(|ui, row| {
                                 let item = &items[row];
@@ -9041,13 +9057,14 @@ impl WorkbenchApp {
     }
 
     fn draw_status_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let spacing = ui.theme().spacing;
         let toast = self.toast.clone();
         let loading = self.wc_loading_notice.is_some();
         ui.row()
             .w_fill()
             .h(36.0)
-            .px(12.0)
-            .gap(8.0)
+            .px(spacing + 4.0)
+            .gap(spacing)
             .items_center()
             .bg(color(palette.frame_bg))
             .children(|ui| {
@@ -9067,7 +9084,7 @@ impl WorkbenchApp {
                     let palette_bg = palette.head_bg;
                     ui.row()
                         .h(22.0)
-                        .px(8.0)
+                        .px(spacing)
                         .gap(5.0)
                         .items_center()
                         .bg(color(palette_bg))
@@ -9865,6 +9882,7 @@ impl App for WorkbenchApp {
         {
             self.open_command_palette();
         }
+        let spacing = ui.theme().spacing;
         ui.column()
             .fill()
             .bg(color(initial_palette.frame_bg))
@@ -9876,9 +9894,9 @@ impl App for WorkbenchApp {
                 ui.row()
                     .w_fill()
                     .h_fill()
-                    .px(10.0)
-                    .pb(6.0)
-                    .gap(10.0)
+                    .px(spacing + 2.0)
+                    .pb(spacing - 2.0)
+                    .gap(spacing + 2.0)
                     .children(|ui| {
                         self.draw_sidebar(ui, &palette);
                         ui.column()
@@ -9891,8 +9909,8 @@ impl App for WorkbenchApp {
                                 ui.column()
                                     .w_fill()
                                     .h_fill()
-                                    .p(14.0)
-                                    .gap(10.0)
+                                    .p(spacing + 6.0)
+                                    .gap(spacing + 2.0)
                                     .children(|ui| {
                                         if self.browser_open {
                                             self.draw_repo_browser(ui, &palette);

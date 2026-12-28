@@ -10,8 +10,7 @@ use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::status::{ChangeEntry, status_visual};
 use svnwb_core::theme::{Palette, Rgb};
 
-/// 单行高度（逻辑像素）。
-pub const ROW_HEIGHT: f32 = 38.0;
+// 单行高度由主题令牌派生：`theme.row_height + 4.0`（当前 38），见 `show`。
 /// 勾选框热区宽度：从行左缘 0 到这个宽度内都算点中勾选框。
 pub const CHECK_ZONE_WIDTH: f32 = 46.0;
 /// 状态列起始 x。
@@ -27,8 +26,6 @@ pub const PATH_X: f32 = REV_X + REV_WIDTH;
 
 const CHECK_BOX: f32 = 16.0;
 const CHECK_X: f32 = 16.0;
-const TEXT_Y: f32 = 9.0;
-const REV_Y: f32 = 10.0;
 
 /// 一次正文点击的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +73,15 @@ fn fit_text(p: &cpui::Painter<'_>, font: Font, text: &str, max_width: f32) -> St
     out
 }
 
-fn draw_checkbox(p: &mut cpui::Painter<'_>, checked: bool, palette: &Palette, row_bg: Rgb) {
+fn draw_checkbox(
+    p: &mut cpui::Painter<'_>,
+    checked: bool,
+    palette: &Palette,
+    row_bg: Rgb,
+    row_height: f32,
+) {
     let x = CHECK_X;
-    let y = (ROW_HEIGHT - CHECK_BOX) / 2.0;
+    let y = (row_height - CHECK_BOX) / 2.0;
     let box_rect = Rect::new(x, y, CHECK_BOX, CHECK_BOX);
     let bg = cpui::Color::hex(row_bg.hex_u32());
 
@@ -121,7 +124,10 @@ fn draw_row(
         p.rounded(Rect::new(4.0, 2.0, w - 8.0, h - 4.0), 6.0, bg);
     }
 
-    draw_checkbox(p, checked, palette, row_bg);
+    draw_checkbox(p, checked, palette, row_bg, h);
+    // 文字基线偏移随行高派生（行高 38 时分别为 9 / 10）。
+    let text_y = (h - 20.0) / 2.0;
+    let rev_y = (h - 18.0) / 2.0;
 
     let status_font = Font::ui(15.0).weight(FontWeight::MEDIUM);
     let rev_font = Font::mono(13.5);
@@ -139,7 +145,7 @@ fn draw_row(
         .label()
         .split_once(' ')
         .map_or(entry.status.label(), |(_, label)| label);
-    p.text(status_font, (STATUS_X + 23.0, TEXT_Y), short, fg);
+    p.text(status_font, (STATUS_X + 23.0, text_y), short, fg);
     if entry.is_locked() {
         let lock_color = cpui::Color::hex(palette.warning.hex_u32());
         p.icon(
@@ -151,7 +157,7 @@ fn draw_row(
 
     p.text(
         rev_font,
-        (REV_X, REV_Y),
+        (REV_X, rev_y),
         entry.revision_label(),
         if selected { text } else { dim },
     );
@@ -171,7 +177,7 @@ fn draw_row(
         } else {
             text
         };
-        p.text(path_font, (PATH_X + 22.0, TEXT_Y - 0.5), label, path_color);
+        p.text(path_font, (PATH_X + 22.0, text_y - 0.5), label, path_color);
     }
 }
 
@@ -193,13 +199,14 @@ pub fn show(
     let pointer = ui.pointer();
     let command = ui.input().command;
     let shift = ui.input().shift;
+    let row_height = ui.theme().row_height + 4.0;
     let selection = state.selection();
     let checked = state.checked();
     let items = state.items();
 
     let list_response = ui
         .list(items.len())
-        .row_height(ROW_HEIGHT)
+        .row_height(row_height)
         .fill()
         .show(|ui, row| {
             let entry = &items[row];
@@ -212,7 +219,7 @@ pub fn show(
                 (false, None) => "未勾选".to_owned(),
             };
             let response = ui
-                .canvas(Sizing::FILL, ROW_HEIGHT)
+                .canvas(Sizing::FILL, row_height)
                 .aria_role(Role::ListItem)
                 .aria_label(format_args!(
                     "{} · {} · {}",
