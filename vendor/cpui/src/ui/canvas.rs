@@ -42,6 +42,7 @@ impl<'a> Ui<'a> {
             ime: false,
             radius: 0.0,
             passive: false,
+            focus_ring: true,
             decoration: false,
             role: None,
             label: None,
@@ -323,6 +324,8 @@ pub struct Canvas<'u, 'a> {
     ime: bool,
     radius: f32,
     passive: bool,
+    /// Whether keyboard focus draws the theme's focus ring; see [`Canvas::no_focus_ring`].
+    focus_ring: bool,
     /// Only shows something; see [`Canvas::decoration`].
     decoration: bool,
     /// How it is described to assistive technology; not at all unless one of these is set.
@@ -537,6 +540,23 @@ impl Canvas<'_, '_> {
         self
     }
 
+    /// Hides the focus ring while the canvas has keyboard focus, for canvases that show
+    /// focus themselves, such as a terminal prompt line with its own caret. Focus, keys
+    /// and text input are unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::Sizing;
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.canvas(Sizing::FILL, 20).ime().no_focus_ring().paint(|_| {});
+    /// # });
+    /// ```
+    pub fn no_focus_ring(mut self) -> Self {
+        self.focus_ring = false;
+        self
+    }
+
     /// Only shows something, as an icon does: in a widget that takes presses, such as a card
     /// clicked as a whole, they go to that widget, while it is still hovered for a tooltip.
     pub(super) fn decoration(mut self) -> Self {
@@ -604,7 +624,8 @@ impl Canvas<'_, '_> {
         let cmds = start..ui.ctx.cmds.len() as u32;
         let theme = ui.ctx.theme;
         let style = Style::default().w(self.width).h(self.height).rounded(self.radius);
-        let style = style.focus_ring(&theme, response.ring);
+        let ring = if self.focus_ring { response.ring } else { 0.0 };
+        let style = style.focus_ring(&theme, ring);
         let node = ui.leaf(style, (0.0, 0.0), Content::Drawing { cmds, size });
         match self.decoration {
             true => ui.decoration(id, node),

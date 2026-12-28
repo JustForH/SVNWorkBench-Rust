@@ -4933,6 +4933,8 @@ impl WorkbenchApp {
                     let response = ui
                         .canvas(Sizing::FILL, line_h)
                         .ime()
+                        // 真终端形态：聚焦只靠块光标表示，不画焦点框。
+                        .no_focus_ring()
                         .keys(&[
                             Key::Backspace,
                             Key::Delete,
