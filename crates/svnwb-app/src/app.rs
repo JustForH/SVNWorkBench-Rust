@@ -42,8 +42,8 @@ use svnwb_svn::{
 };
 
 use crate::browser::{
-    BROWSER_COLUMN_COUNT, BrowserColumnLayout, BrowserItem, BrowserReply, BrowserService,
-    BrowserSortColumn, BrowserSortState, Listing, browser_search_counter_label,
+    BROWSER_COLUMN_COUNT, BrowserAuthRequest, BrowserColumnLayout, BrowserItem, BrowserReply,
+    BrowserService, BrowserSortColumn, BrowserSortState, Listing, browser_search_counter_label,
     filter_browser_items, sort_browser_items,
 };
 use crate::external;
@@ -587,10 +587,15 @@ struct ConfirmDialog {
     danger: bool,
 }
 
-#[derive(Debug, Clone)]
 enum AskDialog {
-    Auth { message: String },
-    Cert { message: String },
+    Auth {
+        message: String,
+        /// 仓库浏览器发起的登录请求；`None` 表示主任务 Hub 发起。
+        browser: Option<BrowserAuthRequest>,
+    },
+    Cert {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -786,6 +791,8 @@ pub struct WorkbenchApp {
     browser_loading: bool,
     browser_error: Option<String>,
     browser_pending: usize,
+    /// 已有弹窗占用时排队的浏览器登录请求，弹窗关闭后依次处理。
+    pending_browser_auth: Vec<BrowserAuthRequest>,
     browser_pending_recent: Option<String>,
     browser_recent: Vec<String>,
     browser_sort: Option<BrowserSortState>,
@@ -982,6 +989,7 @@ impl WorkbenchApp {
             browser_loading: false,
             browser_error: None,
             browser_pending: 0,
+            pending_browser_auth: Vec::new(),
             browser_pending_recent: None,
             browser_recent,
             browser_sort: None,
@@ -2043,7 +2051,10 @@ impl WorkbenchApp {
             match event {
                 SvnEvent::Log { text, kind, .. } => self.push_svn_log(kind, &text),
                 SvnEvent::AskAuth { message, .. } => {
-                    self.ask = Some(AskDialog::Auth { message });
+                    self.ask = Some(AskDialog::Auth {
+                        message,
+                        browser: None,
+                    });
                     self.auth_username.clear();
                     self.auth_password.clear();
                     self.auth_remember = false;
@@ -2053,7 +2064,13 @@ impl WorkbenchApp {
                     self.cert_remember = false;
                 }
                 SvnEvent::Done { result, .. } => {
-                    if self.ask.take().is_some() {
+                    // 只关闭主任务的弹窗，不误关仓库浏览器的登录弹窗。
+                    let hub_ask = matches!(
+                        self.ask,
+                        Some(AskDialog::Cert { .. }) | Some(AskDialog::Auth { browser: None, .. })
+                    );
+                    if hub_ask {
+                        self.ask = None;
                         self.close_ask_dialog = true;
                     }
                     self.on_task_done(result);
@@ -2704,10 +2721,37 @@ impl WorkbenchApp {
         rows
     }
 
+    /// 浏览器登录请求：无弹窗占用时直接弹身份验证窗口，否则排队。
+    fn drain_browser_auth(&mut self) {
+        while let Some(request) = self.browser.try_recv_auth() {
+            if self.ask.is_none() {
+                self.show_browser_auth(request);
+            } else {
+                self.pending_browser_auth.push(request);
+            }
+        }
+        if self.ask.is_none() && !self.pending_browser_auth.is_empty() {
+            let request = self.pending_browser_auth.remove(0);
+            self.show_browser_auth(request);
+        }
+    }
+
+    fn show_browser_auth(&mut self, request: BrowserAuthRequest) {
+        let message = request.message.clone();
+        self.ask = Some(AskDialog::Auth {
+            message,
+            browser: Some(request),
+        });
+        self.auth_username.clear();
+        self.auth_password.clear();
+        self.auth_remember = false;
+    }
+
     fn drain_browser_events(&mut self) {
         if self.preview_data {
             return;
         }
+        self.drain_browser_auth();
         while let Some(reply) = self.browser.try_recv() {
             self.browser_pending = self.browser_pending.saturating_sub(1);
             match reply {
@@ -8856,8 +8900,18 @@ impl WorkbenchApp {
             ui.close_dialog("ask_cert");
             self.close_ask_dialog = false;
         }
-        let Some(ask) = self.ask.clone() else {
+        let Some(ask) = &self.ask else {
             return;
+        };
+        // 只克隆展示所需内容；浏览器登录请求的回复通道留在 self.ask 里。
+        let ask = match ask {
+            AskDialog::Auth { message, .. } => AskDialog::Auth {
+                message: message.clone(),
+                browser: None,
+            },
+            AskDialog::Cert { message } => AskDialog::Cert {
+                message: message.clone(),
+            },
         };
         let palette = self.current_palette();
         let (key, title) = match &ask {
@@ -8871,7 +8925,7 @@ impl WorkbenchApp {
         let mut cancel = false;
         let mut enter_submitted = false;
         match &ask {
-            AskDialog::Auth { message } => {
+            AskDialog::Auth { message, .. } => {
                 let details = tail_message(message, 6);
                 let username_missing = self.auth_username.trim().is_empty();
                 let password_missing = self.auth_password.is_empty();
@@ -8983,17 +9037,25 @@ impl WorkbenchApp {
             let ask = self.ask.take();
             if ok {
                 match ask {
-                    Some(AskDialog::Auth { .. }) => {
+                    Some(AskDialog::Auth { browser, .. }) => {
                         let username = self.auth_username.trim().to_owned();
                         let password = std::mem::take(&mut self.auth_password);
                         let remember = self.auth_remember;
-                        let _ = self.hub.respond(Reply::Auth {
-                            username,
-                            password,
-                            remember,
-                        });
+                        if let Some(request) = browser {
+                            request.respond(Some(svnwb_svn::Credentials {
+                                username,
+                                password,
+                                remember,
+                            }));
+                        } else {
+                            let _ = self.hub.respond(Reply::Auth {
+                                username,
+                                password,
+                                remember,
+                            });
+                            self.status_text = "运行中：继续验证…".into();
+                        }
                         self.append_log(LogKind::Info, "已提交 SVN 身份验证信息（密码不写入日志）");
-                        self.status_text = "运行中：继续验证…".into();
                     }
                     Some(AskDialog::Cert { .. }) => {
                         if self.cert_remember {
@@ -9009,9 +9071,20 @@ impl WorkbenchApp {
                 }
             } else {
                 self.auth_password.clear();
-                let _ = self.hub.respond(Reply::Cancel);
-                self.append_log(LogKind::Info, "已取消身份验证/证书确认");
-                self.status_text = "正在取消任务…".into();
+                match ask {
+                    Some(AskDialog::Auth {
+                        browser: Some(request),
+                        ..
+                    }) => {
+                        request.respond(None);
+                        self.append_log(LogKind::Info, "已取消身份验证");
+                    }
+                    _ => {
+                        let _ = self.hub.respond(Reply::Cancel);
+                        self.append_log(LogKind::Info, "已取消身份验证/证书确认");
+                        self.status_text = "正在取消任务…".into();
+                    }
+                }
             }
             ui.request_repaint();
         }
