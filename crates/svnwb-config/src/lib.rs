@@ -321,7 +321,7 @@ pub fn legacy_settings_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("configs").join(SETTINGS_FILE))
 }
 
-/// 默认配置目录（`SVNWB_CONFIG_DIR` / XDG / `~/.config/SVNWorkBench`）。
+/// 默认配置目录（按平台：Linux XDG、macOS Application Support、Windows APPDATA）。
 pub fn default_config_dir() -> PathBuf {
     config_dir()
 }

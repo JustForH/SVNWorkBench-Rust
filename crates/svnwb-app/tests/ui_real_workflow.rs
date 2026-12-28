@@ -1,5 +1,7 @@
 //! 阶段 3 真实工作副本页集成测试：真实 `svn`/`svnadmin` + Hub + 无窗口 CPUI 交互。
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

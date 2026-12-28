@@ -1,25 +1,51 @@
-//! 调用系统默认程序打开本地文件（Linux 桌面使用 `xdg-open`）。
+//! 调用系统默认程序打开本地文件。
+//!
+//! 平台选择集中在这里：Linux 使用 `xdg-open`，macOS 使用 `open`，Windows 通过
+//! `ShellExecuteExW` 交给系统 Shell（不经过 `cmd.exe`）。
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use svnwb_core::status::ItemStatus;
 
-/// 默认打开程序。
-pub const DEFAULT_OPENER: &str = "xdg-open";
+#[cfg(target_os = "windows")]
+mod windows;
+
+/// 打开本地文件时使用的启动方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenLauncher {
+    /// 按当前平台选择默认方式。
+    PlatformDefault,
+    /// 显式指定启动程序（测试或自定义配置）。
+    Program(OsString),
+}
+
+impl OpenLauncher {
+    /// 用于日志展示的启动方式名称。
+    pub fn label(&self) -> String {
+        match self {
+            Self::PlatformDefault => default_label().to_owned(),
+            Self::Program(program) => program.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+fn default_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "系统 Shell"
+    } else {
+        "xdg-open"
+    }
+}
 
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// 已启动的打开程序与它独立的 stderr 捕获文件。
-pub struct SpawnedOpener {
-    child: Child,
-    stderr_path: PathBuf,
-}
 
 fn create_stderr_capture() -> Result<(PathBuf, File), String> {
     let dir = std::env::temp_dir();
@@ -77,9 +103,36 @@ pub fn change_file_path(wc: &Path, relative: &str, status: ItemStatus) -> Option
     path.exists().then_some(path)
 }
 
-/// 启动系统默认程序打开指定路径；stderr 重定向到独立文件，避免打开的程序
-/// 继承管道导致等待结束/读取输出时被长期阻塞。
-pub fn spawn_opener(program: &OsStr, path: &Path) -> Result<SpawnedOpener, String> {
+/// 按指定启动方式打开本地文件；会等待启动命令结束，应在后台线程调用。
+pub fn open_external(launcher: &OpenLauncher, path: &Path) -> Result<(), String> {
+    match launcher {
+        OpenLauncher::PlatformDefault => open_with_platform_default(path),
+        OpenLauncher::Program(program) => run_command(program, path),
+    }
+}
+
+fn open_with_platform_default(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        run_command(OsStr::new("open"), path)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        run_command(OsStr::new("xdg-open"), path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_with_default_app(path)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = path;
+        Err("当前平台不支持打开本地文件".to_owned())
+    }
+}
+
+/// 启动指定程序并等待结束；stderr 重定向到独立文件，避免目标程序继承管道。
+fn run_command(program: &OsStr, path: &Path) -> Result<(), String> {
     let (stderr_path, stderr_file) = create_stderr_capture()?;
     let child = Command::new(program)
         .arg(path)
@@ -87,27 +140,23 @@ pub fn spawn_opener(program: &OsStr, path: &Path) -> Result<SpawnedOpener, Strin
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file))
         .spawn();
-    match child {
-        Ok(child) => Ok(SpawnedOpener { child, stderr_path }),
+    let mut child = match child {
+        Ok(child) => child,
         Err(err) => {
             let _ = std::fs::remove_file(&stderr_path);
-            Err(format!("启动 {} 失败：{err}", program.to_string_lossy()))
+            return Err(format!("启动 {} 失败：{err}", program.to_string_lossy()));
         }
-    }
-}
-
-/// 等待打开程序退出；非零退出或 stderr 内容作为可读错误返回。
-pub fn wait_opener(program: &OsStr, mut spawned: SpawnedOpener) -> Result<(), String> {
-    let waited = spawned.child.wait();
+    };
+    let waited = child.wait();
     if waited.as_ref().is_ok_and(|status| status.success()) {
-        let _ = std::fs::remove_file(&spawned.stderr_path);
+        let _ = std::fs::remove_file(&stderr_path);
         return Ok(());
     }
-    let stderr = std::fs::read_to_string(&spawned.stderr_path)
+    let stderr = std::fs::read_to_string(&stderr_path)
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let _ = std::fs::remove_file(&spawned.stderr_path);
+    let _ = std::fs::remove_file(&stderr_path);
     let status = match waited {
         Ok(status) => match status.code() {
             Some(code) => format!("退出码 {code}"),
@@ -156,5 +205,39 @@ mod tests {
         assert!(is_openable_status(ItemStatus::Modified));
         assert!(is_openable_status(ItemStatus::Added));
         assert!(is_openable_status(ItemStatus::Unversioned));
+    }
+
+    #[test]
+    fn default_launcher_label_matches_platform() {
+        let label = OpenLauncher::PlatformDefault.label();
+        if cfg!(target_os = "macos") {
+            assert_eq!(label, "open");
+        } else if cfg!(windows) {
+            assert_eq!(label, "系统 Shell");
+        } else {
+            assert_eq!(label, "xdg-open");
+        }
+        assert_eq!(
+            OpenLauncher::Program(OsString::from("custom-opener")).label(),
+            "custom-opener"
+        );
+    }
+
+    #[test]
+    fn missing_explicit_program_reports_spawn_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "x").unwrap();
+        let missing = if cfg!(windows) {
+            dir.path().join("missing-opener.exe")
+        } else {
+            dir.path().join("missing-opener")
+        };
+        let launcher = OpenLauncher::Program(missing.clone().into_os_string());
+        let err = open_external(&launcher, &path).unwrap_err();
+        assert!(
+            err.contains("启动") && err.contains(&missing.to_string_lossy().into_owned()),
+            "{err}"
+        );
     }
 }

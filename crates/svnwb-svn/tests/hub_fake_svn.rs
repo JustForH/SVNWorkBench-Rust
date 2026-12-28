@@ -1,5 +1,7 @@
 //! 阶段 2 集成测试：用可注入的假 `svn` 脚本验证凭据/证书重试、取消、Busy 与缺失命令。
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

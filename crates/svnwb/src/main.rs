@@ -13,7 +13,8 @@ SVNWorkBench — SVN 工作台（Rust / CPUI）
 说明：
   可选参数是一个工作副本目录；阶段 1 只会把它填入“工作副本”输入框。
   环境变量：
-    SVNWB_CONFIG_DIR     覆盖配置目录（默认 ~/.config/SVNWorkBench）
+    SVNWB_CONFIG_DIR     覆盖配置目录（默认按平台：Linux XDG、macOS Application Support、Windows APPDATA）
+    SVNWB_SUBVERSION_DIR 覆盖 Subversion 配置根目录（凭据缓存解析用）
     SVNWB_THEME          启动主题名（内置或自定义主题）
     SVNWB_TRACE_STARTUP  设为任意值时，在标准错误输出去首帧耗时
 ";

@@ -762,7 +762,7 @@ pub struct WorkbenchApp {
     commit_message: String,
     commit_message_history: Vec<String>,
     trust_cert: bool,
-    external_opener: OsString,
+    external_opener: external::OpenLauncher,
     external_open_tx: Sender<ExternalOpenResult>,
     external_open_rx: Receiver<ExternalOpenResult>,
     external_open_pending: usize,
@@ -960,7 +960,7 @@ impl WorkbenchApp {
             commit_message: String::new(),
             commit_message_history,
             trust_cert,
-            external_opener: OsString::from(external::DEFAULT_OPENER),
+            external_opener: external::OpenLauncher::PlatformDefault,
             external_open_tx,
             external_open_rx,
             external_open_pending: 0,
@@ -1040,9 +1040,10 @@ impl WorkbenchApp {
         self
     }
 
-    /// 覆盖系统默认打开程序（默认 `xdg-open`；测试可注入脚本）。
+    /// 覆盖系统默认打开程序；不设置时按平台选择（Linux `xdg-open`、macOS `open`、
+    /// Windows `ShellExecuteExW`）。测试可注入脚本。
     pub fn with_external_opener(mut self, program: impl Into<OsString>) -> Self {
-        self.external_opener = program.into();
+        self.external_opener = external::OpenLauncher::Program(program.into());
         self
     }
 
@@ -3499,34 +3500,23 @@ impl WorkbenchApp {
     }
 
     fn launch_external_open(&mut self, path: PathBuf, label: String) {
-        let program = self.external_opener.clone();
-        match external::spawn_opener(&program, &path) {
-            Ok(child) => {
-                let display = path.to_string_lossy().into_owned();
-                self.append_log(
-                    LogKind::Info,
-                    format!(
-                        "调用系统默认程序（{}）打开：{display}",
-                        program.to_string_lossy()
-                    ),
-                );
-                self.status_text = format!("正在用默认程序打开：{label}");
-                self.external_open_pending += 1;
-                let tx = self.external_open_tx.clone();
-                std::thread::spawn(move || {
-                    let result = external::wait_opener(&program, child);
-                    let _ = tx.send(ExternalOpenResult {
-                        display,
-                        label,
-                        result,
-                    });
-                });
-            }
-            Err(err) => {
-                self.status_text = format!("打开失败：{label}");
-                self.notify(NoticeKind::Error, format!("打开失败（{label}）：{err}"));
-            }
-        }
+        let launcher = self.external_opener.clone();
+        let display = path.to_string_lossy().into_owned();
+        self.append_log(
+            LogKind::Info,
+            format!("调用系统默认程序（{}）打开：{display}", launcher.label()),
+        );
+        self.status_text = format!("正在用默认程序打开：{label}");
+        self.external_open_pending += 1;
+        let tx = self.external_open_tx.clone();
+        std::thread::spawn(move || {
+            let result = external::open_external(&launcher, &path);
+            let _ = tx.send(ExternalOpenResult {
+                display,
+                label,
+                result,
+            });
+        });
     }
 
     fn drain_external_open_results(&mut self) {
@@ -9957,10 +9947,7 @@ impl App for WorkbenchApp {
             ui.request_repaint_after(Duration::from_millis(50));
         }
         if self.external_open_pending > 0 {
-            // 等待 xdg-open 退出以确认是否真正打开成功。
-            ui.request_repaint_after(Duration::from_millis(50));
-        }
-        if self.external_open_pending > 0 {
+            // 等待外部打开结果，以便及时更新状态栏和提示。
             ui.request_repaint_after(Duration::from_millis(50));
         }
 

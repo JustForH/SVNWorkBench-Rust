@@ -45,7 +45,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 - 改动列表按状态图标 + 标签显示修改、新增、删除、替换、冲突、缺失、未版本控制、忽略等状态，并按文件类型显示图标；勾选与高亮选区完全独立，支持 Ctrl/Shift 多选、空格勾选、键盘导航与右键菜单。
 - 页头「快速勾选」下拉菜单：全部勾选、全部取消、反选，以及按当前列表实际存在的状态动态勾选（例如「勾选修改（1 项）」「勾选未版本控制（1 项）」）。
 - 提交输入条整合提交说明与已勾选计数；添加、提交、还原、删除、更新仅操作已勾选条目，并提供可滚动确认框、危险操作确认、空勾选/空说明拦截与提交成功结果常驻；提交成功后自动记录最近提交说明（去重、最新在前、最多 20 条并持久化到 `commit_message_history`），聚焦提交说明输入框时直接显示历史列表并随输入内容实时过滤，点击可一键填入并继续编辑，支持删除单条与清空历史，失败或取消的提交不记录。
-- 本地改动列表右键菜单新增「更新 / 添加 / 还原 / 删除」快速操作（与左侧快速操作区功能一致，仍作用于已勾选条目）；左侧快速操作按钮保留不变。右键菜单另提供「用默认程序打开」，调用系统 `xdg-open` 打开本地文件；缺失/已删除条目自动禁用，打开失败会在提示与运行日志中显示原因。
+- 本地改动列表右键菜单新增「更新 / 添加 / 还原 / 删除」快速操作（与左侧快速操作区功能一致，仍作用于已勾选条目）；左侧快速操作按钮保留不变。右键菜单另提供「用默认程序打开」：Linux 调用系统 `xdg-open`，macOS 使用 `open`，Windows 通过 Shell `ShellExecuteExW` 打开本地文件；缺失/已删除条目自动禁用，打开失败会在提示与运行日志中显示原因。
 - 文件锁定 / 解锁：支持通过左侧快速操作「锁定 / 解锁」、改动列表右键菜单与命令面板锁定或解锁已纳入版本控制的文件。锁定时可填写可选说明，锁定与解锁均支持 `--force` 强制抢占或解除他人锁；`svn status --xml` 解析 `<lock>` 元数据，干净但已锁定的文件会以「无改动」行显示并带锁图标，已修改的锁定文件保留修改状态与锁标记；未勾选条目时可在弹窗中手动输入相对工作副本路径（便于锁定干净文件），成功后自动刷新状态，失败原因显示在提示与运行日志中。
 - 窗口内模态的认证与服务器证书确认弹窗：支持用户名/密码（可显示）、记住密码、记住证书信任；密码不写入日志，取消会终止等待中的任务。
 
@@ -131,9 +131,9 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 
 | 变量 | 说明 |
 |---|---|
-| `SVNWB_CONFIG_DIR` | 覆盖配置目录（默认 `$XDG_CONFIG_HOME/SVNWorkBench` 或 `~/.config/SVNWorkBench`） |
+| `SVNWB_CONFIG_DIR` | 覆盖配置目录（默认 Linux `$XDG_CONFIG_HOME/SVNWorkBench` 或 `~/.config/SVNWorkBench`；macOS `~/Library/Application Support/SVNWorkBench`；Windows `%APPDATA%\SVNWorkBench`） |
 | `SVNWB_LEGACY_SETTINGS` | 覆盖旧配置迁移源（默认可执行文件旁 `configs/_settings.json`） |
-| `SVNWB_SUBVERSION_DIR` | 覆盖 `.subversion` 根目录（凭据缓存解析用） |
+| `SVNWB_SUBVERSION_DIR` | 覆盖 Subversion 配置根目录（凭据缓存解析用；默认 Unix `~/.subversion`、Windows `%APPDATA%\Subversion`） |
 | `SVNWB_THEME` | 启动时临时指定主题名（调试/演示） |
 | `SVNWB_TRACE_STARTUP` | 输出首帧/首次 update 耗时打点 |
 
