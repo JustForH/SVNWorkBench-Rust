@@ -17,8 +17,10 @@ use cpui::{
     accesskit::Role,
 };
 use svnwb_config::{
-    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, WcEntry, normalize_wc_alias,
-    normalize_wc_entries, normalize_wc_path, push_commit_message_history, push_recent_wc_entry,
+    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, SVN_COMMAND_FAVORITES_LIMIT,
+    SVN_COMMAND_HISTORY_LIMIT, WcEntry, normalize_wc_alias, normalize_wc_entries,
+    normalize_wc_path, push_commit_message_history, push_recent_wc_entry, push_svn_command,
+    toggle_svn_command_favorite,
 };
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
@@ -53,6 +55,7 @@ use crate::sample::sample_changes;
 use crate::search::{
     DiffMatchCell, DiffMatches, SearchState, find_matches, match_counter_label, step_match,
 };
+use crate::svn_command::parse_svn_command;
 use crate::syntax::{Token, for_each_visible_token, language_for_url, tokenize};
 use crate::theme::{color, cpui_theme, syntax_colors};
 use crate::theme_registry::ThemeRegistry;
@@ -436,10 +439,11 @@ enum PaletteCommand {
     Credentials,
     WorkspaceSettings,
     CycleTheme,
+    SvnCommandPanel,
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, IconName, &'static str); 15] = [
+    const ALL: [(Self, IconName, &'static str); 16] = [
         (Self::Workspace, IconName::Files, "转到工作副本"),
         (Self::Repository, IconName::FolderOpen, "打开仓库浏览器"),
         (Self::Refresh, IconName::Refresh, "刷新工作副本状态"),
@@ -467,6 +471,11 @@ impl PaletteCommand {
             "工作副本与仓库设置…",
         ),
         (Self::CycleTheme, IconName::Palette, "切换下一套主题"),
+        (
+            Self::SvnCommandPanel,
+            IconName::Terminal,
+            "SVN 命令面板（执行 svn 子命令）",
+        ),
     ];
 }
 
@@ -531,6 +540,9 @@ enum PendingKind {
     },
     Unlock {
         count: usize,
+    },
+    CustomCommand {
+        command: String,
     },
 }
 
@@ -817,6 +829,20 @@ pub struct WorkbenchApp {
     wc_change: Option<WcChangeState>,
     branch_tag: Option<BranchTagState>,
     command_palette: Option<CommandPaletteState>,
+    /// SVN 命令面板（底部抽屉）是否展开。
+    svn_panel_open: bool,
+    /// 命令面板输入（不含固定前缀 `svn`）。
+    svn_command_input: String,
+    /// 命令面板执行历史（最新在前，持久化到配置）。
+    svn_command_history: Vec<String>,
+    /// 命令面板收藏命令（持久化到配置）。
+    svn_command_favorites: Vec<String>,
+    /// 历史翻阅位置：`None` 表示正在编辑新输入，`Some(i)` 表示停在历史第 i 条。
+    svn_history_cursor: Option<usize>,
+    /// 开始翻历史前的新输入草稿，翻回底部时恢复。
+    svn_history_draft: String,
+    /// 抽屉刚展开时请求把焦点给命令输入框（只生效一帧）。
+    svn_panel_focus_pending: bool,
     workspace_dialog: Option<WorkspaceDialogState>,
     alias_dialog: Option<AliasDialogState>,
 
@@ -924,6 +950,14 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().commit_message_history.clone())
             .unwrap_or_default();
+        let svn_command_history = config
+            .as_ref()
+            .map(|store| store.settings().svn_command_history.clone())
+            .unwrap_or_default();
+        let svn_command_favorites = config
+            .as_ref()
+            .map(|store| store.settings().svn_command_favorites.clone())
+            .unwrap_or_default();
         let (external_open_tx, external_open_rx) = mpsc::channel();
 
         Self {
@@ -1013,6 +1047,13 @@ impl WorkbenchApp {
             wc_change: None,
             branch_tag: None,
             command_palette: None,
+            svn_panel_open: false,
+            svn_command_input: String::new(),
+            svn_command_history,
+            svn_command_favorites,
+            svn_history_cursor: None,
+            svn_history_draft: String::new(),
+            svn_panel_focus_pending: false,
             workspace_dialog: None,
             alias_dialog: None,
             log_expanded: false,
@@ -2072,6 +2113,7 @@ impl WorkbenchApp {
     }
 
     fn on_task_error(&mut self, pending: Option<PendingKind>, err: TaskError) {
+        let was_custom_command = matches!(pending, Some(PendingKind::CustomCommand { .. }));
         if err.kind == TaskErrorKind::Cancelled {
             self.clear_wc_loading();
             self.toast = Some(("任务已取消".into(), NoticeKind::Warn));
@@ -2121,6 +2163,10 @@ impl WorkbenchApp {
             NoticeKind::Error,
         ));
         self.status_text = "就绪 · 任务失败（详情见运行日志）".into();
+        if was_custom_command {
+            // 自定义命令可能已部分改动工作副本，失败后也刷新状态列表。
+            self.start_status(true);
+        }
     }
 
     fn on_task_success(&mut self, pending: Option<PendingKind>, value: TaskResult) {
@@ -2326,6 +2372,10 @@ impl WorkbenchApp {
             }
             (Some(PendingKind::Export), TaskResult::Exported(path)) => {
                 self.notify(NoticeKind::Ok, format!("导出完成：{}", path.display()));
+            }
+            (Some(PendingKind::CustomCommand { command }), TaskResult::Completed) => {
+                self.notify(NoticeKind::Ok, format!("命令执行完成：svn {command}"));
+                self.start_status(true);
             }
             (_, other) => {
                 self.append_log(LogKind::Warn, format!("收到未预期的任务结果: {other:?}"));
@@ -3153,6 +3203,145 @@ impl WorkbenchApp {
         });
     }
 
+    /// 开合 SVN 命令面板抽屉；展开时同时展开运行日志，方便看输出。
+    fn toggle_svn_command_panel(&mut self) {
+        self.svn_panel_open = !self.svn_panel_open;
+        if self.svn_panel_open {
+            self.svn_panel_focus_pending = true;
+        }
+        if self.svn_panel_open && !self.log_expanded {
+            self.log_expanded = true;
+            self.log_auto_open = false;
+        }
+    }
+
+    fn open_svn_command_panel(&mut self) {
+        if !self.svn_panel_open {
+            self.toggle_svn_command_panel();
+        }
+    }
+
+    /// 执行命令面板输入：解析后经 Hub 在当前工作副本目录运行，输出进运行日志。
+    fn execute_svn_command(&mut self) {
+        let input = self.svn_command_input.trim().to_owned();
+        let args = match parse_svn_command(&input) {
+            Ok(args) => args,
+            Err(err) => {
+                self.notify(NoticeKind::Warn, err);
+                return;
+            }
+        };
+        if self.preview_data {
+            self.notify(NoticeKind::Info, "预览模式不执行 svn 命令");
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先打开一个工作副本，再执行 svn 命令");
+            return;
+        };
+        if self.busy_block() {
+            return;
+        }
+        let command = input.clone();
+        if self.start_op(
+            SvnOp::Custom { wc, args },
+            PendingKind::CustomCommand { command },
+        ) {
+            self.record_svn_command_history(&input);
+            self.svn_command_input.clear();
+            self.svn_history_cursor = None;
+            self.svn_history_draft.clear();
+        }
+    }
+
+    fn record_svn_command_history(&mut self, command: &str) {
+        self.svn_command_history = push_svn_command(
+            &self.svn_command_history,
+            command,
+            SVN_COMMAND_HISTORY_LIMIT,
+        );
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.push_svn_command_history(command)
+        {
+            self.append_log(LogKind::Warn, format!("保存命令历史失败: {err}"));
+        }
+    }
+
+    fn toggle_svn_command_favorite(&mut self, command: &str) {
+        let command = command.trim().to_owned();
+        if command.is_empty() {
+            self.notify(NoticeKind::Warn, "先输入一条命令再收藏");
+            return;
+        }
+        let was_favorite = self.svn_command_favorites.iter().any(|c| c == &command);
+        self.svn_command_favorites = toggle_svn_command_favorite(
+            &self.svn_command_favorites,
+            &command,
+            SVN_COMMAND_FAVORITES_LIMIT,
+        );
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.toggle_svn_command_favorite(&command)
+        {
+            self.append_log(LogKind::Warn, format!("保存命令收藏失败: {err}"));
+        }
+        self.notify(
+            NoticeKind::Info,
+            if was_favorite {
+                format!("已取消收藏：svn {command}")
+            } else {
+                format!("已收藏：svn {command}")
+            },
+        );
+    }
+
+    /// 历史上翻：从最新一条往旧翻，首次上翻先保存当前草稿。
+    fn svn_history_prev(&mut self) {
+        if self.svn_command_history.is_empty() {
+            return;
+        }
+        let next = match self.svn_history_cursor {
+            None => {
+                self.svn_history_draft = self.svn_command_input.clone();
+                0
+            }
+            Some(index) => (index + 1).min(self.svn_command_history.len() - 1),
+        };
+        self.svn_history_cursor = Some(next);
+        self.svn_command_input = self.svn_command_history[next].clone();
+    }
+
+    /// 历史下翻：翻回底部恢复草稿。
+    fn svn_history_next(&mut self) {
+        match self.svn_history_cursor {
+            None => {}
+            Some(0) => {
+                self.svn_history_cursor = None;
+                self.svn_command_input = std::mem::take(&mut self.svn_history_draft);
+            }
+            Some(index) => {
+                self.svn_history_cursor = Some(index - 1);
+                self.svn_command_input = self.svn_command_history[index - 1].clone();
+            }
+        }
+    }
+
+    /// 在系统终端打开当前工作副本（命令面板兜底入口）。
+    fn open_terminal_at_wc(&mut self) {
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先打开一个工作副本，再打开终端");
+            return;
+        };
+        match external::open_terminal(&wc) {
+            Ok(program) => {
+                self.notify(
+                    NoticeKind::Info,
+                    format!("已在 {program} 打开终端：{}", wc.display()),
+                );
+            }
+            Err(err) => self.notify(NoticeKind::Warn, err),
+        }
+    }
+
     fn execute_palette_command(&mut self, ui: &mut Ui<'_>, cmd: PaletteCommand) {
         match cmd {
             PaletteCommand::Workspace => self.browser_open = false,
@@ -3167,6 +3356,7 @@ impl WorkbenchApp {
             PaletteCommand::BranchTag => self.open_branch_tag_dialog(),
             PaletteCommand::Lock => self.open_lock_dialog(LockDialogAction::Lock),
             PaletteCommand::Unlock => self.open_lock_dialog(LockDialogAction::Unlock),
+            PaletteCommand::SvnCommandPanel => self.open_svn_command_panel(),
             PaletteCommand::Credentials => self.open_credentials(),
             PaletteCommand::WorkspaceSettings => self.open_workspace_dialog(),
             PaletteCommand::CycleTheme => {
@@ -3937,6 +4127,16 @@ impl WorkbenchApp {
                 {
                     self.open_command_palette();
                 }
+                if ui
+                    .button("SVN 命令面板")
+                    .icon(IconName::Terminal)
+                    .ghost()
+                    .icon_only()
+                    .tooltip("SVN 命令面板 (Ctrl+`)")
+                    .clicked()
+                {
+                    self.toggle_svn_command_panel();
+                }
 
                 let theme_button = ui
                     .button(format!("主题 · {}", self.theme_name))
@@ -4631,7 +4831,9 @@ impl WorkbenchApp {
                     .p(theme.spacing)
                     .gap(2.0)
                     .children(|ui| {
-                        let start = self.log_lines.len().saturating_sub(8);
+                        // 命令面板抽屉展开时少显示几行日志，避免把状态栏挤出窗口。
+                        let visible = if self.svn_panel_open { 4 } else { 8 };
+                        let start = self.log_lines.len().saturating_sub(visible);
                         if self.log_lines[start..].is_empty() {
                             ui.text("（暂无日志）")
                                 .mono()
@@ -9072,6 +9274,203 @@ impl WorkbenchApp {
         }
     }
 
+    /// SVN 命令面板底部抽屉：固定 `svn` 前缀输入、收藏、历史翻阅与终端兜底。
+    fn draw_svn_command_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        if !self.svn_panel_open {
+            return;
+        }
+        let theme = ui.theme();
+        let spacing = theme.spacing;
+        let busy = !self.preview_data
+            && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
+        let wc_label = self
+            .current_wc()
+            .map(|wc| wc.display().to_string())
+            .unwrap_or_else(|| "（未打开工作副本）".to_owned());
+        let current_is_favorite = self
+            .svn_command_favorites
+            .iter()
+            .any(|c| c == self.svn_command_input.trim());
+        let favorites = self.svn_command_favorites.clone();
+        let mut execute = false;
+        let mut toggle_favorite: Option<String> = None;
+        let mut pick_favorite: Option<String> = None;
+        let mut open_terminal = false;
+        let mut close = false;
+        let mut history_prev = false;
+        let mut history_next = false;
+
+        ui.column()
+            .w_fill()
+            .px(spacing + 2.0)
+            .pb(spacing - 2.0)
+            .children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .bg(color(palette.card_bg))
+                    .border(1.0, color(palette.border))
+                    .rounded(theme.radius_lg)
+                    .p(spacing + 2.0)
+                    .gap(spacing - 2.0)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(theme.row_height - 4.0)
+                            .gap(spacing - 2.0)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Terminal)
+                                    .size(15.0)
+                                    .text_color(color(palette.accent));
+                                ui.text("SVN 命令面板")
+                                    .font_bold()
+                                    .text_size(14.5)
+                                    .text_color(color(palette.text));
+                                ui.text(format!("工作目录：{wc_label}"))
+                                    .text_size(13.0)
+                                    .text_color(color(palette.dim))
+                                    .truncate();
+                                ui.spacer();
+                                if ui
+                                    .button("在系统终端打开")
+                                    .icon(IconName::ExternalLink)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("在系统终端打开当前工作副本")
+                                    .clicked()
+                                {
+                                    open_terminal = true;
+                                }
+                                if ui
+                                    .button("收起命令面板")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip("收起命令面板 (Ctrl+`)")
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        if !favorites.is_empty() {
+                            ui.row()
+                                .w_fill()
+                                .gap(spacing - 2.0)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Star)
+                                        .size(13.0)
+                                        .text_color(color(palette.dim));
+                                    for favorite in &favorites {
+                                        if ui
+                                            .button(format!("svn {favorite}"))
+                                            .outline()
+                                            .small()
+                                            .tooltip("填入输入框")
+                                            .clicked()
+                                        {
+                                            pick_favorite = Some(favorite.clone());
+                                        }
+                                    }
+                                });
+                        }
+                        ui.row()
+                            .w_fill()
+                            .gap(spacing - 2.0)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("svn")
+                                    .mono()
+                                    .font_bold()
+                                    .text_size(14.5)
+                                    .text_color(color(palette.accent));
+                                let mut input = ui
+                                    .text_input(&mut self.svn_command_input)
+                                    .w_fill()
+                                    .mono()
+                                    .aria_label("SVN 子命令")
+                                    .placeholder(
+                                        "输入子命令及参数，例如 propget svn:ignore .（↑↓ 翻历史）",
+                                    );
+                                if self.svn_panel_focus_pending {
+                                    input = input.autofocus();
+                                }
+                                let input_resp = input.response();
+                                if input_resp.submitted() {
+                                    execute = true;
+                                }
+                                if input_resp.changed() {
+                                    self.svn_history_cursor = None;
+                                }
+                                if ui.key_pressed_on(&input_resp, Key::Up) {
+                                    history_prev = true;
+                                }
+                                if ui.key_pressed_on(&input_resp, Key::Down) {
+                                    history_next = true;
+                                }
+                                if ui
+                                    .button(if current_is_favorite {
+                                        "取消收藏"
+                                    } else {
+                                        "收藏"
+                                    })
+                                    .icon(IconName::Star)
+                                    .ghost()
+                                    .small()
+                                    .icon_only()
+                                    .tooltip(if current_is_favorite {
+                                        "取消收藏当前命令"
+                                    } else {
+                                        "收藏当前命令"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_favorite = Some(self.svn_command_input.clone());
+                                }
+                                if ui
+                                    .button("执行")
+                                    .icon(IconName::Terminal)
+                                    .primary()
+                                    .disabled(busy || self.svn_command_input.trim().is_empty())
+                                    .clicked()
+                                {
+                                    execute = true;
+                                }
+                            });
+                    });
+            });
+        self.svn_panel_focus_pending = false;
+        if history_prev {
+            self.svn_history_prev();
+            ui.request_repaint();
+        }
+        if history_next {
+            self.svn_history_next();
+            ui.request_repaint();
+        }
+        if let Some(favorite) = pick_favorite {
+            self.svn_command_input = favorite;
+            self.svn_history_cursor = None;
+            self.svn_panel_focus_pending = true;
+            ui.request_repaint();
+        }
+        if let Some(command) = toggle_favorite {
+            self.toggle_svn_command_favorite(&command);
+        }
+        if open_terminal {
+            self.open_terminal_at_wc();
+        }
+        if close {
+            self.svn_panel_open = false;
+        }
+        if execute {
+            self.execute_svn_command();
+            self.svn_panel_focus_pending = true;
+            ui.request_repaint();
+        }
+    }
+
     fn draw_status_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let spacing = ui.theme().spacing;
         let toast = self.toast.clone();
@@ -9898,6 +10297,12 @@ impl App for WorkbenchApp {
         {
             self.open_command_palette();
         }
+        if !any_modal
+            && self.command_palette.is_none()
+            && ui.shortcut_pressed(Shortcut::command('`'))
+        {
+            self.toggle_svn_command_panel();
+        }
         let spacing = ui.theme().spacing;
         ui.column()
             .fill()
@@ -9954,6 +10359,7 @@ impl App for WorkbenchApp {
                 self.draw_real_confirm_dialog(ui);
                 self.draw_commit_dialog(ui);
                 self.handle_list_keys(ui);
+                self.draw_svn_command_panel(ui, &palette);
                 self.draw_status_bar(ui, &palette);
             });
 

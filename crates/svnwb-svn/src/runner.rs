@@ -1064,6 +1064,16 @@ impl Runner {
                 self.log(LogKind::Ok, "======== 解锁完成 ========");
                 Ok(TaskResult::Completed)
             }
+            SvnOp::Custom { wc, .. } => {
+                self.log(
+                    LogKind::Phase,
+                    format!("命令面板: 在 {} 执行自定义 svn 命令", wc.display()),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 命令执行完成 ========");
+                Ok(TaskResult::Completed)
+            }
             SvnOp::Export { url, dst, .. } => {
                 self.log(LogKind::Phase, "============ SVN 导出 ============");
                 self.log(LogKind::Info, format!("地址: {url}"));

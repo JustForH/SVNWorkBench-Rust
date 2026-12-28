@@ -25,6 +25,36 @@ pub const RECENT_WC_LIMIT: usize = 10;
 /// 最近提交说明最多保留条数。
 pub const COMMIT_HISTORY_LIMIT: usize = 20;
 
+/// SVN 命令面板历史最多保留条数。
+pub const SVN_COMMAND_HISTORY_LIMIT: usize = 50;
+
+/// SVN 命令面板收藏最多保留条数。
+pub const SVN_COMMAND_FAVORITES_LIMIT: usize = 50;
+
+/// 规范化 SVN 命令列表（历史/收藏共用）：去空白、去重并保留最新在前的顺序与条数上限。
+pub fn normalize_svn_commands(values: &[String], limit: usize) -> Vec<String> {
+    normalize_commit_message_history(values, limit)
+}
+
+/// 把一条 SVN 命令放到列表最前（去重后）并截断。
+pub fn push_svn_command(values: &[String], command: &str, limit: usize) -> Vec<String> {
+    push_commit_message_history(values, command, limit)
+}
+
+/// 切换一条 SVN 命令的收藏状态：已收藏则移除，未收藏则放到收藏最前。
+pub fn toggle_svn_command_favorite(values: &[String], command: &str, limit: usize) -> Vec<String> {
+    let command = command.trim();
+    let current = normalize_svn_commands(values, limit);
+    if command.is_empty() {
+        return current;
+    }
+    if current.iter().any(|item| item == command) {
+        current.into_iter().filter(|item| item != command).collect()
+    } else {
+        push_svn_command(&current, command, limit)
+    }
+}
+
 /// 规范化提交说明历史：去空白、去重并保留最新在前的顺序与条数上限。
 pub fn normalize_commit_message_history(values: &[String], limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -232,6 +262,10 @@ pub struct Settings {
     /// 工作副本条目（路径 + 别名 + 置顶），与 `recent_wc_paths` 保持同步。
     pub wc_entries: Vec<WcEntry>,
     pub commit_message_history: Vec<String>,
+    /// SVN 命令面板执行历史（最新在前）。
+    pub svn_command_history: Vec<String>,
+    /// SVN 命令面板收藏命令（最新收藏在前）。
+    pub svn_command_favorites: Vec<String>,
     pub migrated: bool,
 }
 
@@ -247,6 +281,8 @@ impl Default for Settings {
             recent_wc_paths: Vec::new(),
             wc_entries: Vec::new(),
             commit_message_history: Vec::new(),
+            svn_command_history: Vec::new(),
+            svn_command_favorites: Vec::new(),
             migrated: false,
         }
     }
@@ -304,6 +340,10 @@ impl Settings {
             .collect();
         self.commit_message_history =
             normalize_commit_message_history(&self.commit_message_history, COMMIT_HISTORY_LIMIT);
+        self.svn_command_history =
+            normalize_svn_commands(&self.svn_command_history, SVN_COMMAND_HISTORY_LIMIT);
+        self.svn_command_favorites =
+            normalize_svn_commands(&self.svn_command_favorites, SVN_COMMAND_FAVORITES_LIMIT);
     }
 }
 
@@ -397,6 +437,21 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
         .and_then(|v| v.as_array())
     {
         settings.commit_message_history = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(items) = value.get("svn_command_history").and_then(|v| v.as_array()) {
+        settings.svn_command_history = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(items) = value
+        .get("svn_command_favorites")
+        .and_then(|v| v.as_array())
+    {
+        settings.svn_command_favorites = items
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
@@ -693,6 +748,26 @@ impl ConfigStore {
         self.settings.commit_message_history.clear();
         self.save()
     }
+
+    /// 把一条执行过的 SVN 命令放到命令面板历史最前并落盘。
+    pub fn push_svn_command_history(&mut self, command: &str) -> Result<(), ConfigError> {
+        self.settings.svn_command_history = push_svn_command(
+            &self.settings.svn_command_history,
+            command,
+            SVN_COMMAND_HISTORY_LIMIT,
+        );
+        self.save()
+    }
+
+    /// 切换一条 SVN 命令的收藏状态并落盘。
+    pub fn toggle_svn_command_favorite(&mut self, command: &str) -> Result<(), ConfigError> {
+        self.settings.svn_command_favorites = toggle_svn_command_favorite(
+            &self.settings.svn_command_favorites,
+            command,
+            SVN_COMMAND_FAVORITES_LIMIT,
+        );
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -816,6 +891,8 @@ mod tests {
                 "旧说明".into(),
                 "新说明".into(),
             ],
+            svn_command_history: vec![" status ".into(), "status".into(), "".into()],
+            svn_command_favorites: vec!["info".into(), " info ".into()],
             migrated: true,
         };
         settings.normalize();
@@ -828,6 +905,41 @@ mod tests {
         assert_eq!(settings.recent_wc_paths.len(), 10);
         assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
         assert_eq!(settings.commit_message_history, vec!["新说明", "旧说明"]);
+        assert_eq!(settings.svn_command_history, vec!["status"]);
+        assert_eq!(settings.svn_command_favorites, vec!["info"]);
+    }
+
+    #[test]
+    fn svn_command_history_and_favorites_round_trip() {
+        let dir = temp_dir("svn-commands");
+        let mut store = ConfigStore::load_from(&dir, &dir.join("legacy.json")).unwrap();
+        store.push_svn_command_history("status").unwrap();
+        store.push_svn_command_history("info").unwrap();
+        store.push_svn_command_history("status").unwrap();
+        assert_eq!(store.settings().svn_command_history, vec!["status", "info"]);
+        store
+            .toggle_svn_command_favorite("propget svn:ignore .")
+            .unwrap();
+        store.toggle_svn_command_favorite("status").unwrap();
+        assert_eq!(
+            store.settings().svn_command_favorites,
+            vec!["status", "propget svn:ignore ."]
+        );
+        store.toggle_svn_command_favorite("status").unwrap();
+        assert_eq!(
+            store.settings().svn_command_favorites,
+            vec!["propget svn:ignore ."]
+        );
+        let reloaded = ConfigStore::load_from(&dir, &dir.join("legacy.json")).unwrap();
+        assert_eq!(
+            reloaded.settings().svn_command_history,
+            vec!["status", "info"]
+        );
+        assert_eq!(
+            reloaded.settings().svn_command_favorites,
+            vec!["propget svn:ignore ."]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

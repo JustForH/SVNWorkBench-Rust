@@ -6,6 +6,7 @@ mod external;
 pub mod icons;
 pub mod sample;
 pub mod search;
+pub mod svn_command;
 pub mod syntax;
 pub mod theme;
 pub mod theme_registry;

@@ -196,6 +196,9 @@ pub enum SvnOp {
         paths: Vec<String>,
         force: bool,
     },
+    /// 命令面板自定义命令：`svn <args...>`，在工作副本目录下执行。
+    /// `args` 已由界面解析（不含 `svn` 本身），只交给 svn，不经过 shell。
+    Custom { wc: PathBuf, args: Vec<String> },
 }
 
 /// `svn log` 默认条数。
@@ -230,6 +233,7 @@ impl SvnOp {
             Self::ReverseMerge { .. } => "reversemerge",
             Self::Lock { .. } => "lock",
             Self::Unlock { .. } => "unlock",
+            Self::Custom { .. } => "custom",
         }
     }
 
@@ -259,6 +263,7 @@ impl SvnOp {
             Self::ReverseMerge { .. } => "撤销版本改动",
             Self::Lock { .. } => "锁定文件",
             Self::Unlock { .. } => "解锁文件",
+            Self::Custom { .. } => "执行命令",
         }
     }
 
@@ -309,7 +314,8 @@ impl SvnOp {
             | Self::Relocate { wc, .. }
             | Self::ReverseMerge { wc, .. }
             | Self::Lock { wc, .. }
-            | Self::Unlock { wc, .. } => non_empty(from_path(wc)),
+            | Self::Unlock { wc, .. }
+            | Self::Custom { wc, .. } => non_empty(from_path(wc)),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => non_empty(from_path(wc)),
                 LogSource::Url(url) => non_empty(from_url(url)),
@@ -492,6 +498,12 @@ impl SvnOp {
                     return Err("请先勾选要解锁的文件".to_owned());
                 }
             }
+            Self::Custom { wc, args } => {
+                check_wc(wc)?;
+                if args.is_empty() || args.iter().all(|arg| arg.trim().is_empty()) {
+                    return Err("请输入要执行的 svn 子命令".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -618,6 +630,7 @@ impl SvnOp {
                 args.push(dst.to_string_lossy().into_owned());
                 args
             }
+            Self::Custom { args, .. } => args.clone(),
         }
     }
 
@@ -645,7 +658,8 @@ impl SvnOp {
             | Self::Relocate { wc, .. }
             | Self::ReverseMerge { wc, .. }
             | Self::Lock { wc, .. }
-            | Self::Unlock { wc, .. } => Some(wc.as_path()),
+            | Self::Unlock { wc, .. }
+            | Self::Custom { wc, .. } => Some(wc.as_path()),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => Some(wc.as_path()),
                 LogSource::Url(_) => None,

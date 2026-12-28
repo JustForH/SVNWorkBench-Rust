@@ -184,6 +184,105 @@ fn run_command(program: &OsStr, path: &Path) -> Result<(), String> {
     }
 }
 
+/// Linux 终端候选：(程序名, 指定工作目录的参数模板)。
+/// 模板中 `{dir}` 替换为目录路径；空模板表示靠子进程工作目录定位。
+const LINUX_TERMINALS: &[(&str, &[&str])] = &[
+    ("x-terminal-emulator", &[]),
+    ("gnome-terminal", &["--working-directory={dir}"]),
+    ("konsole", &["--workdir", "{dir}"]),
+    ("xfce4-terminal", &["--working-directory={dir}"]),
+    ("deepin-terminal", &["--working-directory={dir}"]),
+    ("ukui-terminal", &["--working-directory={dir}"]),
+    ("mate-terminal", &["--working-directory={dir}"]),
+    ("kitty", &["--directory={dir}"]),
+    ("alacritty", &["--working-directory={dir}"]),
+    ("wezterm", &["start", "--cwd", "{dir}"]),
+    ("xterm", &[]),
+];
+
+/// 按候选顺序生成 Linux 终端启动命令（程序 + 参数），`$TERMINAL` 优先。
+fn linux_terminal_candidates(dir: &Path, terminal_env: Option<&str>) -> Vec<(String, Vec<String>)> {
+    let dir_text = dir.to_string_lossy().into_owned();
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(program) = terminal_env.map(str::trim).filter(|v| !v.is_empty()) {
+        out.push((program.to_owned(), Vec::new()));
+    }
+    for (program, template) in LINUX_TERMINALS {
+        if out.iter().any(|(existing, _)| existing == program) {
+            continue;
+        }
+        let args = template
+            .iter()
+            .map(|arg| arg.replace("{dir}", &dir_text))
+            .collect();
+        out.push((program.to_string(), args));
+    }
+    out
+}
+
+/// 在系统终端中打开目录（命令面板兜底入口）。成功返回终端程序名。
+///
+/// Linux 依次尝试 `$TERMINAL` 与常见终端；macOS 用 `open -a Terminal`；
+/// Windows 新开 `cmd` 窗口并继承工作目录。找不到可用终端时返回中文错误。
+pub fn open_terminal(dir: &Path) -> Result<String, String> {
+    if !dir.is_dir() {
+        return Err(format!("目录不存在: {}", dir.display()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        spawn_detached("open", &["-a", "Terminal", &dir.to_string_lossy()], dir)?;
+        Ok("Terminal".to_owned())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        spawn_detached("cmd", &["/C", "start", "cmd"], dir)?;
+        Ok("cmd".to_owned())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let terminal_env = std::env::var("TERMINAL").ok();
+        let candidates = linux_terminal_candidates(dir, terminal_env.as_deref());
+        let mut tried: Vec<String> = Vec::new();
+        for (program, args) in &candidates {
+            tried.push(program.clone());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if spawn_detached(program, &arg_refs, dir).is_ok() {
+                return Ok(program.clone());
+            }
+        }
+        Err(format!(
+            "未找到可用的系统终端（已尝试 {}），请手动在 {} 打开终端",
+            tried.join("、"),
+            dir.display()
+        ))
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = dir;
+        Err("当前平台不支持在系统终端打开目录".to_owned())
+    }
+}
+
+/// 分离启动终端进程（不等待退出，标准流断开）。
+fn spawn_detached(program: &str, args: &[&str], dir: &Path) -> Result<(), String> {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("启动 {program} 失败：{err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +327,39 @@ mod tests {
             OpenLauncher::Program(OsString::from("custom-opener")).label(),
             "custom-opener"
         );
+    }
+
+    #[test]
+    fn linux_terminal_candidates_prefer_env_and_expand_dir() {
+        let dir = Path::new("/tmp/wc dir");
+        let candidates = linux_terminal_candidates(dir, Some("my-term"));
+        assert_eq!(candidates[0].0, "my-term");
+        let gnome = candidates
+            .iter()
+            .find(|(program, _)| program == "gnome-terminal")
+            .unwrap();
+        assert_eq!(gnome.1, ["--working-directory=/tmp/wc dir"]);
+        let konsole = candidates
+            .iter()
+            .find(|(program, _)| program == "konsole")
+            .unwrap();
+        assert_eq!(konsole.1, ["--workdir", "/tmp/wc dir"]);
+        // 环境变量与候选同名时不重复。
+        let dedup = linux_terminal_candidates(dir, Some("kitty"));
+        assert_eq!(
+            dedup
+                .iter()
+                .filter(|(program, _)| program == "kitty")
+                .count(),
+            1
+        );
+        assert_eq!(dedup[0].0, "kitty");
+    }
+
+    #[test]
+    fn open_terminal_rejects_missing_dir() {
+        let err = open_terminal(Path::new("/definitely/not/a/dir")).unwrap_err();
+        assert!(err.contains("目录不存在"), "{err}");
     }
 
     #[test]
