@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use cpui::{
     Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
-    Locale, Options, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, accesskit::Role,
+    Locale, Options, Painter, Place, Rect, Response, Shortcut, Sizing, Style, Theme, Ui,
+    accesskit::Role,
 };
 use svnwb_config::{
-    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, push_commit_message_history,
-    push_recent_wc_path,
+    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, WcEntry, normalize_wc_alias,
+    normalize_wc_entries, normalize_wc_path, push_commit_message_history, push_recent_wc_entry,
 };
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
@@ -27,6 +28,7 @@ use svnwb_core::encoding::{
     CAT_ENCODING_CHOICES, DiffStats, cat_display, decode_text, diff_stats, truncate_lines,
 };
 use svnwb_core::revert::{RevertPlan, plan_revert};
+use svnwb_core::status::{ChangeEntry, ItemStatus, is_lockable_status};
 use svnwb_core::theme::{Palette, Rgb, THEME_DEFAULT};
 use svnwb_core::urlutil::{
     decode_svn_url, is_excluded, join_url, parent_url_within, repo_path_to_url, topmost_paths,
@@ -346,10 +348,36 @@ struct WorkspaceDialogState {
     initial_url: String,
 }
 
+/// 工作副本别名编辑弹窗状态。
+#[derive(Debug, Clone)]
+struct AliasDialogState {
+    path: String,
+    alias: String,
+}
+
 #[derive(Debug, Clone)]
 struct UpdateToRevState {
     rev: String,
     depth: UpdateDepth,
+}
+
+/// 锁定/解锁弹窗的动作类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockDialogAction {
+    Lock,
+    Unlock,
+}
+
+/// 锁定/解锁弹窗状态：列出目标路径（或手动输入路径）、可选说明与强制选项。
+#[derive(Debug, Clone)]
+struct LockDialogState {
+    action: LockDialogAction,
+    manual: bool,
+    paths: Vec<String>,
+    path_input: String,
+    skipped: usize,
+    message: String,
+    force: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -403,13 +431,15 @@ enum PaletteCommand {
     Resolve,
     SwitchRelocate,
     BranchTag,
+    Lock,
+    Unlock,
     Credentials,
     WorkspaceSettings,
     CycleTheme,
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, IconName, &'static str); 13] = [
+    const ALL: [(Self, IconName, &'static str); 15] = [
         (Self::Workspace, IconName::Files, "转到工作副本"),
         (Self::Repository, IconName::FolderOpen, "打开仓库浏览器"),
         (Self::Refresh, IconName::Refresh, "刷新工作副本状态"),
@@ -428,6 +458,8 @@ impl PaletteCommand {
             "切换 / 重定位…",
         ),
         (Self::BranchTag, IconName::GitBranch, "创建分支 / 标签…"),
+        (Self::Lock, IconName::Lock, "锁定所选文件…"),
+        (Self::Unlock, IconName::Unlock, "解锁所选文件…"),
         (Self::Credentials, IconName::User, "管理登录凭据"),
         (
             Self::WorkspaceSettings,
@@ -494,6 +526,12 @@ enum PendingKind {
     ReverseMerge {
         rev: String,
     },
+    Lock {
+        count: usize,
+    },
+    Unlock {
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +539,7 @@ enum ProbeOrigin {
     Startup,
     Manual,
     WcPicked,
+    Switch,
 }
 
 /// 需要用户确认后才会执行的 SVN 操作。
@@ -672,6 +711,15 @@ struct CheckoutRow {
     error: Option<String>,
 }
 
+/// 提交说明历史浮层的交互状态：输入框聚焦时展开，点击浮层内部时跨过 press/release 两帧保持可见。
+#[derive(Debug, Clone, Copy, Default)]
+struct CommitHistoryDropdownState {
+    /// 本帧之前有按下落在浮层内，release 帧仍需绘制浮层以完成点击。
+    pressed_inside: bool,
+    /// 上一帧浮层矩形，用于判断按下是否落在浮层内。
+    panel_rect: Option<Rect>,
+}
+
 /// 主应用状态。所有界面状态都由应用持有，主题切换只换颜色、不重建状态。
 pub struct WorkbenchApp {
     started_at: Instant,
@@ -702,8 +750,15 @@ pub struct WorkbenchApp {
 
     wc_path: String,
     svn_url: String,
+    /// 工作副本列表（路径 + 别名 + 置顶，置顶在前）。
+    wc_entries: Vec<WcEntry>,
+    /// 与 `wc_entries` 路径顺序同步，兼容旧接口与配置字段。
     recent_wc_paths: Vec<String>,
     wc_probe_error: Option<String>,
+    /// 启动/切换/刷新工作副本期间的友好加载提示；完成后清空。
+    wc_loading_notice: Option<String>,
+    /// 加载完成后状态栏展示的结果提示。
+    wc_loading_done: Option<String>,
     commit_message: String,
     commit_message_history: Vec<String>,
     trust_cert: bool,
@@ -756,12 +811,14 @@ pub struct WorkbenchApp {
     credentials: Option<CredentialsState>,
     auth_dir: PathBuf,
     update_to_rev: Option<UpdateToRevState>,
+    lock_dialog: Option<LockDialogState>,
     cleanup_dialog: Option<CleanupState>,
     resolve_dialog: Option<ResolveState>,
     wc_change: Option<WcChangeState>,
     branch_tag: Option<BranchTagState>,
     command_palette: Option<CommandPaletteState>,
     workspace_dialog: Option<WorkspaceDialogState>,
+    alias_dialog: Option<AliasDialogState>,
 
     log_expanded: bool,
     log_auto_open: bool,
@@ -859,6 +916,10 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().recent_wc_paths.clone())
             .unwrap_or_default();
+        let wc_entries = config
+            .as_ref()
+            .map(|store| store.settings().wc_entries.clone())
+            .unwrap_or_default();
         let commit_message_history = config
             .as_ref()
             .map(|store| store.settings().commit_message_history.clone())
@@ -891,8 +952,11 @@ impl WorkbenchApp {
             pending_theme: None,
             wc_path,
             svn_url,
+            wc_entries,
             recent_wc_paths,
             wc_probe_error: None,
+            wc_loading_notice: startup_pending.then(|| "正在读取工作副本，请稍候…".to_owned()),
+            wc_loading_done: startup_pending.then(|| "工作副本已就绪".to_owned()),
             commit_message: String::new(),
             commit_message_history,
             trust_cert,
@@ -943,17 +1007,24 @@ impl WorkbenchApp {
             credentials: None,
             auth_dir: default_auth_dir(),
             update_to_rev: None,
+            lock_dialog: None,
             cleanup_dialog: None,
             resolve_dialog: None,
             wc_change: None,
             branch_tag: None,
             command_palette: None,
             workspace_dialog: None,
+            alias_dialog: None,
             log_expanded: false,
             log_auto_open: false,
             log_lines: initial_log_lines(),
-            status_text: "就绪".into(),
-            toast: None,
+            status_text: if startup_pending {
+                "正在读取工作副本，请稍候…".into()
+            } else {
+                "就绪".into()
+            },
+            toast: startup_pending
+                .then(|| ("正在读取工作副本，请稍候…".to_owned(), NoticeKind::Info)),
         }
     }
 
@@ -980,6 +1051,10 @@ impl WorkbenchApp {
         self.preview_data = true;
         self.startup_pending = false;
         self.startup_from_config = false;
+        self.wc_loading_notice = None;
+        self.wc_loading_done = None;
+        self.status_text = "就绪".into();
+        self.toast = None;
         self.changes.reset(sample_changes());
         self
     }
@@ -1102,9 +1177,19 @@ impl WorkbenchApp {
         &self.wc_path
     }
 
-    /// 最近使用的工作副本路径（最新在前）。
+    /// 最近使用的工作副本路径（最新在前，置顶项在最前）。
     pub fn recent_wc_paths(&self) -> &[String] {
         &self.recent_wc_paths
+    }
+
+    /// 工作副本条目（路径 + 别名 + 置顶，置顶在前）。
+    pub fn wc_entries(&self) -> &[WcEntry] {
+        &self.wc_entries
+    }
+
+    /// 启动/切换/刷新工作副本期间的加载提示（空闲时为 `None`）。
+    pub fn wc_loading_notice(&self) -> Option<&str> {
+        self.wc_loading_notice.as_deref()
     }
 
     /// 最近成功提交的说明历史（最新在前、已去重）。
@@ -1229,8 +1314,15 @@ impl WorkbenchApp {
             Some("wc_change")
         } else if self.branch_tag.is_some() {
             Some("branch_tag")
+        } else if let Some(lock) = &self.lock_dialog {
+            Some(match lock.action {
+                LockDialogAction::Lock => "lock",
+                LockDialogAction::Unlock => "unlock",
+            })
         } else if self.workspace_dialog.is_some() {
             Some("workspace")
+        } else if self.alias_dialog.is_some() {
+            Some("alias")
         } else {
             None
         }
@@ -1271,27 +1363,112 @@ impl WorkbenchApp {
         self.context_target = None;
     }
 
-    fn record_recent_wc(&mut self, path: &str) {
-        let next = push_recent_wc_path(&self.recent_wc_paths, path, RECENT_WC_LIMIT);
-        if next == self.recent_wc_paths {
+    /// 用规范化后的条目替换工作副本列表并持久化，同时维护旧字段 `recent_wc_paths`。
+    fn apply_wc_entries(&mut self, entries: Vec<WcEntry>) {
+        let entries = normalize_wc_entries(&entries, RECENT_WC_LIMIT);
+        if entries == self.wc_entries {
             return;
         }
-        self.recent_wc_paths = next.clone();
+        self.wc_entries = entries;
+        self.recent_wc_paths = self
+            .wc_entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
         if let Some(config) = &mut self.config
-            && let Err(err) = config.set_recent_wc_paths(&next)
+            && let Err(err) = config.set_wc_entries(&self.wc_entries)
         {
-            self.append_log(LogKind::Warn, format!("保存最近工作副本记录失败: {err}"));
+            self.append_log(LogKind::Warn, format!("保存工作副本列表失败: {err}"));
+            self.toast = Some((format!("保存工作副本列表失败：{err}"), NoticeKind::Warn));
         }
     }
 
+    fn record_recent_wc(&mut self, path: &str) {
+        let next = push_recent_wc_entry(&self.wc_entries, path, RECENT_WC_LIMIT);
+        self.apply_wc_entries(next);
+    }
+
     fn clear_recent_wc_history(&mut self) {
-        self.recent_wc_paths.clear();
-        if let Some(config) = &mut self.config
-            && let Err(err) = config.clear_recent_wc_paths()
-        {
-            self.append_log(LogKind::Warn, format!("清除最近工作副本记录失败: {err}"));
-        }
+        // 置顶项不属于“最近记录”，清除最近记录时保留。
+        let pinned: Vec<WcEntry> = self
+            .wc_entries
+            .iter()
+            .filter(|entry| entry.pinned)
+            .cloned()
+            .collect();
+        self.apply_wc_entries(pinned);
         self.status_text = "已清除最近工作副本记录".into();
+    }
+
+    fn open_alias_dialog(&mut self, path: &str) {
+        let normalized = normalize_wc_path(path);
+        let alias = self
+            .wc_entries
+            .iter()
+            .find(|entry| entry.path == normalized)
+            .map(|entry| entry.alias.clone())
+            .unwrap_or_default();
+        self.alias_dialog = Some(AliasDialogState {
+            path: normalized,
+            alias,
+        });
+    }
+
+    fn set_wc_alias(&mut self, path: &str, alias: &str) {
+        let normalized = normalize_wc_path(path);
+        let alias = normalize_wc_alias(alias);
+        let mut entries = self.wc_entries.clone();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.path == normalized) {
+            if entry.alias == alias {
+                return;
+            }
+            entry.alias = alias.clone();
+        } else {
+            return;
+        }
+        self.apply_wc_entries(entries);
+        if alias.is_empty() {
+            self.status_text = "已恢复默认工作副本名称".into();
+        } else {
+            self.status_text = format!("已保存工作副本别名：{alias}");
+        }
+    }
+
+    fn set_wc_pinned(&mut self, path: &str, pinned: bool) {
+        let normalized = normalize_wc_path(path);
+        let mut entries = self.wc_entries.clone();
+        let Some(entry) = entries.iter_mut().find(|entry| entry.path == normalized) else {
+            return;
+        };
+        if entry.pinned == pinned {
+            return;
+        }
+        entry.pinned = pinned;
+        let name = entry.display_name();
+        self.apply_wc_entries(entries);
+        self.status_text = if pinned {
+            format!("已置顶工作副本：{name}")
+        } else {
+            format!("已取消置顶：{name}")
+        };
+    }
+
+    fn remove_wc_entry(&mut self, path: &str) {
+        let normalized = normalize_wc_path(path);
+        let mut entries = self.wc_entries.clone();
+        let before = entries.len();
+        entries.retain(|entry| entry.path != normalized);
+        if entries.len() == before {
+            return;
+        }
+        let name = self
+            .wc_entries
+            .iter()
+            .find(|entry| entry.path == normalized)
+            .map(|entry| entry.display_name())
+            .unwrap_or_else(|| normalized.clone());
+        self.apply_wc_entries(entries);
+        self.status_text = format!("已从工作副本列表移除：{name}");
     }
 
     fn record_commit_message(&mut self, message: &str) {
@@ -1341,10 +1518,33 @@ impl WorkbenchApp {
         }
     }
 
-    /// 从最近工作副本列表快速切换：清空旧地址/改动列表后重新探测并刷新。
+    fn wc_display_for_path(&self, path: &str) -> String {
+        let normalized = normalize_wc_path(path);
+        self.wc_entries
+            .iter()
+            .find(|entry| entry.path == normalized)
+            .map(WcEntry::display_name)
+            .unwrap_or_else(|| wc_display_name_from_path(path.trim()))
+    }
+
+    fn begin_wc_loading(&mut self, notice: String, done: String) {
+        self.status_text = notice.clone();
+        self.toast = Some((notice.clone(), NoticeKind::Info));
+        self.wc_loading_notice = Some(notice);
+        self.wc_loading_done = Some(done);
+    }
+
+    fn clear_wc_loading(&mut self) {
+        self.wc_loading_notice = None;
+        self.wc_loading_done = None;
+    }
+
+    /// 从工作副本列表快速切换：清空旧地址/改动列表后重新探测并刷新。
     fn switch_working_copy_to_recent(&mut self, path: String) {
         if self.preview_data {
-            self.notify(NoticeKind::Info, format!("预览：切换到最近工作副本 {path}"));
+            self.wc_path = path.clone();
+            self.record_recent_wc(&path);
+            self.notify(NoticeKind::Info, format!("预览：已切换到工作副本 {path}"));
             return;
         }
         if self.busy_block() {
@@ -1353,15 +1553,20 @@ impl WorkbenchApp {
         let abs = resolve_wc_path(&path);
         if !abs.is_dir() {
             self.notify(NoticeKind::Warn, format!("工作副本目录不存在: {path}"));
-            let remaining: Vec<String> = self
-                .recent_wc_paths
+            let normalized = normalize_wc_path(&path);
+            // 置顶项即使暂时不可用也保留，避免挂载盘/外接盘稍后恢复后丢失置顶。
+            if !self
+                .wc_entries
                 .iter()
-                .filter(|recent| recent.as_str() != path.as_str())
-                .cloned()
-                .collect();
-            self.recent_wc_paths = remaining.clone();
-            if let Some(config) = &mut self.config {
-                let _ = config.set_recent_wc_paths(&remaining);
+                .any(|entry| entry.path == normalized && entry.pinned)
+            {
+                let entries: Vec<WcEntry> = self
+                    .wc_entries
+                    .iter()
+                    .filter(|entry| entry.path != normalized)
+                    .cloned()
+                    .collect();
+                self.apply_wc_entries(entries);
             }
             return;
         }
@@ -1373,7 +1578,7 @@ impl WorkbenchApp {
         self.clear_workspace_changes();
         self.save_wc_fields();
         self.reset_browser_for_wc_change();
-        self.start_probe(ProbeOrigin::Manual);
+        self.start_probe(ProbeOrigin::Switch);
     }
 
     fn save_wc_fields(&mut self) {
@@ -1410,12 +1615,17 @@ impl WorkbenchApp {
             return;
         }
         let Some(abs) = self.current_wc() else {
-            if matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked) {
+            self.clear_wc_loading();
+            if matches!(
+                origin,
+                ProbeOrigin::Manual | ProbeOrigin::WcPicked | ProbeOrigin::Switch
+            ) {
                 self.notify(NoticeKind::Warn, "请先填写工作副本路径");
             }
             return;
         };
         if !abs.is_dir() {
+            self.clear_wc_loading();
             if origin == ProbeOrigin::Startup && self.startup_from_config {
                 self.wc_path.clear();
                 self.svn_url.clear();
@@ -1431,15 +1641,39 @@ impl WorkbenchApp {
             return;
         }
         if self.busy_block() {
+            self.clear_wc_loading();
             return;
         }
         let path = abs.to_string_lossy().into_owned();
-        let _ = self.start_op(
+        let display = self.wc_display_for_path(&path);
+        let (notice, done) = match origin {
+            ProbeOrigin::Startup => (
+                format!("正在读取工作副本「{display}」，请稍候…"),
+                "工作副本已就绪".to_owned(),
+            ),
+            ProbeOrigin::Switch => (
+                format!("正在切换到「{display}」并刷新状态…"),
+                format!("已切换到「{display}」"),
+            ),
+            ProbeOrigin::WcPicked => (
+                format!("正在打开工作副本「{display}」…"),
+                "工作副本已就绪".to_owned(),
+            ),
+            ProbeOrigin::Manual => (
+                format!("正在刷新工作副本「{display}」…"),
+                "工作副本已刷新".to_owned(),
+            ),
+        };
+        self.begin_wc_loading(notice, done);
+        let started = self.start_op(
             SvnOp::Info {
                 target: path.clone(),
             },
             PendingKind::Probe { origin, path },
         );
+        if !started {
+            self.clear_wc_loading();
+        }
     }
 
     fn start_status(&mut self, quiet: bool) {
@@ -1492,9 +1726,11 @@ impl WorkbenchApp {
             return;
         }
         let Some(abs) = self.current_wc() else {
+            self.clear_wc_loading();
             return;
         };
         if !abs.is_dir() {
+            self.clear_wc_loading();
             if self.startup_from_config {
                 self.wc_path.clear();
                 self.svn_url.clear();
@@ -1836,6 +2072,7 @@ impl WorkbenchApp {
 
     fn on_task_error(&mut self, pending: Option<PendingKind>, err: TaskError) {
         if err.kind == TaskErrorKind::Cancelled {
+            self.clear_wc_loading();
             self.toast = Some(("任务已取消".into(), NoticeKind::Warn));
             self.status_text = "就绪 · 任务已取消".into();
             return;
@@ -1853,18 +2090,23 @@ impl WorkbenchApp {
                 self.url_auto = None;
                 self.wc_ok_path = None;
                 self.wc_probe_error = None;
+                self.clear_wc_loading();
                 self.clear_workspace_changes();
                 self.save_wc_fields();
                 self.status_text = "就绪 · 已清理失效的工作副本配置".into();
                 return;
             }
-            if matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked) {
+            if matches!(
+                origin,
+                ProbeOrigin::Manual | ProbeOrigin::WcPicked | ProbeOrigin::Switch
+            ) {
                 let detail = err.message.lines().last().unwrap_or("").trim();
                 let message = if detail.is_empty() {
                     "该目录不是 SVN 工作副本".to_owned()
                 } else {
                     format!("该目录不是 SVN 工作副本（{detail}）")
                 };
+                self.clear_wc_loading();
                 self.clear_workspace_changes();
                 self.wc_probe_error = Some(message.clone());
                 self.toast = Some((message, NoticeKind::Warn));
@@ -1872,6 +2114,7 @@ impl WorkbenchApp {
                 return;
             }
         }
+        self.clear_wc_loading();
         self.toast = Some((
             err.message.lines().next().unwrap_or("任务失败").to_owned(),
             NoticeKind::Error,
@@ -1885,16 +2128,37 @@ impl WorkbenchApp {
                 self.on_probe_success(origin, path, info);
             }
             (Some(PendingKind::Status { quiet }), TaskResult::Status(items)) => {
-                let count = items.len();
+                let total = items.len();
+                // 干净但已锁定的文件也会出现在列表里，但不计入本地改动数量。
+                let clean_locked = items
+                    .iter()
+                    .filter(|item| matches!(item.status, ItemStatus::Normal | ItemStatus::None))
+                    .count();
+                let changes = total - clean_locked;
+                let locked = items.iter().filter(|item| item.is_locked()).count();
                 self.changes.reset(items);
                 self.context_row = None;
                 self.context_target = None;
                 self.wc_probe_error = None;
-                self.status_text = match (quiet, count) {
-                    (true, 0) => "就绪 · 工作副本干净".into(),
-                    (true, n) => format!("就绪 · {n} 项本地改动"),
-                    (false, 0) => "已刷新 · 工作副本干净".into(),
-                    (false, n) => format!("已刷新 · {n} 项本地改动"),
+                let had_loading = self.wc_loading_notice.take().is_some();
+                if had_loading && let Some(done) = self.wc_loading_done.take() {
+                    self.append_log(LogKind::Info, done.clone());
+                    self.toast = Some((done, NoticeKind::Ok));
+                }
+                let prefix = if had_loading {
+                    "已就绪"
+                } else if quiet {
+                    "就绪"
+                } else {
+                    "已刷新"
+                };
+                self.status_text = match (total, changes, locked) {
+                    (0, _, _) => format!("{prefix} · 工作副本干净"),
+                    (_, 0, locked) => format!("{prefix} · {locked} 项已锁定（无本地改动）"),
+                    (_, changes, 0) => format!("{prefix} · {changes} 项本地改动"),
+                    (_, changes, locked) => {
+                        format!("{prefix} · {changes} 项本地改动 · {locked} 项已锁定")
+                    }
                 };
             }
             (Some(PendingKind::Update), TaskResult::Updated) => {
@@ -2051,6 +2315,14 @@ impl WorkbenchApp {
                 );
                 self.start_status(true);
             }
+            (Some(PendingKind::Lock { count }), TaskResult::Completed) => {
+                self.notify(NoticeKind::Ok, format!("已锁定 {count} 个文件"));
+                self.start_status(true);
+            }
+            (Some(PendingKind::Unlock { count }), TaskResult::Completed) => {
+                self.notify(NoticeKind::Ok, format!("已解锁 {count} 个文件"));
+                self.start_status(true);
+            }
             (Some(PendingKind::Export), TaskResult::Exported(path)) => {
                 self.notify(NoticeKind::Ok, format!("导出完成：{}", path.display()));
             }
@@ -2067,7 +2339,10 @@ impl WorkbenchApp {
         }
         let fetched = decode_svn_url(&info.url);
         let changed = self.wc_ok_path.as_deref() != Some(path.as_str());
-        let manual = matches!(origin, ProbeOrigin::Manual | ProbeOrigin::WcPicked);
+        let manual = matches!(
+            origin,
+            ProbeOrigin::Manual | ProbeOrigin::WcPicked | ProbeOrigin::Switch
+        );
         let previous_url = self.svn_url.clone();
         let current_url = self.svn_url.trim().to_owned();
         if current_url.is_empty() || self.url_auto.as_deref() == Some(current_url.as_str()) {
@@ -2095,7 +2370,15 @@ impl WorkbenchApp {
             }
         }
         if manual || origin == ProbeOrigin::Startup || changed {
+            if self.wc_loading_notice.is_some() {
+                let notice = "正在刷新工作副本状态…".to_owned();
+                self.wc_loading_notice = Some(notice.clone());
+                self.status_text = notice.clone();
+                self.toast = Some((notice, NoticeKind::Info));
+            }
             self.start_status(origin == ProbeOrigin::Startup);
+        } else {
+            self.clear_wc_loading();
         }
     }
 
@@ -2881,6 +3164,8 @@ impl WorkbenchApp {
             PaletteCommand::Resolve => self.open_resolve_dialog(),
             PaletteCommand::SwitchRelocate => self.open_wc_change_dialog(),
             PaletteCommand::BranchTag => self.open_branch_tag_dialog(),
+            PaletteCommand::Lock => self.open_lock_dialog(LockDialogAction::Lock),
+            PaletteCommand::Unlock => self.open_lock_dialog(LockDialogAction::Unlock),
             PaletteCommand::Credentials => self.open_credentials(),
             PaletteCommand::WorkspaceSettings => self.open_workspace_dialog(),
             PaletteCommand::CycleTheme => {
@@ -2937,6 +3222,96 @@ impl WorkbenchApp {
         self.update_to_rev = Some(UpdateToRevState {
             rev: rev.unwrap_or_else(|| "HEAD".into()),
             depth: UpdateDepth::Infinity,
+        });
+    }
+
+    fn open_lock_dialog(&mut self, action: LockDialogAction) {
+        self.open_lock_dialog_with(action, None);
+    }
+
+    fn open_lock_dialog_with(&mut self, action: LockDialogAction, context_row: Option<usize>) {
+        if self.busy_block() {
+            return;
+        }
+        if !self.preview_data && self.current_wc().is_none() {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        }
+        // 右键菜单：右键行未勾选时只针对该行；已勾选时沿用勾选集合。
+        let entries: Vec<ChangeEntry> = match context_row {
+            Some(row) if !self.changes.is_checked(row) => {
+                self.changes.items().get(row).cloned().into_iter().collect()
+            }
+            _ => self
+                .changes
+                .checked()
+                .iter()
+                .filter_map(|&row| self.changes.items().get(row).cloned())
+                .collect(),
+        };
+        if entries.is_empty() {
+            let suggested = context_row
+                .and_then(|row| self.changes.items().get(row))
+                .map(|entry| entry.path.clone());
+            // 没有勾选条目时允许手动输入路径（例如锁定尚未修改的干净文件）。
+            self.lock_dialog = Some(LockDialogState {
+                action,
+                manual: true,
+                paths: Vec::new(),
+                path_input: suggested.unwrap_or_default(),
+                skipped: 0,
+                message: String::new(),
+                force: false,
+            });
+            return;
+        }
+        let (paths, skipped) = match action {
+            LockDialogAction::Lock => {
+                let mut paths = Vec::new();
+                let mut skipped = 0usize;
+                for entry in &entries {
+                    if entry.is_locked() || !is_lockable_status(entry.status) {
+                        skipped += 1;
+                    } else {
+                        paths.push(entry.path.clone());
+                    }
+                }
+                if paths.is_empty() {
+                    let message = if entries.iter().all(ChangeEntry::is_locked) {
+                        "所选文件已全部锁定"
+                    } else {
+                        "所选条目不能锁定（仅已纳入版本控制的正常/修改文件可锁定）"
+                    };
+                    self.notify(NoticeKind::Warn, message);
+                    return;
+                }
+                (paths, skipped)
+            }
+            LockDialogAction::Unlock => {
+                let mut paths = Vec::new();
+                let mut skipped = 0usize;
+                for entry in &entries {
+                    if entry.is_locked() {
+                        paths.push(entry.path.clone());
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if paths.is_empty() {
+                    self.notify(NoticeKind::Warn, "所选文件未锁定");
+                    return;
+                }
+                (paths, skipped)
+            }
+        };
+        self.lock_dialog = Some(LockDialogState {
+            action,
+            manual: false,
+            paths,
+            path_input: String::new(),
+            skipped,
+            message: String::new(),
+            force: false,
         });
     }
 
@@ -3799,14 +4174,111 @@ impl WorkbenchApp {
         ui.text(text).text_size(13.0).text_color(color(palette.dim));
     }
 
+    /// 绘制自绘旋转加载指示器（用于下拉选择器右侧，随加载阶段旋转）。
+    fn paint_spinner(p: &mut Painter<'_>, center: (f32, f32), size: f32, phase: f32, color: Color) {
+        const SPOKES: usize = 10;
+        let head = ((phase * 1.6 * SPOKES as f32).floor() as usize) % SPOKES;
+        for i in 0..SPOKES {
+            let angle = i as f32 / SPOKES as f32 * std::f32::consts::TAU;
+            let (sin, cos) = angle.sin_cos();
+            let at = |r: f32| (center.0 + r * cos, center.1 + r * sin);
+            let age = (head + SPOKES - i) % SPOKES;
+            let alpha = 1.0 - age as f32 / SPOKES as f32 * 0.85;
+            p.line(
+                at(size * 0.22),
+                at(size * 0.45),
+                size * 0.1,
+                color.alpha(alpha),
+            );
+        }
+    }
+
+    /// 侧栏工作副本下拉选择器：主行显示别名（未设置时为文件夹名），小字附完整路径。
+    fn sidebar_wc_selector(
+        ui: &mut Ui<'_>,
+        palette: &Palette,
+        title: &str,
+        path: &str,
+        pinned: bool,
+        loading: bool,
+        loading_phase: f32,
+    ) -> Response {
+        let palette = palette.clone();
+        let title = title.to_owned();
+        let path = path.to_owned();
+        let description = format!("切换工作副本 · {path}");
+        ui.canvas(Sizing::FILL, 48.0)
+            .aria_role(Role::Button)
+            .aria_label(title.as_str())
+            .aria_description(description)
+            .paint(move |p| {
+                let (w, h) = p.size();
+                let hovered = p.response().hovered();
+                let border = if loading {
+                    palette.accent
+                } else {
+                    palette.border
+                };
+                let bg = if hovered {
+                    palette.hover_bg
+                } else {
+                    palette.popup_bg
+                };
+                p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, color(border));
+                p.rounded(
+                    Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0)),
+                    7.0,
+                    color(bg),
+                );
+                p.icon(
+                    IconName::FolderOpen,
+                    Rect::new(9.0, (h - 15.0) / 2.0, 15.0, 15.0),
+                    color(palette.accent),
+                );
+                let text_x = 31.0;
+                let reserve_right = if pinned { 40.0 } else { 26.0 };
+                let max_w = (w - text_x - reserve_right).max(0.0);
+                let title_font = Font::ui(13.5).weight(FontWeight::MEDIUM);
+                let title_text = fit_painted_text(p, title_font, &title, max_w);
+                p.text(title_font, (text_x, 6.0), &title_text, color(palette.text));
+                let path_font = Font::ui(11.5);
+                let path_text = fit_painted_text(p, path_font, &path, max_w);
+                p.text(path_font, (text_x, 25.0), &path_text, color(palette.muted));
+                if pinned {
+                    p.icon(
+                        IconName::Pin,
+                        Rect::new((w - 40.0).max(0.0), 8.0, 11.0, 11.0),
+                        color(palette.accent),
+                    );
+                }
+                if loading {
+                    Self::paint_spinner(
+                        p,
+                        ((w - 15.0).max(8.0), h / 2.0),
+                        16.0,
+                        loading_phase,
+                        color(palette.accent),
+                    );
+                } else {
+                    p.icon(
+                        IconName::ChevronDown,
+                        Rect::new((w - 22.0).max(0.0), (h - 14.0) / 2.0, 14.0, 14.0),
+                        color(palette.muted),
+                    );
+                }
+            })
+    }
+
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let wc_name = if self.wc_path.trim().is_empty() {
             "尚未设置工作副本".to_owned()
         } else {
-            let path = PathBuf::from(self.wc_path.trim());
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.wc_path.trim().to_owned())
+            let current = normalize_wc_path(&self.wc_path);
+            self.wc_entries
+                .iter()
+                .find(|entry| entry.path == current)
+                .map(WcEntry::display_name)
+                .unwrap_or_else(|| wc_display_name_from_path(self.wc_path.trim()))
         };
         let repo_title = if self.svn_url.trim().is_empty() {
             "未读取 SVN 地址".to_owned()
@@ -3818,6 +4290,28 @@ impl WorkbenchApp {
         let mut open_log = false;
         let mut toggle_trust = false;
         let mut open_settings = false;
+        let mut switch_wc: Option<String> = None;
+        let mut edit_alias: Option<String> = None;
+        let mut toggle_pin: Option<(String, bool)> = None;
+        let mut remove_wc: Option<String> = None;
+        let mut clear_recent_wc = false;
+        let wc_entries = self.wc_entries.clone();
+        let current_wc = normalize_wc_path(&self.wc_path);
+        let current_entry = wc_entries
+            .iter()
+            .find(|entry| entry.path == current_wc)
+            .cloned();
+        let selector_name = current_entry
+            .as_ref()
+            .map(WcEntry::display_name)
+            .unwrap_or_else(|| wc_name.clone());
+        let selector_path = current_entry
+            .as_ref()
+            .map(|entry| entry.path.clone())
+            .unwrap_or_else(|| self.wc_path.trim().to_owned());
+        let selector_pinned = current_entry.as_ref().is_some_and(|entry| entry.pinned);
+        let wc_loading = self.wc_loading_notice.is_some();
+        let loading_phase = self.started_at.elapsed().as_secs_f32();
 
         ui.column()
             .w(220.0)
@@ -3828,12 +4322,12 @@ impl WorkbenchApp {
             .p(10.0)
             .gap(3.0)
             .children(|ui| {
-                // 仓库标识
+                // 仓库标识与当前工作副本下拉框合并展示
                 ui.row()
                     .w_fill()
                     .gap(8.0)
                     .items_center()
-                    .pb(6.0)
+                    .pb(4.0)
                     .children(|ui| {
                         let p_icon = palette.clone();
                         ui.canvas(34.0, 34.0).paint(move |p| {
@@ -3854,10 +4348,6 @@ impl WorkbenchApp {
                                 .text_size(15.0)
                                 .text_color(color(palette.text))
                                 .truncate();
-                            ui.text(wc_name.as_str())
-                                .text_size(13.5)
-                                .text_color(color(palette.muted))
-                                .truncate();
                         });
                         if ui
                             .button("工作副本设置")
@@ -3871,6 +4361,127 @@ impl WorkbenchApp {
                             open_settings = true;
                         }
                     });
+                // 左上角直接展示当前工作副本并作为下拉选择器，不再重复显示工作副本名称。
+                let selector_resp = Self::sidebar_wc_selector(
+                    ui,
+                    palette,
+                    selector_name.as_str(),
+                    selector_path.as_str(),
+                    selector_pinned,
+                    wc_loading,
+                    loading_phase,
+                );
+                let _ = ui.dropdown_menu(&selector_resp).w(272.0).children(|ui| {
+                    if wc_entries.is_empty() {
+                        ui.menu_item("（暂无工作副本记录）").disabled(true);
+                    } else {
+                        ui.menu_label("切换工作副本");
+                        for entry in &wc_entries {
+                            let is_current = entry.path == current_wc;
+                            let item = ui
+                                .menu_item(entry.display_name())
+                                .icon(if is_current {
+                                    IconName::Check
+                                } else if entry.pinned {
+                                    IconName::Pin
+                                } else {
+                                    IconName::FolderOpen
+                                })
+                                .description(entry.path.as_str());
+                            if item.clicked() {
+                                switch_wc = Some(entry.path.clone());
+                            }
+                        }
+                        ui.menu_separator();
+                        ui.submenu("管理工作副本")
+                            .icon(IconName::Edit)
+                            .children(|ui| {
+                                for entry in &wc_entries {
+                                    let path = entry.path.clone();
+                                    let pinned = entry.pinned;
+                                    ui.submenu(format!("管理「{}」", entry.display_name()))
+                                        .icon(if pinned {
+                                            IconName::Pin
+                                        } else {
+                                            IconName::FolderOpen
+                                        })
+                                        .description(entry.path.as_str())
+                                        .children(|ui| {
+                                            if ui
+                                                .menu_item("修改别名")
+                                                .icon(IconName::Edit)
+                                                .clicked()
+                                            {
+                                                edit_alias = Some(path.clone());
+                                            }
+                                            let pin_label =
+                                                if pinned { "取消置顶" } else { "置顶" };
+                                            if ui.menu_item(pin_label).icon(IconName::Pin).clicked()
+                                            {
+                                                toggle_pin = Some((path.clone(), !pinned));
+                                            }
+                                            ui.menu_separator();
+                                            if ui
+                                                .menu_item("移除")
+                                                .icon(IconName::Trash)
+                                                .danger()
+                                                .clicked()
+                                            {
+                                                remove_wc = Some(path.clone());
+                                            }
+                                        });
+                                }
+                            });
+                        if ui
+                            .menu_item("清除最近记录")
+                            .icon(IconName::Eraser)
+                            .clicked()
+                        {
+                            clear_recent_wc = true;
+                        }
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item("工作副本设置…")
+                        .icon(IconName::Wrench)
+                        .clicked()
+                    {
+                        open_settings = true;
+                    }
+                });
+                let _ = ui.context_menu(&selector_resp).children(|ui| {
+                    if let Some(entry) = current_entry.as_ref() {
+                        if ui.menu_item("修改别名").icon(IconName::Edit).clicked() {
+                            edit_alias = Some(entry.path.clone());
+                        }
+                        let pin_label = if entry.pinned {
+                            "取消置顶"
+                        } else {
+                            "置顶"
+                        };
+                        if ui.menu_item(pin_label).icon(IconName::Pin).clicked() {
+                            toggle_pin = Some((entry.path.clone(), !entry.pinned));
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("移除")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .clicked()
+                        {
+                            remove_wc = Some(entry.path.clone());
+                        }
+                        ui.menu_separator();
+                    }
+                    if ui
+                        .menu_item("工作副本设置…")
+                        .icon(IconName::Wrench)
+                        .clicked()
+                    {
+                        open_settings = true;
+                    }
+                });
+                ui.container(Style::column().h(4.0)).children(|_| {});
                 ui.separator();
                 Self::section_label(ui, palette, "导航");
                 if Self::sidebar_item(
@@ -3910,6 +4521,12 @@ impl WorkbenchApp {
                 if Self::sidebar_item(ui, palette, IconName::Trash, "删除", None, false) {
                     self.on_delete_clicked();
                 }
+                if Self::sidebar_item(ui, palette, IconName::Lock, "锁定", None, false) {
+                    self.open_lock_dialog(LockDialogAction::Lock);
+                }
+                if Self::sidebar_item(ui, palette, IconName::Unlock, "解锁", None, false) {
+                    self.open_lock_dialog(LockDialogAction::Unlock);
+                }
                 ui.spacer();
                 ui.separator();
                 if ui
@@ -3925,6 +4542,21 @@ impl WorkbenchApp {
         if toggle_trust {
             self.hub.set_trust_server_cert(self.trust_cert);
             self.persist_trust();
+        }
+        if let Some(path) = edit_alias {
+            self.open_alias_dialog(&path);
+        }
+        if let Some((path, pinned)) = toggle_pin {
+            self.set_wc_pinned(&path, pinned);
+        }
+        if let Some(path) = remove_wc {
+            self.remove_wc_entry(&path);
+        }
+        if clear_recent_wc {
+            self.clear_recent_wc_history();
+        }
+        if let Some(path) = switch_wc {
+            self.switch_working_copy_to_recent(path);
         }
         if open_log {
             if self.preview_data {
@@ -4044,50 +4676,90 @@ impl WorkbenchApp {
                         .aria_label("提交说明")
                         .placeholder("描述本次提交（必填）…")
                         .response();
-                    let history_btn = ui
-                        .button("历史")
-                        .icon(IconName::History)
-                        .outline()
-                        .small()
-                        .tooltip("最近提交说明")
-                        .response();
+                    let mut history_ui = ui.local_mut(
+                        "commit_history_dropdown",
+                        CommitHistoryDropdownState::default,
+                        std::mem::take,
+                    );
+                    let pointer_inside_panel = ui.input().pointer.is_some_and(|(x, y)| {
+                        history_ui
+                            .panel_rect
+                            .is_some_and(|rect| rect.contains(x, y))
+                    });
+                    if ui.input().pressed {
+                        history_ui.pressed_inside = pointer_inside_panel;
+                    }
+                    let history_visible = input_resp.focused() || history_ui.pressed_inside;
                     let history_snapshot = self.commit_message_history.clone();
+                    let query = self.commit_message.trim().to_lowercase();
+                    let filtered_history: Vec<&String> = history_snapshot
+                        .iter()
+                        .filter(|message| {
+                            query.is_empty() || message.to_lowercase().contains(query.as_str())
+                        })
+                        .collect();
                     let mut pick_history: Option<String> = None;
                     let mut remove_history: Option<String> = None;
                     let mut clear_history = false;
-                    let _ = ui
-                        .dropdown_menu(&history_btn)
-                        .align(Align::End)
-                        .children(|ui| {
-                            if history_snapshot.is_empty() {
-                                ui.menu_item("（暂无提交说明历史）").disabled(true);
-                            } else {
-                                for message in &history_snapshot {
-                                    ui.row().w_fill().items_center().gap(2.0).children(|ui| {
-                                        if ui.menu_item(message.as_str()).clicked() {
-                                            pick_history = Some(message.clone());
-                                        }
-                                        if ui
-                                            .button("删除")
-                                            .icon(IconName::Trash)
-                                            .ghost()
-                                            .small()
-                                            .icon_only()
-                                            .aria_label(format!("删除历史：{message}"))
-                                            .tooltip("删除此条")
-                                            .clicked()
-                                        {
-                                            remove_history = Some(message.clone());
-                                        }
-                                    });
+                    if history_visible {
+                        let anchor = input_resp.rect();
+                        let ((), panel_resp) = ui
+                            .overlay(Place::Below(anchor))
+                            .w(anchor.w)
+                            .bg(color(palette.popup_bg))
+                            .border(1.0, color(palette.border))
+                            .rounded(8.0)
+                            .shadow(16, 4, Color::hex(0x000000).alpha(0.22))
+                            .p(4.0)
+                            .gap(2.0)
+                            .children_with_response(|ui| {
+                                if history_snapshot.is_empty() {
+                                    ui.menu_item("（暂无提交说明历史）").disabled(true);
+                                } else {
+                                    if filtered_history.is_empty() {
+                                        ui.menu_item("（没有匹配的提交说明历史）").disabled(true);
+                                    } else {
+                                        ui.scroll().w_fill().max_h(220.0).gap(2.0).children(|ui| {
+                                            for message in &filtered_history {
+                                                ui.row().w_fill().items_center().gap(2.0).children(
+                                                    |ui| {
+                                                        if ui.menu_item(message.as_str()).clicked()
+                                                        {
+                                                            pick_history = Some((*message).clone());
+                                                        }
+                                                        if ui
+                                                            .button("删除")
+                                                            .icon(IconName::Trash)
+                                                            .ghost()
+                                                            .small()
+                                                            .icon_only()
+                                                            .aria_label(format!(
+                                                                "删除历史：{message}"
+                                                            ))
+                                                            .tooltip("删除此条")
+                                                            .clicked()
+                                                        {
+                                                            remove_history =
+                                                                Some((*message).clone());
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    }
+                                    ui.menu_separator();
+                                    if ui.menu_item("清空历史记录").icon(IconName::Trash).clicked()
+                                    {
+                                        clear_history = true;
+                                    }
                                 }
-                                ui.menu_separator();
-                                if ui.menu_item("清空历史记录").icon(IconName::Trash).clicked()
-                                {
-                                    clear_history = true;
-                                }
-                            }
-                        });
+                            });
+                        if panel_resp.rect().w > 0.0 && panel_resp.rect().h > 0.0 {
+                            history_ui.panel_rect = Some(panel_resp.rect());
+                        }
+                    } else {
+                        history_ui.panel_rect = None;
+                    }
                     if let Some(message) = pick_history.take() {
                         self.commit_message = message;
                         ui.focus(&input_resp);
@@ -4095,12 +4767,25 @@ impl WorkbenchApp {
                     }
                     if let Some(message) = remove_history.take() {
                         self.remove_commit_message_history_entry(&message);
+                        ui.focus(&input_resp);
                         ui.request_repaint();
                     }
                     if clear_history {
                         self.clear_commit_message_history();
+                        ui.focus(&input_resp);
                         ui.request_repaint();
                     }
+                    if history_ui.pressed_inside {
+                        ui.focus(&input_resp);
+                    }
+                    if ui.input().released {
+                        history_ui.pressed_inside = false;
+                    }
+                    ui.local_mut(
+                        "commit_history_dropdown",
+                        CommitHistoryDropdownState::default,
+                        |stored| *stored = history_ui,
+                    );
                     let busy = !self.preview_data
                         && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
                     let can_commit = checked > 0
@@ -4171,8 +4856,8 @@ impl WorkbenchApp {
                         .text_color(color(palette.muted))
                         .truncate();
                 });
-                let recent_wc_list = self.recent_wc_paths.clone();
-                let current_wc = self.wc_path.trim().to_owned();
+                let recent_wc_list = self.wc_entries.clone();
+                let current_wc = normalize_wc_path(&self.wc_path);
                 let recent_wc_btn = ui
                     .button("最近")
                     .icon(IconName::History)
@@ -4187,15 +4872,22 @@ impl WorkbenchApp {
                         if recent_wc_list.is_empty() {
                             ui.menu_item("（没有最近记录）").disabled(true);
                         } else {
-                            for path in &recent_wc_list {
-                                let is_current = path.trim() == current_wc;
-                                let item = ui.menu_item(path.as_str()).icon(if is_current {
-                                    IconName::Check
-                                } else {
-                                    IconName::FolderOpen
-                                });
+                            for entry in &recent_wc_list {
+                                let is_current = entry.path == current_wc;
+                                let mut item =
+                                    ui.menu_item(wc_entry_menu_label(entry))
+                                        .icon(if is_current {
+                                            IconName::Check
+                                        } else if entry.pinned {
+                                            IconName::Pin
+                                        } else {
+                                            IconName::FolderOpen
+                                        });
+                                if !entry.alias.trim().is_empty() {
+                                    item = item.description(entry.path.as_str());
+                                }
                                 if item.clicked() {
-                                    recent_wc_switch = Some(path.clone());
+                                    recent_wc_switch = Some(entry.path.clone());
                                 }
                             }
                             ui.menu_separator();
@@ -4313,7 +5005,23 @@ impl WorkbenchApp {
                                 .gap(6.0),
                         )
                         .children(|ui| {
-                            if let Some(err) = &self.wc_probe_error {
+                            if let Some(notice) = &self.wc_loading_notice {
+                                ui.row().text_color(color(palette.accent)).children(|ui| {
+                                    ui.spinner().size(36.0);
+                                });
+                                ui.text("正在加载工作副本")
+                                    .font_bold()
+                                    .text_size(16.0)
+                                    .text_color(color(palette.text));
+                                ui.text(notice.as_str())
+                                    .text_size(14.0)
+                                    .text_color(color(palette.muted))
+                                    .truncate();
+                                ui.progress(None).w(200.0);
+                                ui.text("首次读取或目录较大时可能需要几秒，请稍候…")
+                                    .text_size(13.0)
+                                    .text_color(color(palette.dim));
+                            } else if let Some(err) = &self.wc_probe_error {
                                 ui.icon(IconName::Alert)
                                     .size(34.0)
                                     .text_color(color(palette.error));
@@ -4494,6 +5202,13 @@ impl WorkbenchApp {
                 }
                 if ui.menu_item("删除").icon(IconName::Trash).clicked() {
                     self.on_delete_clicked();
+                }
+                ui.menu_separator();
+                if ui.menu_item("锁定").icon(IconName::Lock).clicked() {
+                    self.open_lock_dialog_with(LockDialogAction::Lock, Some(row));
+                }
+                if ui.menu_item("解锁").icon(IconName::Unlock).clicked() {
+                    self.open_lock_dialog_with(LockDialogAction::Unlock, Some(row));
                 }
             })
             .is_some();
@@ -7011,7 +7726,7 @@ impl WorkbenchApp {
         let mut clear_recent_wc = false;
         let mut pick_recent_wc: Option<String> = None;
         let mut recent_btn_resp: Option<Response> = None;
-        let recent_wc_list = self.recent_wc_paths.clone();
+        let recent_wc_list = self.wc_entries.clone();
         let _ = ui
             .dialog(key)
             .w(620.0)
@@ -7055,7 +7770,7 @@ impl WorkbenchApp {
                     });
                 if let Some(recent_btn) = recent_btn_resp {
                     let menu_width = (recent_btn.rect().right() - wc_row.rect().x).max(192.0);
-                    let current_wc = state.wc.trim().to_owned();
+                    let current_wc = normalize_wc_path(&state.wc);
                     let _ = ui
                         .dropdown_menu(&recent_btn)
                         .align(Align::End)
@@ -7064,15 +7779,22 @@ impl WorkbenchApp {
                             if recent_wc_list.is_empty() {
                                 ui.menu_item("（没有最近记录）").disabled(true);
                             } else {
-                                for path in &recent_wc_list {
-                                    let is_current = path.trim() == current_wc;
-                                    let item = ui.menu_item(path.as_str()).icon(if is_current {
-                                        IconName::Check
-                                    } else {
-                                        IconName::FolderOpen
-                                    });
+                                for entry in &recent_wc_list {
+                                    let is_current = entry.path == current_wc;
+                                    let mut item = ui.menu_item(wc_entry_menu_label(entry)).icon(
+                                        if is_current {
+                                            IconName::Check
+                                        } else if entry.pinned {
+                                            IconName::Pin
+                                        } else {
+                                            IconName::FolderOpen
+                                        },
+                                    );
+                                    if !entry.alias.trim().is_empty() {
+                                        item = item.description(entry.path.as_str());
+                                    }
                                     if item.clicked() {
-                                        pick_recent_wc = Some(path.clone());
+                                        pick_recent_wc = Some(entry.path.clone());
                                     }
                                 }
                                 ui.menu_separator();
@@ -7169,6 +7891,65 @@ impl WorkbenchApp {
         self.workspace_dialog = Some(state);
     }
 
+    fn draw_alias_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.alias_dialog.take() else {
+            return;
+        };
+        let key = "alias_dialog";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui.dialog(key).w(460.0).title("修改别名").children(|ui| {
+            ui.text("为工作副本设置易识别的名称；留空则默认显示文件夹名。")
+                .text_size(13.5)
+                .text_color(color(palette.muted));
+            ui.text(state.path.as_str())
+                .mono()
+                .text_size(12.5)
+                .text_color(color(palette.muted))
+                .truncate();
+            ui.text("别名")
+                .text_size(13.5)
+                .text_color(color(palette.muted));
+            let input = ui
+                .text_input(&mut state.alias)
+                .w_fill()
+                .aria_label("工作副本别名")
+                .placeholder("例如：主项目-trunk / 测试环境")
+                .autofocus();
+            if input.submitted() {
+                submit = true;
+            }
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("保存").primary().clicked() {
+                    submit = true;
+                }
+            });
+        });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.alias_dialog = None;
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            let path = state.path.clone();
+            let alias = state.alias.clone();
+            self.set_wc_alias(&path, &alias);
+            ui.close_dialog(key);
+            self.alias_dialog = None;
+            ui.request_repaint();
+            return;
+        }
+        self.alias_dialog = Some(state);
+    }
+
     fn draw_update_to_revision_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let Some(mut state) = self.update_to_rev.take() else {
             return;
@@ -7260,6 +8041,193 @@ impl WorkbenchApp {
             return;
         }
         self.update_to_rev = Some(state);
+    }
+
+    fn draw_lock_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.lock_dialog.take() else {
+            return;
+        };
+        let key = "lock_action";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let is_lock = state.action == LockDialogAction::Lock;
+        let mut cancel = false;
+        let mut submit = false;
+        let _ = ui
+            .dialog(key)
+            .w(600.0)
+            .title(if is_lock {
+                "锁定文件"
+            } else {
+                "解锁文件"
+            })
+            .children(|ui| {
+                ui.text(if is_lock {
+                    "为所选文件添加 SVN 锁；提交或手动解锁前，其他用户无法修改并提交这些文件。"
+                } else {
+                    "解除所选文件的 SVN 锁；若锁属于其他用户，需要勾选强制解锁。"
+                })
+                .text_size(14.0)
+                .text_color(color(palette.muted));
+                if state.manual {
+                    ui.text(if is_lock {
+                        "要锁定的文件路径（相对工作副本，多个用逗号或换行分隔）"
+                    } else {
+                        "要解锁的文件路径（相对工作副本，多个用逗号或换行分隔）"
+                    })
+                    .text_size(13.5)
+                    .text_color(color(palette.muted));
+                    let _ = ui
+                        .text_input(&mut state.path_input)
+                        .w_fill()
+                        .aria_label("文件路径")
+                        .placeholder("例如：a.txt, docs/b.md")
+                        .autofocus();
+                } else {
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(120.0)
+                        .bg(color(palette.surface))
+                        .border(1.0, color(palette.border))
+                        .rounded(8.0)
+                        .p(8.0)
+                        .gap(2.0)
+                        .children(|ui| {
+                            for path in &state.paths {
+                                ui.text(path.as_str())
+                                    .mono()
+                                    .text_size(13.5)
+                                    .text_color(color(palette.text))
+                                    .truncate();
+                            }
+                        });
+                    if state.skipped > 0 {
+                        ui.text(format!("已忽略 {} 个不适用或已锁定的条目", state.skipped))
+                            .text_size(13.0)
+                            .text_color(color(palette.dim));
+                    }
+                }
+                if is_lock {
+                    ui.text("锁定说明（可选）")
+                        .text_size(13.5)
+                        .text_color(color(palette.muted));
+                    let _ = ui
+                        .text_input(&mut state.message)
+                        .w_fill()
+                        .aria_label("锁定说明")
+                        .placeholder("例如：正在重构模块 A")
+                        .autofocus();
+                }
+                ui.checkbox(
+                    &mut state.force,
+                    if is_lock {
+                        "强制锁定（--force）：抢占他人已有的锁"
+                    } else {
+                        "强制解锁（--force）：解除他人的锁"
+                    },
+                );
+                ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .button(if is_lock {
+                            "确认锁定"
+                        } else {
+                            "确认解锁"
+                        })
+                        .primary()
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+            });
+        let dismissed = ui.dialog_dismissed(key);
+        if cancel || dismissed {
+            ui.close_dialog(key);
+            self.lock_dialog = None;
+            self.status_text = if is_lock {
+                "已取消锁定".into()
+            } else {
+                "已取消解锁".into()
+            };
+            ui.request_repaint();
+            return;
+        }
+        if submit {
+            let paths: Vec<String> = if state.manual {
+                state
+                    .path_input
+                    .split(['\n', '\r', ',', '，', ';', '；'])
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                state.paths.clone()
+            };
+            if paths.is_empty() {
+                self.notify(
+                    NoticeKind::Warn,
+                    if is_lock {
+                        "请填写要锁定的文件路径"
+                    } else {
+                        "请填写要解锁的文件路径"
+                    },
+                );
+                self.lock_dialog = Some(state);
+                ui.request_repaint();
+                return;
+            }
+            if self.preview_data {
+                ui.close_dialog(key);
+                self.lock_dialog = None;
+                self.notify(
+                    NoticeKind::Info,
+                    format!(
+                        "预览：将{} {} 个文件",
+                        if is_lock { "锁定" } else { "解锁" },
+                        paths.len()
+                    ),
+                );
+                ui.request_repaint();
+                return;
+            }
+            let wc = self.current_wc().unwrap_or_default();
+            let count = paths.len();
+            let message = state.message.trim().to_owned();
+            let action = state.action;
+            let force = state.force;
+            let op = match action {
+                LockDialogAction::Lock => SvnOp::Lock {
+                    wc,
+                    paths,
+                    message,
+                    force,
+                },
+                LockDialogAction::Unlock => SvnOp::Unlock { wc, paths, force },
+            };
+            if let Err(err) = op.validate() {
+                self.notify(NoticeKind::Warn, err);
+                self.lock_dialog = Some(state);
+                ui.request_repaint();
+                return;
+            }
+            let pending = match action {
+                LockDialogAction::Lock => PendingKind::Lock { count },
+                LockDialogAction::Unlock => PendingKind::Unlock { count },
+            };
+            self.lock_dialog = Some(state);
+            if self.start_op(op, pending) {
+                ui.close_dialog(key);
+                self.lock_dialog = None;
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.lock_dialog = Some(state);
     }
 
     fn draw_cleanup_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
@@ -8027,11 +8995,13 @@ impl WorkbenchApp {
             || self.diff_view.is_some()
             || self.credentials.is_some()
             || self.update_to_rev.is_some()
+            || self.lock_dialog.is_some()
             || self.cleanup_dialog.is_some()
             || self.resolve_dialog.is_some()
             || self.wc_change.is_some()
             || self.branch_tag.is_some()
             || self.workspace_dialog.is_some()
+            || self.alias_dialog.is_some()
             || self.command_palette.is_some()
             || self.browser_open
             || self.changes.is_empty()
@@ -8072,6 +9042,7 @@ impl WorkbenchApp {
 
     fn draw_status_bar(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let toast = self.toast.clone();
+        let loading = self.wc_loading_notice.is_some();
         ui.row()
             .w_fill()
             .h(36.0)
@@ -8102,14 +9073,20 @@ impl WorkbenchApp {
                         .bg(color(palette_bg))
                         .rounded(6.0)
                         .children(|ui| {
-                            ui.icon(match kind {
-                                NoticeKind::Ok => IconName::Check,
-                                NoticeKind::Warn => IconName::Warning,
-                                NoticeKind::Error => IconName::Error,
-                                NoticeKind::Info => IconName::Info,
-                            })
-                            .size(12.0)
-                            .text_color(color(notice_rgb));
+                            if loading && *kind == NoticeKind::Info {
+                                ui.row().text_color(color(notice_rgb)).children(|ui| {
+                                    ui.spinner().size(12.0);
+                                });
+                            } else {
+                                ui.icon(match kind {
+                                    NoticeKind::Ok => IconName::Check,
+                                    NoticeKind::Warn => IconName::Warning,
+                                    NoticeKind::Error => IconName::Error,
+                                    NoticeKind::Info => IconName::Info,
+                                })
+                                .size(12.0)
+                                .text_color(color(notice_rgb));
+                            }
                             ui.text(message.as_str())
                                 .text_size(13.5)
                                 .text_color(color(notice_rgb))
@@ -8875,11 +9852,13 @@ impl App for WorkbenchApp {
             || self.diff_view.is_some()
             || self.credentials.is_some()
             || self.update_to_rev.is_some()
+            || self.lock_dialog.is_some()
             || self.cleanup_dialog.is_some()
             || self.resolve_dialog.is_some()
             || self.wc_change.is_some()
             || self.branch_tag.is_some()
-            || self.workspace_dialog.is_some();
+            || self.workspace_dialog.is_some()
+            || self.alias_dialog.is_some();
         if !any_modal
             && self.command_palette.is_none()
             && ui.shortcut_pressed(Shortcut::command('k'))
@@ -8930,11 +9909,13 @@ impl App for WorkbenchApp {
                 self.draw_diff_dialog(ui);
                 self.draw_credentials_dialog(ui, &palette);
                 self.draw_update_to_revision_dialog(ui, &palette);
+                self.draw_lock_dialog(ui, &palette);
                 self.draw_cleanup_dialog(ui, &palette);
                 self.draw_resolve_dialog(ui, &palette);
                 self.draw_wc_change_dialog(ui, &palette);
                 self.draw_branch_tag_dialog(ui, &palette);
                 self.draw_workspace_dialog(ui, &palette);
+                self.draw_alias_dialog(ui, &palette);
                 self.draw_command_palette(ui);
                 self.draw_real_confirm_dialog(ui);
                 self.draw_commit_dialog(ui);
@@ -9013,6 +9994,44 @@ fn log_color(kind: LogKind, palette: &Palette) -> Color {
         LogKind::Phase => palette.text,
     };
     color(rgb)
+}
+
+fn wc_display_name_from_path(path: &str) -> String {
+    let path = path.trim();
+    PathBuf::from(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn fit_painted_text(p: &Painter<'_>, font: Font, text: &str, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if p.measure(font, text) <= max_width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if p.measure(font, &candidate) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn wc_entry_menu_label(entry: &WcEntry) -> String {
+    if entry.alias.trim().is_empty() {
+        entry.path.clone()
+    } else {
+        entry.alias.clone()
+    }
 }
 
 fn resolve_wc_path(input: &str) -> PathBuf {

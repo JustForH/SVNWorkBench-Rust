@@ -15,6 +15,7 @@ const LOGO: &str = "! 缺失 · 128 · assets/logo.png";
 const APP_RS: &str = "M 修改 · 128 · crates/svnwb-app/src/app.rs";
 const GUIDE: &str = "M 修改 · 128 · docs/迁移说明.md";
 const LIBA: &str = "R 替换 · 127 · vendor/libfoo.a";
+const LOCKED: &str = "无改动 · 128 · docs/release-plan.md";
 const NOTES: &str = "? 未版本控制 · - · notes.txt";
 
 const SAKURA: &str = r##"{
@@ -61,11 +62,21 @@ fn click_row_checkbox(harness: &mut Harness<WorkbenchApp>, name: &str) {
 fn list_items_are_exposed_with_status_and_sorted_order() {
     let harness = harness(builtin_app("晴昼"));
     let listed = names(&harness);
-    assert_eq!(listed.len(), 9);
+    assert_eq!(listed.len(), 10);
     assert_eq!(listed[0], MERGE);
     assert_eq!(listed[1], LOGO);
     assert_eq!(listed[2], APP_RS);
-    assert_eq!(listed[8], NOTES);
+    assert_eq!(listed[7], LOCKED);
+    assert_eq!(listed[9], NOTES);
+    let locked = harness.get(Role::ListItem, LOCKED);
+    assert!(
+        locked
+            .node
+            .description()
+            .is_some_and(|text| text.contains("已锁定 · alice：发布前冻结")),
+        "锁定行应暴露锁信息: {:?}",
+        locked.node.description()
+    );
     assert!(!harness.app.change_list().is_empty());
 }
 
@@ -352,7 +363,7 @@ fn theme_and_trust_persist_in_config_and_reload_on_restart() {
 fn change_list_context_menu_exposes_quick_actions() {
     let mut h = harness(builtin_app("晴昼"));
     // 左侧快速操作区域保留
-    for name in ["更新", "添加", "还原", "删除"] {
+    for name in ["更新", "添加", "还原", "删除", "锁定", "解锁"] {
         assert!(
             h.find(Role::Button, name).is_some(),
             "缺少左侧快速操作: {name}"
@@ -366,7 +377,7 @@ fn change_list_context_menu_exposes_quick_actions() {
     h.frame();
     h.secondary_click_at(row);
     h.advance(Duration::from_millis(140));
-    for item in ["更新", "添加", "还原", "删除"] {
+    for item in ["更新", "添加", "还原", "删除", "锁定", "解锁"] {
         assert!(
             h.find(Role::MenuItem, item).is_some(),
             "右键菜单缺少快速操作: {item}"
@@ -540,16 +551,43 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     let mut h = harness(builtin_app("晴昼"));
     h.frame();
     assert!(h.app.commit_message_history().is_empty());
+    assert!(
+        h.find(Role::Button, "历史").is_none(),
+        "提交说明旁不应再有独立的历史按钮"
+    );
+    assert!(
+        h.find(Role::MenuItem, "（暂无提交说明历史）").is_none(),
+        "未聚焦提交说明输入框时不显示历史列表"
+    );
 
-    // 空历史时下拉项禁用。
-    h.click(Role::Button, "历史");
+    // 聚焦输入框时直接显示历史列表；空历史显示禁用占位项。
+    h.click_at(h.get(Role::TextInput, "提交说明").center());
     h.frame();
     let empty = h
         .find(Role::MenuItem, "（暂无提交说明历史）")
-        .expect("空历史应显示占位菜单项");
+        .expect("空历史时应显示占位项");
     assert!(empty.node.is_disabled());
+
+    // Escape 退出输入框焦点并收起列表。
     h.key(cpui::Key::Escape);
     h.frame();
+    assert!(
+        h.find(Role::MenuItem, "（暂无提交说明历史）").is_none(),
+        "Escape 应退出输入框焦点并收起历史列表"
+    );
+
+    // 再次聚焦时列表重新显示。
+    h.click_at(h.get(Role::TextInput, "提交说明").center());
+    h.frame();
+    assert!(h.find(Role::MenuItem, "（暂无提交说明历史）").is_some());
+
+    // 点击别处失去焦点后列表隐藏。
+    h.click_at((4.0, 4.0));
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "（暂无提交说明历史）").is_none(),
+        "输入框失焦后应隐藏历史列表"
+    );
 
     let commit_with = |h: &mut Harness<WorkbenchApp>, message: &str| {
         h.click_at(h.get(Role::TextInput, "提交说明").center());
@@ -573,10 +611,11 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     commit_with(&mut h, "修复问题");
     assert_eq!(h.app.commit_message_history(), ["修复问题", "更新文档"]);
 
-    // 先改成临时内容，再从历史下拉选择并填入输入框。
+    // 聚焦输入框即可看到历史列表；输入内容按子串过滤（忽略大小写）。
     h.click_at(h.get(Role::TextInput, "提交说明").center());
     h.shortcut(cpui::Shortcut::command('a'));
     h.type_text("临时内容");
+    h.frame();
     assert_eq!(
         h.get(Role::TextInput, "提交说明")
             .node
@@ -584,8 +623,21 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
             .unwrap_or_default(),
         "临时内容"
     );
-    h.click(Role::Button, "历史");
+    assert!(h.find(Role::MenuItem, "更新文档").is_none());
+    assert!(h.find(Role::MenuItem, "修复问题").is_none());
+    assert!(
+        h.find(Role::MenuItem, "（没有匹配的提交说明历史）")
+            .is_some_and(|item| item.node.is_disabled()),
+        "没有匹配项时应显示禁用占位项"
+    );
+
+    h.shortcut(cpui::Shortcut::command('a'));
+    h.type_text("更新");
     h.frame();
+    assert!(h.find(Role::MenuItem, "更新文档").is_some());
+    assert!(h.find(Role::MenuItem, "修复问题").is_none());
+
+    // 点击历史项填入输入框，并保持输入框聚焦。
     h.click(Role::MenuItem, "更新文档");
     h.frame();
     assert_eq!(
@@ -594,29 +646,91 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
             .value()
             .unwrap_or_default(),
         "更新文档",
-        "选择历史下拉项后应填入提交说明输入框"
+        "选择历史项后应填入提交说明输入框"
+    );
+    assert_eq!(
+        h.focused().and_then(|f| f.name().map(str::to_owned)),
+        Some("提交说明".to_owned()),
+        "选择历史项后输入框应保持聚焦"
     );
 
     // 删除单条历史。
-    h.click(Role::Button, "历史");
-    h.frame();
     h.click(Role::Button, "删除历史：更新文档");
     h.frame();
     assert_eq!(h.app.commit_message_history(), ["修复问题"]);
-    h.key(cpui::Key::Escape);
-    h.frame();
 
-    // 一键清空历史。
-    h.click(Role::Button, "历史");
+    // 清空输入后显示剩余历史。
+    h.shortcut(cpui::Shortcut::command('a'));
+    h.key(cpui::Key::Backspace);
     h.frame();
+    assert!(h.find(Role::MenuItem, "修复问题").is_some());
+
+    // 一键清空历史；仍聚焦时显示空历史占位项。
     h.click(Role::MenuItem, "清空历史记录");
     h.frame();
     assert!(h.app.commit_message_history().is_empty());
-    h.click(Role::Button, "历史");
-    h.frame();
     assert!(
         h.get(Role::MenuItem, "（暂无提交说明历史）")
             .node
             .is_disabled()
     );
+}
+
+#[test]
+fn preview_lock_and_unlock_dialogs_validate_and_report_targets() {
+    let mut h = harness(builtin_app("晴昼"));
+
+    // 无勾选时从侧栏“锁定”打开手动路径输入弹窗。
+    h.click(Role::Button, "锁定");
+    h.advance(Duration::from_millis(120));
+    assert_eq!(h.app.workflow_dialog_open(), Some("lock"));
+    assert!(h.find(Role::Dialog, "锁定文件").is_some());
+    h.click(Role::Button, "确认锁定");
+    h.advance(Duration::from_millis(60));
+    assert_eq!(h.app.toast_text(), Some("请填写要锁定的文件路径"));
+    assert_eq!(h.app.workflow_dialog_open(), Some("lock"));
+
+    h.click_at(h.get(Role::TextInput, "文件路径").center());
+    h.type_text("a.txt");
+    h.click_at(h.get(Role::TextInput, "锁定说明").center());
+    h.type_text("重构中");
+    assert!(
+        h.find(Role::CheckBox, "强制锁定（--force）：抢占他人已有的锁")
+            .is_some()
+    );
+    h.click(Role::Button, "确认锁定");
+    h.advance(Duration::from_millis(120));
+    assert_eq!(h.app.workflow_dialog_open(), None);
+    assert_eq!(h.app.toast_text(), Some("预览：将锁定 1 个文件"));
+
+    // 右键已锁定行选择“解锁”：只针对该行，并带入弹窗路径。
+    let locked = h.get(Role::ListItem, LOCKED).center();
+    h.move_to(locked);
+    h.frame();
+    h.secondary_click_at(locked);
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "解锁");
+    h.advance(Duration::from_millis(140));
+    assert_eq!(h.app.workflow_dialog_open(), Some("unlock"));
+    assert!(h.find(Role::Dialog, "解锁文件").is_some());
+    assert!(h.find(Role::Label, "docs/release-plan.md").is_some());
+    h.click(Role::Button, "确认解锁");
+    h.advance(Duration::from_millis(120));
+    assert_eq!(h.app.workflow_dialog_open(), None);
+    assert_eq!(h.app.toast_text(), Some("预览：将解锁 1 个文件"));
+
+    // 右键未锁定行选择“锁定”并取消。
+    let modified = h.get(Role::ListItem, APP_RS).center();
+    h.move_to(modified);
+    h.frame();
+    h.secondary_click_at(modified);
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "锁定");
+    h.advance(Duration::from_millis(140));
+    assert_eq!(h.app.workflow_dialog_open(), Some("lock"));
+    assert!(h.find(Role::Label, "crates/svnwb-app/src/app.rs").is_some());
+    h.click(Role::Button, "取消");
+    h.advance(Duration::from_millis(120));
+    assert_eq!(h.app.workflow_dialog_open(), None);
+    assert_eq!(h.app.status_text(), "已取消锁定");
 }

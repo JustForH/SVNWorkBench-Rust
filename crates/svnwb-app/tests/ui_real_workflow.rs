@@ -2562,3 +2562,146 @@ fn change_list_context_menu_opens_external_program_and_reports_failure() {
         "缺失文件不应调用外部程序"
     );
 }
+
+#[test]
+fn real_workflow_lock_and_unlock_clean_and_modified_files() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping real workflow UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    let hub = hub_for(tmp.path(), "svn");
+    let app = build_app(tmp.path(), Some(&wc), hub);
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup probe+status", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    assert!(h.app.change_list().is_empty());
+
+    // 干净文件未出现在改动列表：通过侧栏“锁定”手动输入路径锁定，说明一并写入。
+    h.click(Role::Button, "锁定");
+    wait_until(&mut h, "lock dialog", |app| {
+        app.workflow_dialog_open() == Some("lock")
+    });
+    h.click_at(h.get(Role::TextInput, "文件路径").center());
+    h.type_text("a.txt");
+    h.click_at(h.get(Role::TextInput, "锁定说明").center());
+    h.type_text("发布冻结");
+    h.frame();
+    h.click(Role::Button, "确认锁定");
+    pump_until(&mut h, "lock clean file", |app| {
+        app.toast_text() == Some("已锁定 1 个文件")
+            && app.status_text().contains("1 项已锁定")
+            && app.workflow_dialog_open().is_none()
+    });
+    let locked_row = "无改动 · 1 · a.txt";
+    let names = row_names(&h);
+    assert_eq!(names, vec![locked_row.to_owned()]);
+    let row = h.get(Role::ListItem, locked_row);
+    let desc = row.node.description().unwrap_or_default();
+    assert!(desc.contains("未勾选 · 已锁定"), "description={desc:?}");
+    assert!(desc.contains("发布冻结"), "description={desc:?}");
+    // 自有锁可正常通过 svn info 验证锁记录存在。
+    let status_xml = Command::new("svn")
+        .args(["status", "--xml"])
+        .current_dir(&wc)
+        .output()
+        .expect("svn status xml");
+    assert!(String::from_utf8_lossy(&status_xml.stdout).contains("<lock>"));
+    assert!(
+        h.app.log_text().contains("锁定完成"),
+        "{}",
+        h.app.log_text()
+    );
+
+    // 右键锁定行“解锁”：只解锁该文件，列表恢复干净。
+    let point = row.center();
+    h.move_to(point);
+    h.frame();
+    h.secondary_click_at(point);
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "解锁");
+    wait_until(&mut h, "unlock dialog", |app| {
+        app.workflow_dialog_open() == Some("unlock")
+    });
+    assert!(h.find(Role::Label, "a.txt").is_some());
+    h.click(Role::Button, "确认解锁");
+    pump_until(&mut h, "unlock clean file", |app| {
+        app.toast_text() == Some("已解锁 1 个文件")
+            && app.change_list().is_empty()
+            && app.status_text().contains("工作副本干净")
+    });
+    assert!(
+        h.app.log_text().contains("解锁完成"),
+        "{}",
+        h.app.log_text()
+    );
+
+    // 修改文件后勾选，通过侧栏“锁定”锁定已修改文件（带锁但仍保留改动状态）。
+    fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
+    h.click(Role::Button, "刷新");
+    pump_until(&mut h, "refresh modified", |app| {
+        app.change_list().len() == 1
+            && app.change_list().items()[0].status == svnwb_core::status::ItemStatus::Modified
+    });
+    let modified_row = row_names(&h)[0].clone();
+    click_row_checkbox(&mut h, &modified_row);
+    assert_eq!(h.app.change_list().checked_count(), 1);
+    h.click(Role::Button, "锁定");
+    wait_until(&mut h, "lock checked dialog", |app| {
+        app.workflow_dialog_open() == Some("lock")
+    });
+    assert!(h.find(Role::Label, "a.txt").is_some());
+    h.click_at(h.get(Role::TextInput, "锁定说明").center());
+    h.type_text("修改中");
+    h.frame();
+    h.click(Role::Button, "确认锁定");
+    pump_until(&mut h, "lock modified file", |app| {
+        app.toast_text() == Some("已锁定 1 个文件")
+            && app.status_text().contains("1 项本地改动")
+            && app.status_text().contains("1 项已锁定")
+            && !app.hub_busy()
+    });
+    let row = h.get(Role::ListItem, modified_row.as_str());
+    let desc = row.node.description().unwrap_or_default();
+    assert!(
+        desc.contains("已锁定") && desc.contains("修改中"),
+        "{desc:?}"
+    );
+
+    // 勾选已锁定的修改文件，通过侧栏“解锁”恢复未锁定状态。
+    click_row_checkbox(&mut h, &modified_row);
+    h.click(Role::Button, "解锁");
+    wait_until(&mut h, "unlock checked dialog", |app| {
+        app.workflow_dialog_open() == Some("unlock")
+    });
+    assert!(h.find(Role::Label, "a.txt").is_some());
+    h.click(Role::Button, "确认解锁");
+    pump_until(&mut h, "unlock modified file", |app| {
+        app.toast_text() == Some("已解锁 1 个文件")
+            && app.change_list().len() == 1
+            && !app.change_list().items()[0].is_locked()
+            && app.status_text().contains("1 项本地改动")
+            && !app.status_text().contains("已锁定")
+    });
+
+    // 锁定不存在的路径：任务失败提示与运行日志都要记录原因。
+    h.click(Role::Button, "锁定");
+    wait_until(&mut h, "manual lock dialog", |app| {
+        app.workflow_dialog_open() == Some("lock")
+    });
+    h.click_at(h.get(Role::TextInput, "文件路径").center());
+    h.type_text("missing.txt");
+    h.frame();
+    h.click(Role::Button, "确认锁定");
+    wait_until(&mut h, "lock failure", |app| {
+        app.status_text().contains("任务失败") && !app.hub_busy()
+    });
+    assert!(
+        h.app.toast_text().is_some_and(|t| t != "已解锁 1 个文件"),
+        "toast={:?}",
+        h.app.toast_text()
+    );
+    assert!(h.app.log_text().contains("错误:"), "{}", h.app.log_text());
+}

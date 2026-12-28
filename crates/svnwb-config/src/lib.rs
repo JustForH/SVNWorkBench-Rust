@@ -78,10 +78,7 @@ pub fn normalize_recent_wc_paths(values: &[String], limit: usize) -> Vec<String>
 /// 把最近使用的工作副本路径放到最前并截断。
 pub fn push_recent_wc_path(values: &[String], path: &str, limit: usize) -> Vec<String> {
     let current = normalize_recent_wc_paths(values, limit);
-    let mut normalized = path.trim().to_owned();
-    while normalized.len() > 1 && normalized.ends_with('/') {
-        normalized.pop();
-    }
+    let normalized = normalize_wc_path(path);
     if normalized.is_empty() {
         return current;
     }
@@ -89,6 +86,118 @@ pub fn push_recent_wc_path(values: &[String], path: &str, limit: usize) -> Vec<S
     next.push(normalized);
     next.extend(current);
     normalize_recent_wc_paths(&next, limit)
+}
+
+/// 规范化单条工作副本路径：去空白与末尾斜杠。
+pub fn normalize_wc_path(raw: &str) -> String {
+    let mut path = raw.trim();
+    while path.len() > 1 && path.ends_with('/') {
+        path = &path[..path.len() - 1];
+    }
+    path.to_owned()
+}
+
+/// 规范化工作副本别名：去空白并把控制字符替换为空格；空字符串表示未设置别名。
+pub fn normalize_wc_alias(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// 工作副本列表条目：路径与别名成对保存，并带置顶标记。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WcEntry {
+    pub path: String,
+    pub alias: String,
+    pub pinned: bool,
+}
+
+impl WcEntry {
+    /// 界面显示名称：有别名用别名，否则用路径末级文件夹名。
+    pub fn display_name(&self) -> String {
+        if !self.alias.is_empty() {
+            return self.alias.clone();
+        }
+        let path = Path::new(self.path.as_str());
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.path.clone())
+    }
+}
+
+/// 规范化工作副本条目：路径去空/尾斜杠、别名去空白、按路径去重（合并别名与置顶标记），
+/// 置顶项稳定排在前面，非置顶项最多保留 `limit` 条。
+pub fn normalize_wc_entries(values: &[WcEntry], limit: usize) -> Vec<WcEntry> {
+    let mut merged: Vec<WcEntry> = Vec::new();
+    for raw in values {
+        let path = normalize_wc_path(&raw.path);
+        if path.is_empty() {
+            continue;
+        }
+        let alias = normalize_wc_alias(&raw.alias);
+        if let Some(existing) = merged.iter_mut().find(|entry| entry.path == path) {
+            if existing.alias.is_empty() && !alias.is_empty() {
+                existing.alias = alias;
+            }
+            existing.pinned |= raw.pinned;
+        } else {
+            merged.push(WcEntry {
+                path,
+                alias,
+                pinned: raw.pinned,
+            });
+        }
+    }
+    // 稳定排序：置顶项保持原有相对顺序排在前面，最近项保持最新在前。
+    merged.sort_by_key(|entry| !entry.pinned);
+    let mut out = Vec::with_capacity(merged.len());
+    let mut unpinned = 0usize;
+    for entry in merged {
+        if entry.pinned {
+            out.push(entry);
+        } else if limit == 0 || unpinned < limit {
+            unpinned += 1;
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// 把一条路径放到最近列表最前，保留已有别名与置顶标记；置顶项不会被最近上限挤掉。
+pub fn push_recent_wc_entry(values: &[WcEntry], path: &str, limit: usize) -> Vec<WcEntry> {
+    let normalized_path = normalize_wc_path(path);
+    let mut entries = normalize_wc_entries(values, limit);
+    if normalized_path.is_empty() {
+        return entries;
+    }
+    if let Some(index) = entries
+        .iter()
+        .position(|entry| entry.path == normalized_path)
+    {
+        if entries[index].pinned {
+            // 置顶项保持在置顶区（不因为最近使用被取消置顶）。
+            return entries;
+        }
+        let mut entry = entries.remove(index);
+        entry.alias = normalize_wc_alias(&entry.alias);
+        let pinned_count = entries.iter().take_while(|item| item.pinned).count();
+        entries.insert(pinned_count, entry);
+        return normalize_wc_entries(&entries, limit);
+    }
+    let pinned_count = entries.iter().take_while(|item| item.pinned).count();
+    entries.insert(
+        pinned_count,
+        WcEntry {
+            path: normalized_path,
+            alias: String::new(),
+            pinned: false,
+        },
+    );
+    normalize_wc_entries(&entries, limit)
 }
 
 /// 配置错误（仅 I/O）。
@@ -120,6 +229,8 @@ pub struct Settings {
     pub theme: String,
     pub recent_repo_urls: Vec<String>,
     pub recent_wc_paths: Vec<String>,
+    /// 工作副本条目（路径 + 别名 + 置顶），与 `recent_wc_paths` 保持同步。
+    pub wc_entries: Vec<WcEntry>,
     pub commit_message_history: Vec<String>,
     pub migrated: bool,
 }
@@ -134,6 +245,7 @@ impl Default for Settings {
             theme: THEME_DEFAULT.to_owned(),
             recent_repo_urls: Vec::new(),
             recent_wc_paths: Vec::new(),
+            wc_entries: Vec::new(),
             commit_message_history: Vec::new(),
             migrated: false,
         }
@@ -159,7 +271,37 @@ impl Settings {
         self.excludes = clean_excludes(&self.excludes);
         self.theme = normalize_theme_setting(&self.theme);
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
-        self.recent_wc_paths = normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT);
+        // 旧配置只保存 recent_wc_paths：平滑迁移为条目，不丢历史记录。
+        let mut entries = self.wc_entries.clone();
+        if entries.is_empty() {
+            entries = normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT)
+                .into_iter()
+                .map(|path| WcEntry {
+                    path,
+                    alias: String::new(),
+                    pinned: false,
+                })
+                .collect();
+        } else {
+            for path in normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT) {
+                if !entries
+                    .iter()
+                    .any(|entry| normalize_wc_path(&entry.path) == path)
+                {
+                    entries.push(WcEntry {
+                        path,
+                        alias: String::new(),
+                        pinned: false,
+                    });
+                }
+            }
+        }
+        self.wc_entries = normalize_wc_entries(&entries, RECENT_WC_LIMIT);
+        self.recent_wc_paths = self
+            .wc_entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
         self.commit_message_history =
             normalize_commit_message_history(&self.commit_message_history, COMMIT_HISTORY_LIMIT);
     }
@@ -225,6 +367,29 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
         settings.recent_wc_paths = items
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(items) = value.get("wc_entries").and_then(|v| v.as_array()) {
+        settings.wc_entries = items
+            .iter()
+            .filter_map(|item| {
+                let path = item.get("path").and_then(|v| v.as_str())?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+                Some(WcEntry {
+                    path: path.to_owned(),
+                    alias: item
+                        .get("alias")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    pinned: item
+                        .get("pinned")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                })
+            })
             .collect();
     }
     if let Some(items) = value
@@ -337,6 +502,13 @@ impl ConfigStore {
                     COMMIT_HISTORY_LIMIT,
                 );
             }
+            if self.settings.wc_entries.is_empty() && self.settings.recent_wc_paths.is_empty() {
+                if !data.wc_entries.is_empty() {
+                    self.settings.wc_entries = data.wc_entries;
+                } else if !data.recent_wc_paths.is_empty() {
+                    self.settings.recent_wc_paths = data.recent_wc_paths;
+                }
+            }
         }
         self.settings.migrated = true;
         self.save()
@@ -409,23 +581,94 @@ impl ConfigStore {
         self.save()
     }
 
-    /// 设置最近使用的工作副本路径并落盘。
+    /// 设置工作副本条目（路径 + 别名 + 置顶）并落盘，同时同步旧字段 `recent_wc_paths`。
+    pub fn set_wc_entries(&mut self, entries: &[WcEntry]) -> Result<(), ConfigError> {
+        self.settings.wc_entries = normalize_wc_entries(entries, RECENT_WC_LIMIT);
+        self.settings.recent_wc_paths = self
+            .settings
+            .wc_entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.save()
+    }
+
+    /// 设置最近使用的工作副本路径并落盘（保留同路径已设置的别名与置顶标记）。
     pub fn set_recent_wc_paths(&mut self, paths: &[String]) -> Result<(), ConfigError> {
-        self.settings.recent_wc_paths = normalize_recent_wc_paths(paths, RECENT_WC_LIMIT);
-        self.save()
+        let paths = normalize_recent_wc_paths(paths, RECENT_WC_LIMIT);
+        let existing = self.settings.wc_entries.clone();
+        let entries: Vec<WcEntry> = paths
+            .iter()
+            .map(|path| {
+                existing
+                    .iter()
+                    .find(|entry| entry.path == *path)
+                    .cloned()
+                    .unwrap_or_else(|| WcEntry {
+                        path: path.clone(),
+                        alias: String::new(),
+                        pinned: false,
+                    })
+            })
+            .collect();
+        self.set_wc_entries(&entries)
     }
 
-    /// 把一次成功切换的工作副本路径放到最近列表最前并落盘。
+    /// 把一次成功切换的工作副本路径放到最近列表最前并落盘（置顶项保留在前）。
     pub fn push_recent_wc_path(&mut self, path: &str) -> Result<(), ConfigError> {
-        self.settings.recent_wc_paths =
-            push_recent_wc_path(&self.settings.recent_wc_paths, path, RECENT_WC_LIMIT);
-        self.save()
+        let entries = push_recent_wc_entry(&self.settings.wc_entries, path, RECENT_WC_LIMIT);
+        self.set_wc_entries(&entries)
     }
 
-    /// 清空最近使用的工作副本路径并落盘。
+    /// 清空最近使用的工作副本路径并落盘（保留置顶项）。
     pub fn clear_recent_wc_paths(&mut self) -> Result<(), ConfigError> {
-        self.settings.recent_wc_paths.clear();
-        self.save()
+        let pinned: Vec<WcEntry> = self
+            .settings
+            .wc_entries
+            .iter()
+            .filter(|entry| entry.pinned)
+            .cloned()
+            .collect();
+        self.set_wc_entries(&pinned)
+    }
+
+    /// 修改工作副本别名并落盘（空别名表示恢复显示文件夹名）。
+    pub fn set_wc_alias(&mut self, path: &str, alias: &str) -> Result<(), ConfigError> {
+        let path = normalize_wc_path(path);
+        let mut entries = self.settings.wc_entries.clone();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+            entry.alias = normalize_wc_alias(alias);
+        } else if !path.is_empty() {
+            entries.push(WcEntry {
+                path,
+                alias: normalize_wc_alias(alias),
+                pinned: false,
+            });
+        }
+        self.set_wc_entries(&entries)
+    }
+
+    /// 置顶或取消置顶工作副本并落盘。
+    pub fn set_wc_pinned(&mut self, path: &str, pinned: bool) -> Result<(), ConfigError> {
+        let path = normalize_wc_path(path);
+        let mut entries = self.settings.wc_entries.clone();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+            entry.pinned = pinned;
+        }
+        self.set_wc_entries(&entries)
+    }
+
+    /// 从工作副本列表移除一项并落盘。
+    pub fn remove_wc_entry(&mut self, path: &str) -> Result<(), ConfigError> {
+        let path = normalize_wc_path(path);
+        let entries: Vec<WcEntry> = self
+            .settings
+            .wc_entries
+            .iter()
+            .filter(|entry| entry.path != path)
+            .cloned()
+            .collect();
+        self.set_wc_entries(&entries)
     }
 
     /// 设置提交说明历史（去重、最新在前、最多 20 条）并落盘。
@@ -566,6 +809,7 @@ mod tests {
             theme: "   ".into(),
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
             recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
+            wc_entries: Vec::new(),
             commit_message_history: vec![
                 "  新说明  ".into(),
                 "".into(),
@@ -807,5 +1051,107 @@ mod tests {
         let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
         assert!(loaded.settings().commit_message_history.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_recent_wc_paths_config_migrates_to_entries_without_data_loss() {
+        let dir = temp_dir("wc-migrate");
+        let legacy = dir.join("legacy.json");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"recent_wc_paths":["/tmp/a/","/tmp/b","/tmp/a"],"migrated":true}"#,
+        )
+        .unwrap();
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(store.settings().recent_wc_paths, vec!["/tmp/a", "/tmp/b"]);
+        let entries = &store.settings().wc_entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "/tmp/a");
+        assert_eq!(entries[0].alias, "");
+        assert!(!entries[0].pinned);
+        assert_eq!(entries[1].path, "/tmp/b");
+
+        // 设置别名并置顶后重启保留，且 JSON 里路径与别名成对保存。
+        store.set_wc_alias("/tmp/b", " 主项目-trunk ").unwrap();
+        store.set_wc_pinned("/tmp/b", true).unwrap();
+        let raw = fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+        assert!(raw.contains("\"path\": \"/tmp/b\""), "{raw}");
+        assert!(raw.contains("\"alias\": \"主项目-trunk\""), "{raw}");
+        assert!(raw.contains("\"pinned\": true"), "{raw}");
+
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        let entries = &loaded.settings().wc_entries;
+        assert_eq!(entries[0].path, "/tmp/b");
+        assert_eq!(entries[0].alias, "主项目-trunk");
+        assert!(entries[0].pinned);
+        assert_eq!(entries[1].path, "/tmp/a");
+        assert_eq!(loaded.settings().recent_wc_paths, vec!["/tmp/b", "/tmp/a"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_wc_entry_survives_recent_truncation_and_clear_preserves_metadata() {
+        let dir = temp_dir("wc-pin");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        store.push_recent_wc_path("/tmp/pinned").unwrap();
+        store.set_wc_alias("/tmp/pinned", "测试环境").unwrap();
+        store.set_wc_pinned("/tmp/pinned", true).unwrap();
+        for i in 0..12 {
+            store
+                .push_recent_wc_path(&format!("/tmp/recent{i}"))
+                .unwrap();
+        }
+        let entries = &store.settings().wc_entries;
+        assert_eq!(entries[0].path, "/tmp/pinned");
+        assert_eq!(entries[0].alias, "测试环境");
+        assert!(entries[0].pinned);
+        assert_eq!(entries.iter().filter(|entry| !entry.pinned).count(), 10);
+        assert_eq!(entries.len(), 11);
+        assert_eq!(store.settings().recent_wc_paths[0], "/tmp/pinned");
+
+        // 更新最近条目不会挤掉置顶项，也不会丢失别名。
+        store.clear_recent_wc_paths().unwrap();
+        assert_eq!(store.settings().wc_entries.len(), 1);
+        assert_eq!(store.settings().wc_entries[0].path, "/tmp/pinned");
+        assert_eq!(store.settings().wc_entries[0].alias, "测试环境");
+        assert_eq!(store.settings().recent_wc_paths, vec!["/tmp/pinned"]);
+
+        store.remove_wc_entry("/tmp/pinned").unwrap();
+        assert!(store.settings().wc_entries.is_empty());
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert!(loaded.settings().wc_entries.is_empty());
+        assert!(loaded.settings().recent_wc_paths.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wc_entry_alias_can_be_cleared_to_restore_folder_name() {
+        let mut entry = WcEntry {
+            path: "/home/u/main-trunk/".into(),
+            alias: "主项目-trunk".into(),
+            pinned: false,
+        };
+        assert_eq!(entry.display_name(), "主项目-trunk");
+        entry.alias.clear();
+        assert_eq!(entry.display_name(), "main-trunk");
+        let normalized = normalize_wc_entries(
+            &[
+                WcEntry {
+                    path: "/a/".into(),
+                    alias: "一".into(),
+                    pinned: false,
+                },
+                WcEntry {
+                    path: "/a".into(),
+                    alias: "新".into(),
+                    pinned: true,
+                },
+            ],
+            RECENT_WC_LIMIT,
+        );
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].alias, "一");
+        assert!(normalized[0].pinned);
     }
 }

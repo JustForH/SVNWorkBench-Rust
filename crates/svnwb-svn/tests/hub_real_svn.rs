@@ -938,3 +938,88 @@ fn resolve_conflict_with_theirs_full_marks_clean() {
         "{items:?}"
     );
 }
+
+#[test]
+fn lock_and_unlock_files_with_metadata_and_clean_locked_status() {
+    let Some(mut fx) = setup_fixture("lock") else {
+        return;
+    };
+    fs::write(fx.wc.join("a.txt"), "a\n").unwrap();
+    fs::write(fx.wc.join("b.txt"), "b\n").unwrap();
+    run_svn(&fx.wc, &["add", "a.txt", "b.txt"]);
+    run_svn(&fx.wc, &["commit", "-m", "init"]);
+
+    // a.txt 本地修改，b.txt 保持干净。
+    fs::write(fx.wc.join("a.txt"), "a\nchanged\n").unwrap();
+
+    let (result, log) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Lock {
+            wc: fx.wc.clone(),
+            paths: vec!["a.txt".into(), "b.txt".into()],
+            message: "锁定说明".into(),
+            force: false,
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+    assert!(log.contains("锁定完成"), "{log}");
+    assert!(log.contains("lock"), "{log}");
+
+    // status：修改文件与干净但锁定的文件都带锁信息。
+    let (result, _) = expect_ok(&mut fx.hub, SvnOp::Status { wc: fx.wc.clone() });
+    let TaskResult::Status(items) = result else {
+        panic!("expected status");
+    };
+    let pairs: Vec<(&str, ItemStatus)> = items
+        .iter()
+        .map(|item| (item.path.as_str(), item.status))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("a.txt", ItemStatus::Modified),
+            ("b.txt", ItemStatus::Normal)
+        ]
+    );
+    for item in &items {
+        let lock = item.lock.as_ref().expect("应带锁信息");
+        assert!(!lock.token.is_empty(), "{item:?}");
+        assert!(!lock.owner.is_empty(), "{item:?}");
+        assert_eq!(lock.comment, "锁定说明");
+        assert!(!lock.created.is_empty(), "{item:?}");
+    }
+
+    // 未版本控制文件不能锁定。
+    fs::write(fx.wc.join("notes.txt"), "n\n").unwrap();
+    let (result, _, _) = run_task(
+        &mut fx.hub,
+        SvnOp::Lock {
+            wc: fx.wc.clone(),
+            paths: vec!["notes.txt".into()],
+            message: String::new(),
+            force: false,
+        },
+    );
+    assert!(result.is_err());
+    let _ = fs::remove_file(fx.wc.join("notes.txt"));
+
+    // 解锁：b.txt 从 status 消失，a.txt 仅剩本地修改。
+    let (result, log) = expect_ok(
+        &mut fx.hub,
+        SvnOp::Unlock {
+            wc: fx.wc.clone(),
+            paths: vec!["a.txt".into(), "b.txt".into()],
+            force: false,
+        },
+    );
+    assert_eq!(result, TaskResult::Completed);
+    assert!(log.contains("解锁完成"), "{log}");
+    let (result, _) = expect_ok(&mut fx.hub, SvnOp::Status { wc: fx.wc.clone() });
+    let TaskResult::Status(items) = result else {
+        panic!("expected status");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, "a.txt");
+    assert_eq!(items[0].status, ItemStatus::Modified);
+    assert!(!items[0].is_locked());
+}

@@ -431,14 +431,17 @@ fn changing_working_copy_refreshes_sidebar_topbar_and_open_repository_browser() 
             && app.browser_item_names() == vec![("b.txt".to_owned(), false)]
     });
 
-    // 左上角仓库/工作副本名、右上角摘要 pill 与仓库浏览输入框都应显示新工作副本信息
+    // 左上角仓库名、合并后的工作副本下拉框、右上角摘要 pill 与仓库浏览输入框都应显示新工作副本信息
     let labels: Vec<String> = h
         .all(Role::Label)
         .into_iter()
         .filter_map(|e| e.name().map(str::to_owned))
         .collect();
     assert!(labels.iter().any(|l| l == "repo2"), "{labels:?}");
-    assert!(labels.iter().any(|l| l == "wc2"), "{labels:?}");
+    assert!(
+        h.find(Role::Button, "wc2").is_some(),
+        "左上角工作副本下拉框应显示新工作副本名"
+    );
     assert!(
         !labels.iter().any(|l| l == "repo"),
         "不应残留旧仓库名: {labels:?}"
@@ -576,4 +579,197 @@ fn switching_to_non_svn_directory_clears_stale_change_list() {
             && !app.hub_busy()
     });
     assert!(h.find(Role::Label, "当前路径不是 SVN 工作副本").is_none());
+}
+
+#[test]
+fn working_copy_aliases_pinning_dropdown_and_restart() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping working-copy alias UI test: svn/svnadmin missing");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    assert!(
+        Command::new("svnadmin")
+            .args(["create", repo.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url = format!("file://{}", repo.display());
+    let wc1 = tmp.path().join("main-trunk");
+    let wc2 = tmp.path().join("test-env");
+    for target in [&wc1, &wc2] {
+        let out = Command::new("svn")
+            .args(["checkout", &url, target.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    fs::write(wc1.join("a.txt"), "base\n").unwrap();
+    run_svn(&wc1, &["add", "a.txt"]);
+    run_svn(&wc1, &["commit", "-m", "base"]);
+    run_svn(&wc2, &["update"]);
+    // 让 wc2 有一个本地改动，用于验证切换后状态列表自动刷新。
+    fs::write(wc2.join("a.txt"), "local change\n").unwrap();
+    let wc1_str = wc1.display().to_string();
+    let wc2_str = wc2.display().to_string();
+
+    let app = build_app(tmp.path(), &wc1, hub_for(tmp.path()));
+    let mut h = make_harness(app);
+    // 启动阶段立即给出友好提示，避免界面看起来像卡住。
+    assert!(h.app.wc_loading_notice().is_some());
+    assert!(
+        h.app
+            .toast_text()
+            .is_some_and(|text| text.contains("正在打开工作副本")),
+        "启动时应立即显示友好加载提示: {:?}",
+        h.app.toast_text()
+    );
+    pump_until(&mut h, "startup wc1", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    assert!(h.app.wc_loading_notice().is_none());
+    assert_eq!(h.app.toast_text(), Some("工作副本已就绪"));
+    // 未设置别名时下拉选择器显示文件夹名。
+    assert!(h.find(Role::Button, "main-trunk").is_some());
+
+    // 右键改别名并持久化。
+    h.secondary_click(Role::Button, "main-trunk");
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "修改别名").is_some());
+    h.click(Role::MenuItem, "修改别名");
+    wait_find(&mut h, Role::Dialog, "修改别名", "alias dialog");
+    replace_input(&mut h, "工作副本别名", "主项目-trunk");
+    h.click(Role::Button, "保存");
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::Button, "主项目-trunk").is_some());
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    let entry = saved
+        .settings()
+        .wc_entries
+        .iter()
+        .find(|entry| entry.path == wc1_str)
+        .expect("wc1 entry");
+    assert_eq!(entry.alias, "主项目-trunk");
+
+    // 通过工作副本设置切换到 wc2，状态列表刷新；再给 wc2 设置别名。
+    h.click(Role::Button, "工作副本设置");
+    wait_find(&mut h, Role::Dialog, "工作副本与仓库", "workspace dialog");
+    replace_input(&mut h, "工作副本", &wc2_str);
+    h.click(Role::Button, "保存并刷新");
+    pump_until(&mut h, "switch to wc2", |app| {
+        app.wc_path() == wc2_str
+            && app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+    assert!(h.find(Role::Button, "test-env").is_some());
+    h.secondary_click(Role::Button, "test-env");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "修改别名");
+    wait_find(&mut h, Role::Dialog, "修改别名", "alias dialog wc2");
+    replace_input(&mut h, "工作副本别名", "测试环境");
+    h.click(Role::Button, "保存");
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::Button, "测试环境").is_some());
+
+    // 通过下拉菜单的「管理工作副本」置顶非当前项 wc1：置顶项始终排在最前。
+    h.click(Role::Button, "测试环境");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "管理工作副本");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "管理「主项目-trunk」");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "置顶");
+    h.advance(Duration::from_millis(140));
+    assert_eq!(h.app.wc_entries()[0].path, wc1_str);
+    assert!(h.app.wc_entries()[0].pinned);
+    assert_eq!(h.app.wc_entries()[0].alias, "主项目-trunk");
+
+    // 下拉菜单中的条目按置顶顺序排列。
+    h.click(Role::Button, "测试环境");
+    h.advance(Duration::from_millis(140));
+    let pinned_rect = h.get(Role::MenuItem, "主项目-trunk").rect();
+    let second_rect = h.get(Role::MenuItem, "测试环境").rect();
+    assert!(
+        pinned_rect.y < second_rect.y,
+        "置顶项应排在下拉列表前面: {pinned_rect:?} vs {second_rect:?}"
+    );
+
+    // 通过下拉菜单点击「主项目-trunk」切换并刷新状态；切换时给出加载提示。
+    h.click(Role::MenuItem, "主项目-trunk");
+    assert!(
+        h.app
+            .toast_text()
+            .is_some_and(|text| text.contains("正在切换到"))
+            || h.app.wc_loading_notice().is_some(),
+        "切换工作副本时应立即给出加载提示"
+    );
+    pump_until(&mut h, "click switch to wc1", |app| {
+        app.wc_path() == wc1_str
+            && app.svn_url() == url
+            && app.change_list().is_empty()
+            && app.status_text().contains("工作副本干净")
+            && !app.hub_busy()
+    });
+    assert_eq!(h.app.toast_text(), Some("已切换到「主项目-trunk」"));
+
+    // 再从下拉菜单切回「测试环境」，置顶项仍排最前。
+    h.click(Role::Button, "主项目-trunk");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "测试环境");
+    pump_until(&mut h, "click switch to wc2", |app| {
+        app.wc_path() == wc2_str
+            && app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+            && !app.hub_busy()
+    });
+    assert_eq!(h.app.wc_entries()[0].path, wc1_str);
+    assert_eq!(h.app.recent_wc_paths()[0], wc1_str);
+
+    // Ctrl+1~9 快捷键已移除：按 Ctrl+1 不再切换工作副本。
+    h.shortcut(Shortcut::new('1').ctrl());
+    h.advance(Duration::from_millis(200));
+    assert_eq!(h.app.wc_path(), wc2_str);
+    assert!(!h.app.hub_busy());
+
+    // 重启后别名与置顶顺序保留。
+    let app = build_app(tmp.path(), &wc1, hub_for(tmp.path()));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "restart wc1", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    assert!(h.find(Role::Button, "主项目-trunk").is_some());
+    assert_eq!(h.app.wc_entries()[0].path, wc1_str);
+    assert!(h.app.wc_entries()[0].pinned);
+    assert_eq!(h.app.wc_entries()[0].alias, "主项目-trunk");
+    h.click(Role::Button, "主项目-trunk");
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "主项目-trunk").is_some());
+    assert!(h.find(Role::MenuItem, "测试环境").is_some());
+
+    // 通过下拉菜单移除记录（仅移除记录，不改变当前工作副本）。
+    h.click(Role::MenuItem, "管理工作副本");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "管理「测试环境」");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "移除");
+    h.advance(Duration::from_millis(140));
+    h.click(Role::Button, "主项目-trunk");
+    h.advance(Duration::from_millis(140));
+    assert!(h.find(Role::MenuItem, "测试环境").is_none());
+    assert_eq!(h.app.wc_path(), wc1_str);
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert!(
+        saved
+            .settings()
+            .wc_entries
+            .iter()
+            .all(|entry| entry.path != wc2_str)
+    );
+    assert_eq!(saved.settings().recent_wc_paths, vec![wc1_str]);
 }

@@ -183,6 +183,19 @@ pub enum SvnOp {
         url: String,
         rev: String,
     },
+    /// 锁定文件：`svn lock [-m <message>] [--force] -- <paths>`。
+    Lock {
+        wc: PathBuf,
+        paths: Vec<String>,
+        message: String,
+        force: bool,
+    },
+    /// 解锁文件：`svn unlock [--force] -- <paths>`。
+    Unlock {
+        wc: PathBuf,
+        paths: Vec<String>,
+        force: bool,
+    },
 }
 
 /// `svn log` 默认条数。
@@ -215,6 +228,8 @@ impl SvnOp {
             Self::Relocate { .. } => "relocate",
             Self::BranchTag { .. } => "branchtag",
             Self::ReverseMerge { .. } => "reversemerge",
+            Self::Lock { .. } => "lock",
+            Self::Unlock { .. } => "unlock",
         }
     }
 
@@ -242,6 +257,8 @@ impl SvnOp {
             Self::Relocate { .. } => "重定位工作副本",
             Self::BranchTag { .. } => "创建分支/标签",
             Self::ReverseMerge { .. } => "撤销版本改动",
+            Self::Lock { .. } => "锁定文件",
+            Self::Unlock { .. } => "解锁文件",
         }
     }
 
@@ -290,7 +307,9 @@ impl SvnOp {
             | Self::Resolve { wc, .. }
             | Self::Switch { wc, .. }
             | Self::Relocate { wc, .. }
-            | Self::ReverseMerge { wc, .. } => non_empty(from_path(wc)),
+            | Self::ReverseMerge { wc, .. }
+            | Self::Lock { wc, .. }
+            | Self::Unlock { wc, .. } => non_empty(from_path(wc)),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => non_empty(from_path(wc)),
                 LogSource::Url(url) => non_empty(from_url(url)),
@@ -461,6 +480,18 @@ impl SvnOp {
                     return Err("版本号必须是非负整数".to_owned());
                 }
             }
+            Self::Lock { wc, paths, .. } => {
+                check_wc(wc)?;
+                if paths.is_empty() {
+                    return Err("请先勾选要锁定的文件".to_owned());
+                }
+            }
+            Self::Unlock { wc, paths, .. } => {
+                check_wc(wc)?;
+                if paths.is_empty() {
+                    return Err("请先勾选要解锁的文件".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -512,6 +543,33 @@ impl SvnOp {
                 &format!("-{}", rev.trim()),
                 url.trim(),
             ]),
+            Self::Lock {
+                paths,
+                message,
+                force,
+                ..
+            } => {
+                let mut args = s(&["lock"]);
+                if *force {
+                    args.push("--force".to_owned());
+                }
+                if !message.trim().is_empty() {
+                    args.push("-m".to_owned());
+                    args.push(message.trim().to_owned());
+                }
+                args.push("--".to_owned());
+                args.extend(paths.iter().cloned());
+                args
+            }
+            Self::Unlock { paths, force, .. } => {
+                let mut args = s(&["unlock"]);
+                if *force {
+                    args.push("--force".to_owned());
+                }
+                args.push("--".to_owned());
+                args.extend(paths.iter().cloned());
+                args
+            }
             Self::Delete { paths, .. } => {
                 let mut args = s(&["delete", "--force"]);
                 args.extend(paths.iter().cloned());
@@ -585,7 +643,9 @@ impl SvnOp {
             | Self::Resolve { wc, .. }
             | Self::Switch { wc, .. }
             | Self::Relocate { wc, .. }
-            | Self::ReverseMerge { wc, .. } => Some(wc.as_path()),
+            | Self::ReverseMerge { wc, .. }
+            | Self::Lock { wc, .. }
+            | Self::Unlock { wc, .. } => Some(wc.as_path()),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => Some(wc.as_path()),
                 LogSource::Url(_) => None,
@@ -794,6 +854,79 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn lock_and_unlock_arguments_and_validation() {
+        let wc = temp_wc();
+        let lock = SvnOp::Lock {
+            wc: wc.clone(),
+            paths: vec!["a.txt".into(), "sub".into()],
+            message: "重构中".into(),
+            force: false,
+        };
+        assert_eq!(
+            lock.base_args(),
+            vec!["lock", "-m", "重构中", "--", "a.txt", "sub"]
+        );
+        assert_eq!(lock.cwd(), Some(wc.as_path()));
+        assert_eq!(lock.mode_key(), "lock");
+        assert_eq!(lock.mode_label(), "锁定文件");
+        assert!(lock.validate().is_ok());
+
+        let lock_force_no_message = SvnOp::Lock {
+            wc: wc.clone(),
+            paths: vec!["a.txt".into()],
+            message: "  ".into(),
+            force: true,
+        };
+        assert_eq!(
+            lock_force_no_message.base_args(),
+            vec!["lock", "--force", "--", "a.txt"]
+        );
+
+        let unlock = SvnOp::Unlock {
+            wc: wc.clone(),
+            paths: vec!["a.txt".into()],
+            force: false,
+        };
+        assert_eq!(unlock.base_args(), vec!["unlock", "--", "a.txt"]);
+        assert_eq!(unlock.cwd(), Some(wc.as_path()));
+        assert_eq!(unlock.mode_key(), "unlock");
+        assert_eq!(unlock.mode_label(), "解锁文件");
+        assert!(unlock.validate().is_ok());
+
+        let unlock_force = SvnOp::Unlock {
+            wc: wc.clone(),
+            paths: vec!["a.txt".into(), "b.txt".into()],
+            force: true,
+        };
+        assert_eq!(
+            unlock_force.base_args(),
+            vec!["unlock", "--force", "--", "a.txt", "b.txt"]
+        );
+
+        assert_eq!(
+            SvnOp::Lock {
+                wc: wc.clone(),
+                paths: vec![],
+                message: String::new(),
+                force: false,
+            }
+            .validate()
+            .unwrap_err(),
+            "请先勾选要锁定的文件"
+        );
+        assert_eq!(
+            SvnOp::Unlock {
+                wc,
+                paths: vec![],
+                force: false,
+            }
+            .validate()
+            .unwrap_err(),
+            "请先勾选要解锁的文件"
         );
     }
 

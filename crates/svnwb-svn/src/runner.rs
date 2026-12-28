@@ -1027,6 +1027,42 @@ impl Runner {
                 );
                 Ok(TaskResult::Completed)
             }
+            SvnOp::Lock {
+                wc,
+                paths,
+                message,
+                force,
+            } => {
+                self.log(
+                    LogKind::Phase,
+                    format!(
+                        "锁定文件: {} 项{}",
+                        paths.len(),
+                        if *force { "（强制抢占）" } else { "" }
+                    ),
+                );
+                if !message.trim().is_empty() {
+                    self.log(LogKind::Info, format!("锁定说明: {}", message.trim()));
+                }
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 锁定完成 ========");
+                Ok(TaskResult::Completed)
+            }
+            SvnOp::Unlock { wc, paths, force } => {
+                self.log(
+                    LogKind::Phase,
+                    format!(
+                        "解锁文件: {} 项{}",
+                        paths.len(),
+                        if *force { "（强制解除）" } else { "" }
+                    ),
+                );
+                let args = op.base_args();
+                self.run_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "======== 解锁完成 ========");
+                Ok(TaskResult::Completed)
+            }
             SvnOp::Export { url, dst, .. } => {
                 self.log(LogKind::Phase, "============ SVN 导出 ============");
                 self.log(LogKind::Info, format!("地址: {url}"));

@@ -1,5 +1,6 @@
 //! 重构后的界面：侧栏导航、图标、命令面板与工作流弹窗（无窗口 UI）。
 
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -7,6 +8,7 @@ use cpui::Color;
 use cpui_test::{Harness, Role, Setup};
 use svnwb_app::WorkbenchApp;
 use svnwb_app::theme_registry::ThemeRegistry;
+use svnwb_config::ConfigStore;
 
 fn preview_app(wc: Option<String>) -> WorkbenchApp {
     let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
@@ -323,4 +325,116 @@ fn quick_check_menu_bulk_and_by_status_actions() {
     h.click(Role::MenuItem, "反选");
     settle_ms(&mut h, 60);
     assert_eq!(h.app.change_list().checked_count(), total - before);
+}
+
+#[test]
+fn command_palette_opens_lock_and_unlock_dialogs() {
+    let mut h = harness(preview_app(None));
+    h.frame();
+
+    for (query, label, key, title, confirm) in [
+        ("锁定", "锁定所选文件…", "lock", "锁定文件", "确认锁定"),
+        ("解锁", "解锁所选文件…", "unlock", "解锁文件", "确认解锁"),
+    ] {
+        h.click(Role::Button, "命令面板");
+        settle_ms(&mut h, 160);
+        assert!(h.find(Role::Dialog, "命令面板").is_some());
+        h.click_at(h.get(Role::TextInput, "搜索命令").center());
+        h.type_text(query);
+        settle_ms(&mut h, 80);
+        let row = h.get(Role::Label, label).center();
+        h.click_at(row);
+        settle_ms(&mut h, 160);
+        assert_eq!(h.app.workflow_dialog_open(), Some(key));
+        assert!(h.find(Role::Dialog, title).is_some(), "缺少弹窗: {title}");
+        assert!(h.find(Role::Button, confirm).is_some());
+        h.click(Role::Button, "取消");
+        settle_ms(&mut h, 120);
+        assert_eq!(h.app.workflow_dialog_open(), None);
+    }
+}
+
+#[test]
+fn old_recent_wc_paths_config_migrates_into_sidebar_with_alias_management() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let legacy = tmp.path().join("legacy.json");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("_settings.json"),
+        r#"{"recent_wc_paths":["/tmp/wc-main","/tmp/wc-test"],"migrated":true}"#,
+    )
+    .unwrap();
+    let store = ConfigStore::load_from(&cfg, &legacy).unwrap();
+    assert_eq!(
+        store
+            .settings()
+            .wc_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/tmp/wc-main", "/tmp/wc-test"]
+    );
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store))
+        .with_preview_data();
+    let mut h = harness(app);
+    h.frame();
+    // 旧配置仅含 recent_wc_paths：侧栏下拉选择器显示当前（未设置），展开后按默认文件夹名显示两条记录。
+    assert_eq!(h.app.wc_entries().len(), 2);
+    assert!(h.find(Role::Button, "尚未设置工作副本").is_some());
+    h.click(Role::Button, "尚未设置工作副本");
+    settle_ms(&mut h, 140);
+    assert!(h.find(Role::MenuItem, "wc-main").is_some());
+    assert!(h.find(Role::MenuItem, "wc-test").is_some());
+
+    // 通过下拉菜单「管理工作副本」改别名并落盘，重启（重新加载配置）后保留路径、别名与顺序。
+    h.click(Role::MenuItem, "管理工作副本");
+    settle_ms(&mut h, 140);
+    h.click(Role::MenuItem, "管理「wc-test」");
+    settle_ms(&mut h, 140);
+    h.click(Role::MenuItem, "修改别名");
+    settle_ms(&mut h, 140);
+    let input = h.get(Role::TextInput, "工作副本别名").center();
+    h.click_at(input);
+    h.type_text("测试环境");
+    settle_ms(&mut h, 80);
+    h.click(Role::Button, "保存");
+    settle_ms(&mut h, 140);
+    h.click(Role::Button, "尚未设置工作副本");
+    settle_ms(&mut h, 140);
+    assert!(h.find(Role::MenuItem, "测试环境").is_some());
+
+    let saved = ConfigStore::load_from(&cfg, &legacy).unwrap();
+    let entries = &saved.settings().wc_entries;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].path, "/tmp/wc-main");
+    assert_eq!(entries[0].alias, "");
+    assert_eq!(entries[1].path, "/tmp/wc-test");
+    assert_eq!(entries[1].alias, "测试环境");
+    assert_eq!(
+        saved.settings().recent_wc_paths,
+        vec!["/tmp/wc-main", "/tmp/wc-test"]
+    );
+
+    // 置顶后重启：置顶项始终排最前。
+    h.click(Role::MenuItem, "管理工作副本");
+    settle_ms(&mut h, 140);
+    h.click(Role::MenuItem, "管理「测试环境」");
+    settle_ms(&mut h, 140);
+    h.click(Role::MenuItem, "置顶");
+    settle_ms(&mut h, 140);
+    let saved = ConfigStore::load_from(&cfg, &legacy).unwrap();
+    assert!(saved.settings().wc_entries[0].pinned);
+    assert_eq!(saved.settings().wc_entries[0].path, "/tmp/wc-test");
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(saved))
+        .with_preview_data();
+    let mut h = harness(app);
+    h.frame();
+    h.click(Role::Button, "尚未设置工作副本");
+    settle_ms(&mut h, 140);
+    let pinned_rect = h.get(Role::MenuItem, "测试环境").rect();
+    let other_rect = h.get(Role::MenuItem, "wc-main").rect();
+    assert!(pinned_rect.y < other_rect.y);
 }

@@ -4,7 +4,7 @@ use std::fmt;
 
 use roxmltree::{Document, Node, ParsingOptions};
 
-use crate::status::{ChangeEntry, ItemStatus};
+use crate::status::{ChangeEntry, ItemStatus, LockInfo};
 use crate::urlutil::decode_svn_url;
 
 /// XML 解析失败（仅用于调用方需要报错的 `status` / `list`；`log` / `info` 按原版返回空）。
@@ -102,15 +102,28 @@ pub fn parse_status_xml(text: &str) -> Result<Vec<ChangeEntry>, ParseError> {
             continue;
         };
         let revision = wc.attribute("revision").unwrap_or("");
+        let status = ItemStatus::from_svn(wc.attribute("item").unwrap_or("none"));
+        let lock = child(wc, "lock").map(|lock| LockInfo {
+            token: child_text(lock, "token"),
+            owner: child_text(lock, "owner"),
+            comment: child_text(lock, "comment"),
+            created: child_text(lock, "created"),
+        });
+        // 未锁定的 normal/none 条目（例如 svn status -v 的干净文件）不进入改动列表；
+        // 干净但已锁定的文件会以 normal + <lock> 出现，需要保留以便展示和解锁。
+        if matches!(status, ItemStatus::Normal | ItemStatus::None) && lock.is_none() {
+            continue;
+        }
         items.push(ChangeEntry {
             path: entry.attribute("path").unwrap_or("").to_owned(),
-            status: ItemStatus::from_svn(wc.attribute("item").unwrap_or("none")),
+            status,
             // 未版本控制/忽略条目 svn 给 revision="-1"；界面统一显示为 "-"。
             revision: if revision == "-1" {
                 String::new()
             } else {
                 revision.to_owned()
             },
+            lock,
         });
     }
     items.sort_by(|a, b| {
@@ -519,6 +532,55 @@ mod tests {
         assert!(parse_status_xml("").unwrap().is_empty());
         let err = parse_status_xml("<status><entry>").unwrap_err();
         assert!(err.0.contains("svn status 输出解析失败"));
+    }
+
+    #[test]
+    fn status_xml_parses_locks_and_keeps_locked_clean_entries() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<status>
+  <target path=".">
+    <entry path="/repo/a.txt">
+      <wc-status item="modified" props="none" revision="7">
+        <lock>
+          <token>opaquelocktoken:aaa</token>
+          <owner> alice </owner>
+          <comment>正在重构</comment>
+          <created>2026-12-28T01:02:03Z</created>
+        </lock>
+      </wc-status>
+    </entry>
+    <entry path="/repo/clean-locked.txt">
+      <wc-status item="normal" props="none" revision="7">
+        <lock>
+          <token>opaquelocktoken:bbb</token>
+          <owner>bob</owner>
+          <comment></comment>
+          <created>2026-12-28T01:02:03Z</created>
+        </lock>
+      </wc-status>
+    </entry>
+    <entry path="/repo/clean.txt">
+      <wc-status item="normal" props="none" revision="7"></wc-status>
+    </entry>
+  </target>
+</status>"#;
+        let items = parse_status_xml(xml).unwrap();
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["/repo/a.txt", "/repo/clean-locked.txt"]);
+        let a = &items[0];
+        assert_eq!(a.status, ItemStatus::Modified);
+        let a_lock = a.lock.as_ref().expect("a.txt 应带锁信息");
+        assert_eq!(a_lock.token, "opaquelocktoken:aaa");
+        assert_eq!(a_lock.owner, "alice");
+        assert_eq!(a_lock.comment, "正在重构");
+        assert_eq!(a_lock.created, "2026-12-28T01:02:03Z");
+
+        let clean = &items[1];
+        assert_eq!(clean.status, ItemStatus::Normal);
+        assert_eq!(clean.revision, "7");
+        assert!(clean.is_locked());
+        assert_eq!(clean.lock.as_ref().unwrap().owner, "bob");
+        assert!(clean.lock.as_ref().unwrap().comment.is_empty());
     }
 
     #[test]

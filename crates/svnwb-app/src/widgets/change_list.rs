@@ -5,7 +5,7 @@
 
 use crate::icons::status_icon;
 use cpui::accesskit::Role;
-use cpui::{Font, FontWeight, Rect, Response, Sizing, Ui};
+use cpui::{Font, FontWeight, IconName, Rect, Response, Sizing, Ui};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::status::{ChangeEntry, status_visual};
 use svnwb_core::theme::{Palette, Rgb};
@@ -140,6 +140,14 @@ fn draw_row(
         .split_once(' ')
         .map_or(entry.status.label(), |(_, label)| label);
     p.text(status_font, (STATUS_X + 23.0, TEXT_Y), short, fg);
+    if entry.is_locked() {
+        let lock_color = cpui::Color::hex(palette.warning.hex_u32());
+        p.icon(
+            IconName::Lock,
+            Rect::new(STATUS_X + STATUS_WIDTH - 20.0, (h - 15.0) / 2.0, 15.0, 15.0),
+            lock_color,
+        );
+    }
 
     p.text(
         rev_font,
@@ -197,6 +205,12 @@ pub fn show(
             let entry = &items[row];
             let selected = selection.contains(&row);
             let is_checked = checked.contains(&row);
+            let description = match (is_checked, entry.lock_summary()) {
+                (true, Some(lock)) => format!("已勾选 · {lock}"),
+                (false, Some(lock)) => format!("未勾选 · {lock}"),
+                (true, None) => "已勾选".to_owned(),
+                (false, None) => "未勾选".to_owned(),
+            };
             let response = ui
                 .canvas(Sizing::FILL, ROW_HEIGHT)
                 .aria_role(Role::ListItem)
@@ -206,7 +220,7 @@ pub fn show(
                     entry.revision_label(),
                     entry.path
                 ))
-                .aria_description(if is_checked { "已勾选" } else { "未勾选" })
+                .aria_description(description)
                 .paint(|p| {
                     let hovered = p.response().hovered();
                     draw_row(p, palette, entry, selected, hovered, is_checked)

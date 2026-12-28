@@ -117,6 +117,23 @@ impl ItemStatus {
     }
 }
 
+/// 本地状态是否允许执行 `svn lock`（未版本控制/忽略/新增/删除/缺失等没有可锁定的仓库节点）。
+pub fn is_lockable_status(status: ItemStatus) -> bool {
+    matches!(
+        status,
+        ItemStatus::Normal | ItemStatus::Modified | ItemStatus::Conflicted
+    )
+}
+
+/// SVN 文件锁信息（来自 `svn status --xml` 的 `<wc-status><lock>`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockInfo {
+    pub token: String,
+    pub owner: String,
+    pub comment: String,
+    pub created: String,
+}
+
 /// 一条本地改动。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeEntry {
@@ -126,6 +143,8 @@ pub struct ChangeEntry {
     pub status: ItemStatus,
     /// 工作副本修订号（`-` 表示空）。
     pub revision: String,
+    /// 文件锁信息；未锁定时为 `None`。
+    pub lock: Option<LockInfo>,
 }
 
 impl ChangeEntry {
@@ -135,7 +154,32 @@ impl ChangeEntry {
             path: path.into(),
             status,
             revision: revision.into(),
+            lock: None,
         }
+    }
+
+    /// 设置锁信息（建造者风格，便于解析与测试）。
+    pub fn with_lock(mut self, lock: Option<LockInfo>) -> Self {
+        self.lock = lock;
+        self
+    }
+
+    /// 是否已锁定。
+    pub fn is_locked(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    /// 锁状态摘要（供界面 aria 描述/提示使用）。
+    pub fn lock_summary(&self) -> Option<String> {
+        let lock = self.lock.as_ref()?;
+        let owner = lock.owner.trim();
+        let comment = lock.comment.trim();
+        Some(match (owner.is_empty(), comment.is_empty()) {
+            (true, true) => "已锁定".to_owned(),
+            (false, true) => format!("已锁定 · {owner}"),
+            (true, false) => format!("已锁定 · {comment}"),
+            (false, false) => format!("已锁定 · {owner}：{comment}"),
+        })
     }
 
     /// 修订列显示文本（空修订显示 `-`）。
@@ -244,5 +288,52 @@ mod tests {
         assert_eq!(entry.revision_label(), "-");
         let entry = ChangeEntry::new("a", ItemStatus::Modified, "128");
         assert_eq!(entry.revision_label(), "128");
+    }
+
+    #[test]
+    fn lock_state_and_summary() {
+        let unlocked = ChangeEntry::new("a.txt", ItemStatus::Modified, "1");
+        assert!(!unlocked.is_locked());
+        assert_eq!(unlocked.lock_summary(), None);
+
+        let locked = unlocked.clone().with_lock(Some(LockInfo {
+            token: "opaquelocktoken:abc".into(),
+            owner: "alice".into(),
+            comment: "重构中".into(),
+            created: "2026-12-28T00:00:00Z".into(),
+        }));
+        assert!(locked.is_locked());
+        assert_eq!(
+            locked.lock_summary().as_deref(),
+            Some("已锁定 · alice：重构中")
+        );
+
+        let owner_only = unlocked.clone().with_lock(Some(LockInfo {
+            owner: "bob".into(),
+            ..LockInfo::default()
+        }));
+        assert_eq!(owner_only.lock_summary().as_deref(), Some("已锁定 · bob"));
+        let empty = unlocked.with_lock(Some(LockInfo::default()));
+        assert_eq!(empty.lock_summary().as_deref(), Some("已锁定"));
+    }
+
+    #[test]
+    fn lockable_statuses_require_versioned_working_node() {
+        assert!(is_lockable_status(ItemStatus::Normal));
+        assert!(is_lockable_status(ItemStatus::Modified));
+        assert!(is_lockable_status(ItemStatus::Conflicted));
+        for status in [
+            ItemStatus::Added,
+            ItemStatus::Deleted,
+            ItemStatus::Replaced,
+            ItemStatus::Missing,
+            ItemStatus::Unversioned,
+            ItemStatus::Ignored,
+            ItemStatus::External,
+            ItemStatus::None,
+            ItemStatus::Unknown,
+        ] {
+            assert!(!is_lockable_status(status), "{status:?}");
+        }
     }
 }
