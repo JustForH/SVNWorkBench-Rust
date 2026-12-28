@@ -4,6 +4,7 @@ pub mod collection;
 pub mod command;
 pub mod hub;
 pub mod local;
+pub mod process;
 pub mod runner;
 pub mod types;
 

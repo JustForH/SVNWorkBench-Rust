@@ -134,7 +134,14 @@ fn open_with_platform_default(path: &Path) -> Result<(), String> {
 /// 启动指定程序并等待结束；stderr 重定向到独立文件，避免目标程序继承管道。
 fn run_command(program: &OsStr, path: &Path) -> Result<(), String> {
     let (stderr_path, stderr_file) = create_stderr_capture()?;
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

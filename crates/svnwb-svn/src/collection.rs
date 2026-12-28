@@ -4,10 +4,12 @@
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use svnwb_core::auth::cached_credentials;
 use svnwb_core::xml::{RepoIndexEntry, parse_repo_index};
+
+use crate::process;
 
 /// 集合根读取错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +44,7 @@ fn curl_get(
     insecure: bool,
     creds: Option<(&str, &str)>,
 ) -> Result<(u16, Vec<u8>, String), CollectionError> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = process::command("curl");
     cmd.args([
         "-sS",
         "-L",

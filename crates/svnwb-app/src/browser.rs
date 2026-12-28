@@ -10,6 +10,7 @@ use svnwb_core::paths::subversion_auth_dir;
 use svnwb_core::urlutil::{join_url, looks_like_collection_error};
 use svnwb_core::xml::{ListEntry, file_suffix, parse_list_xml};
 use svnwb_svn::collection::fetch_collection_index;
+use svnwb_svn::process;
 
 /// 仓库浏览右侧列表可排序的列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,7 +351,7 @@ fn trust_flags(trust_cert: bool) -> Vec<String> {
     if !trust_cert {
         return Vec::new();
     }
-    let new_flag = Command::new("svn")
+    let new_flag = process::command("svn")
         .args(["help", "checkout"])
         .stdin(Stdio::null())
         .output()
@@ -368,7 +369,7 @@ fn trust_flags(trust_cert: bool) -> Vec<String> {
 }
 
 fn svn_base(url: &str, trust_cert: bool) -> Command {
-    let mut cmd = Command::new("svn");
+    let mut cmd = process::command("svn");
     cmd.arg("--non-interactive");
     for flag in trust_flags(trust_cert) {
         cmd.arg(flag);

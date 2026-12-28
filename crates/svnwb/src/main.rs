@@ -2,6 +2,10 @@
 //!
 //! 用法：`svnworkbench [工作副本目录]`；`--help`、`--version` 不需要图形环境。
 
+// Windows 下按 GUI 程序链接，避免双击启动时弹出控制台黑窗。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::ffi::OsString;
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -166,7 +170,31 @@ fn command_available(name: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    let path_ext = std::env::var("PATHEXT").ok();
+    let candidates = command_candidates(name, cfg!(windows), path_ext.as_deref());
+    std::env::split_paths(&paths).any(|dir| {
+        candidates
+            .iter()
+            .any(|candidate| dir.join(candidate).is_file())
+    })
+}
+
+/// 查找命令时需要考虑的文件名列表：Windows 按 `PATHEXT` 补全 `.EXE` 等后缀。
+fn command_candidates(name: &str, windows: bool, path_ext: Option<&str>) -> Vec<OsString> {
+    let mut candidates = vec![OsString::from(name)];
+    if !windows || std::path::Path::new(name).extension().is_some() {
+        return candidates;
+    }
+    let extensions = path_ext
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    for extension in extensions.split(';') {
+        let extension = extension.trim().trim_start_matches('.');
+        if !extension.is_empty() {
+            candidates.push(OsString::from(format!("{name}.{extension}")));
+        }
+    }
+    candidates
 }
 
 #[cfg(test)]
@@ -220,5 +248,30 @@ mod tests {
         assert!(message.contains("libxcb-xkb.so.1"));
         assert!(message.contains("sudo apt install"));
         assert!(!message.contains("panic"));
+    }
+
+    #[test]
+    fn windows_command_lookup_uses_pathext() {
+        let candidates = command_candidates("svn", true, Some(".COM;.EXE;.BAT;.CMD"));
+        assert_eq!(
+            candidates,
+            vec![
+                OsString::from("svn"),
+                OsString::from("svn.COM"),
+                OsString::from("svn.EXE"),
+                OsString::from("svn.BAT"),
+                OsString::from("svn.CMD"),
+            ]
+        );
+        let defaults = command_candidates("svn", true, None);
+        assert!(defaults.contains(&OsString::from("svn.EXE")));
+        assert_eq!(
+            command_candidates("svn.exe", true, Some(".EXE")),
+            vec![OsString::from("svn.exe")]
+        );
+        assert_eq!(
+            command_candidates("svn", false, Some(".EXE")),
+            vec![OsString::from("svn")]
+        );
     }
 }
