@@ -227,6 +227,9 @@ pub struct Settings {
     pub excludes: Vec<String>,
     pub trust_server_cert: bool,
     pub theme: String,
+    pub diff_window_width: i32,
+    pub diff_window_height: i32,
+    pub diff_window_position: Option<(i32, i32)>,
     pub recent_repo_urls: Vec<String>,
     pub recent_wc_paths: Vec<String>,
     /// 工作副本条目（路径 + 别名 + 置顶），与 `recent_wc_paths` 保持同步。
@@ -243,6 +246,9 @@ impl Default for Settings {
             excludes: Vec::new(),
             trust_server_cert: false,
             theme: THEME_DEFAULT.to_owned(),
+            diff_window_width: 1120,
+            diff_window_height: 640,
+            diff_window_position: None,
             recent_repo_urls: Vec::new(),
             recent_wc_paths: Vec::new(),
             wc_entries: Vec::new(),
@@ -270,6 +276,11 @@ impl Settings {
         self.dst = self.dst.trim().to_owned();
         self.excludes = clean_excludes(&self.excludes);
         self.theme = normalize_theme_setting(&self.theme);
+        self.diff_window_width = self.diff_window_width.clamp(640, 3840);
+        self.diff_window_height = self.diff_window_height.clamp(480, 2160);
+        if let Some((x, y)) = self.diff_window_position {
+            self.diff_window_position = Some((x.clamp(-32768, 32768), y.clamp(-32768, 32768)));
+        }
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
         // 旧配置只保存 recent_wc_paths：平滑迁移为条目，不丢历史记录。
         let mut entries = self.wc_entries.clone();
@@ -356,6 +367,23 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(v) = value.get("theme").and_then(|v| v.as_str()) {
         settings.theme = v.to_owned();
+    }
+    if let Some(v) = value.get("diff_window_width").and_then(|v| v.as_i64()) {
+        settings.diff_window_width = v.clamp(640, 3840) as i32;
+    }
+    if let Some(v) = value.get("diff_window_height").and_then(|v| v.as_i64()) {
+        settings.diff_window_height = v.clamp(480, 2160) as i32;
+    }
+    if let Some(items) = value.get("diff_window_position").and_then(|v| v.as_array())
+        && items.len() == 2
+    {
+        if let (Some(x), Some(y)) = (
+            items.first().and_then(|v| v.as_i64()),
+            items.get(1).and_then(|v| v.as_i64()),
+        ) {
+            settings.diff_window_position =
+                Some((x.clamp(-32768, 32768) as i32, y.clamp(-32768, 32768) as i32));
+        }
     }
     if let Some(items) = value.get("recent_repo_urls").and_then(|v| v.as_array()) {
         settings.recent_repo_urls = items
@@ -553,6 +581,19 @@ impl ConfigStore {
     /// 设置主题名并落盘。
     pub fn set_theme(&mut self, theme: &str) -> Result<(), ConfigError> {
         self.settings.theme = normalize_theme_setting(theme);
+        self.save()
+    }
+
+    /// 保存差异窗口的尺寸和位置。
+    pub fn set_diff_window_geometry(
+        &mut self,
+        width: i32,
+        height: i32,
+        position: Option<(i32, i32)>,
+    ) -> Result<(), ConfigError> {
+        self.settings.diff_window_width = width.clamp(640, 3840);
+        self.settings.diff_window_height = height.clamp(480, 2160);
+        self.settings.diff_window_position = position;
         self.save()
     }
 
@@ -780,6 +821,9 @@ mod tests {
                 "https://example.com/svn/other/".to_owned(),
             ])
             .unwrap();
+        store
+            .set_diff_window_geometry(1366, 768, Some((120, 80)))
+            .unwrap();
 
         let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
         let s = loaded.settings();
@@ -788,6 +832,9 @@ mod tests {
         assert_eq!(s.excludes, vec!["lib/Win"]);
         assert_eq!(s.theme, "夜航");
         assert!(s.trust_server_cert);
+        assert_eq!(s.diff_window_width, 1366);
+        assert_eq!(s.diff_window_height, 768);
+        assert_eq!(s.diff_window_position, Some((120, 80)));
         assert_eq!(
             s.recent_repo_urls,
             vec![
@@ -807,6 +854,9 @@ mod tests {
             excludes: vec![" a//b/ ".into(), "a/b".into()],
             trust_server_cert: false,
             theme: "   ".into(),
+            diff_window_width: 1120,
+            diff_window_height: 640,
+            diff_window_position: None,
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
             recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
             wc_entries: Vec::new(),
