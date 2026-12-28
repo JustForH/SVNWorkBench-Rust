@@ -4,16 +4,21 @@
 //! 仅为测试/嵌入保留 `preview_data` 模式（示例改动、不调用 svn）。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use cpui::{
     Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
     Locale, Options, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, accesskit::Role,
 };
-use svnwb_config::{ConfigStore, RECENT_WC_LIMIT, push_recent_wc_path};
+use svnwb_config::{
+    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, push_commit_message_history,
+    push_recent_wc_path,
+};
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
 use svnwb_core::diff_view::{DiffCell, DiffDocument, DiffRow, DiffRowKind};
@@ -39,6 +44,7 @@ use crate::browser::{
     BrowserSortColumn, BrowserSortState, Listing, browser_search_counter_label,
     filter_browser_items, sort_browser_items,
 };
+use crate::external;
 use crate::icons::{checkout_row_icon, file_icon, status_icon, theme_icon};
 
 use crate::sample::sample_changes;
@@ -80,6 +86,12 @@ enum LogKind {
 struct LogLine {
     text: String,
     kind: LogKind,
+}
+
+struct ExternalOpenResult {
+    display: String,
+    label: String,
+    result: Result<(), String>,
 }
 
 enum ThemeAction {
@@ -442,7 +454,9 @@ enum PendingKind {
     },
     Revert,
     Delete,
-    Commit,
+    Commit {
+        message: String,
+    },
     Download {
         dst: PathBuf,
         url: String,
@@ -691,7 +705,12 @@ pub struct WorkbenchApp {
     recent_wc_paths: Vec<String>,
     wc_probe_error: Option<String>,
     commit_message: String,
+    commit_message_history: Vec<String>,
     trust_cert: bool,
+    external_opener: OsString,
+    external_open_tx: Sender<ExternalOpenResult>,
+    external_open_rx: Receiver<ExternalOpenResult>,
+    external_open_pending: usize,
 
     changes: ChangeListState,
     last_list_response: Option<Response>,
@@ -840,6 +859,11 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().recent_wc_paths.clone())
             .unwrap_or_default();
+        let commit_message_history = config
+            .as_ref()
+            .map(|store| store.settings().commit_message_history.clone())
+            .unwrap_or_default();
+        let (external_open_tx, external_open_rx) = mpsc::channel();
 
         Self {
             started_at,
@@ -870,7 +894,12 @@ impl WorkbenchApp {
             recent_wc_paths,
             wc_probe_error: None,
             commit_message: String::new(),
+            commit_message_history,
             trust_cert,
+            external_opener: OsString::from(external::DEFAULT_OPENER),
+            external_open_tx,
+            external_open_rx,
+            external_open_pending: 0,
             changes: ChangeListState::new(),
             last_list_response: None,
             context_row: None,
@@ -937,6 +966,12 @@ impl WorkbenchApp {
     /// 覆盖 svn 凭据缓存目录（测试隔离真实的 ~/.subversion）。
     pub fn with_auth_dir(mut self, auth_dir: PathBuf) -> Self {
         self.auth_dir = auth_dir;
+        self
+    }
+
+    /// 覆盖系统默认打开程序（默认 `xdg-open`；测试可注入脚本）。
+    pub fn with_external_opener(mut self, program: impl Into<OsString>) -> Self {
+        self.external_opener = program.into();
         self
     }
 
@@ -1070,6 +1105,11 @@ impl WorkbenchApp {
     /// 最近使用的工作副本路径（最新在前）。
     pub fn recent_wc_paths(&self) -> &[String] {
         &self.recent_wc_paths
+    }
+
+    /// 最近成功提交的说明历史（最新在前、已去重）。
+    pub fn commit_message_history(&self) -> &[String] {
+        &self.commit_message_history
     }
 
     /// 后台任务是否正在运行。
@@ -1252,6 +1292,53 @@ impl WorkbenchApp {
             self.append_log(LogKind::Warn, format!("清除最近工作副本记录失败: {err}"));
         }
         self.status_text = "已清除最近工作副本记录".into();
+    }
+
+    fn record_commit_message(&mut self, message: &str) {
+        let next = push_commit_message_history(
+            &self.commit_message_history,
+            message,
+            COMMIT_HISTORY_LIMIT,
+        );
+        if next == self.commit_message_history {
+            return;
+        }
+        self.commit_message_history = next.clone();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_commit_message_history(&next)
+        {
+            self.append_log(LogKind::Warn, format!("保存提交说明历史失败: {err}"));
+        }
+    }
+
+    fn remove_commit_message_history_entry(&mut self, message: &str) {
+        let next: Vec<String> = self
+            .commit_message_history
+            .iter()
+            .filter(|entry| entry.as_str() != message)
+            .cloned()
+            .collect();
+        if next == self.commit_message_history {
+            return;
+        }
+        self.commit_message_history = next.clone();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_commit_message_history(&next)
+        {
+            self.append_log(LogKind::Warn, format!("保存提交说明历史失败: {err}"));
+        }
+    }
+
+    fn clear_commit_message_history(&mut self) {
+        if self.commit_message_history.is_empty() {
+            return;
+        }
+        self.commit_message_history.clear();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.clear_commit_message_history()
+        {
+            self.append_log(LogKind::Warn, format!("清除提交说明历史失败: {err}"));
+        }
     }
 
     /// 从最近工作副本列表快速切换：清空旧地址/改动列表后重新探测并刷新。
@@ -1668,7 +1755,14 @@ impl WorkbenchApp {
         };
         match action {
             ConfirmAction::Commit { paths, message } => {
-                let _ = self.start_op(SvnOp::Commit { wc, message, paths }, PendingKind::Commit);
+                let _ = self.start_op(
+                    SvnOp::Commit {
+                        wc,
+                        message: message.clone(),
+                        paths,
+                    },
+                    PendingKind::Commit { message },
+                );
             }
             ConfirmAction::Revert { plan } => {
                 let _ = self.start_op(
@@ -1819,9 +1913,10 @@ impl WorkbenchApp {
                 self.notify(NoticeKind::Ok, "已删除所选条目");
                 self.start_status(true);
             }
-            (Some(PendingKind::Commit), TaskResult::Committed { revision }) => {
+            (Some(PendingKind::Commit { message }), TaskResult::Committed { revision }) => {
                 match revision {
                     Some(rev) => {
+                        self.record_commit_message(&message);
                         self.notify(NoticeKind::Ok, format!("提交完成，新版本 r{rev}"));
                     }
                     None => self.notify(NoticeKind::Ok, "没有需要提交的改动"),
@@ -2996,6 +3091,88 @@ impl WorkbenchApp {
         self.open_diff_view(format!("{path}（新增文件）"), lines, stats);
     }
 
+    fn external_open_path_for_row(&self, row: usize) -> Option<PathBuf> {
+        let entry = self.changes.items().get(row)?;
+        let wc = self.current_wc()?;
+        external::change_file_path(&wc, &entry.path, entry.status)
+    }
+
+    /// 用系统默认程序打开改动列表某一行的本地文件。
+    fn open_change_row_external(&mut self, row: usize) {
+        let Some(entry) = self.changes.items().get(row).cloned() else {
+            return;
+        };
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先设置有效的工作副本路径");
+            return;
+        };
+        let Some(path) = external::change_file_path(&wc, &entry.path, entry.status) else {
+            if !external::is_openable_status(entry.status) {
+                self.notify(
+                    NoticeKind::Warn,
+                    format!("“{}”已缺失或删除，无法用默认程序打开", entry.path),
+                );
+            } else {
+                self.notify(
+                    NoticeKind::Warn,
+                    format!("本地文件不存在，无法用默认程序打开：{}", entry.path),
+                );
+            }
+            return;
+        };
+        self.launch_external_open(path, entry.path);
+    }
+
+    fn launch_external_open(&mut self, path: PathBuf, label: String) {
+        let program = self.external_opener.clone();
+        match external::spawn_opener(&program, &path) {
+            Ok(child) => {
+                let display = path.to_string_lossy().into_owned();
+                self.append_log(
+                    LogKind::Info,
+                    format!(
+                        "调用系统默认程序（{}）打开：{display}",
+                        program.to_string_lossy()
+                    ),
+                );
+                self.status_text = format!("正在用默认程序打开：{label}");
+                self.external_open_pending += 1;
+                let tx = self.external_open_tx.clone();
+                std::thread::spawn(move || {
+                    let result = external::wait_opener(&program, child);
+                    let _ = tx.send(ExternalOpenResult {
+                        display,
+                        label,
+                        result,
+                    });
+                });
+            }
+            Err(err) => {
+                self.status_text = format!("打开失败：{label}");
+                self.notify(NoticeKind::Error, format!("打开失败（{label}）：{err}"));
+            }
+        }
+    }
+
+    fn drain_external_open_results(&mut self) {
+        while let Ok(done) = self.external_open_rx.try_recv() {
+            self.external_open_pending = self.external_open_pending.saturating_sub(1);
+            match done.result {
+                Ok(()) => {
+                    self.status_text = format!("已用默认程序打开：{}", done.label);
+                    self.append_log(LogKind::Ok, format!("系统默认程序已打开：{}", done.display));
+                }
+                Err(err) => {
+                    self.status_text = format!("打开失败：{}", done.label);
+                    self.notify(
+                        NoticeKind::Error,
+                        format!("打开失败（{}）：{err}", done.label),
+                    );
+                }
+            }
+        }
+    }
+
     /// 改动列表某一行的对比入口：新增/未版本控制文件用本地内容合成差异，其余走 svn diff。
     fn start_workcopy_diff(&mut self, row: usize) {
         let Some(entry) = self.changes.items().get(row).cloned() else {
@@ -3861,11 +4038,69 @@ impl WorkbenchApp {
                     .text_size(13.0)
                     .text_color(color(palette.muted));
                 ui.row().w_fill().gap(10.0).items_center().children(|ui| {
-                    let _ = ui
+                    let input_resp = ui
                         .text_input(&mut self.commit_message)
                         .w_fill()
                         .aria_label("提交说明")
-                        .placeholder("描述本次提交（必填）…");
+                        .placeholder("描述本次提交（必填）…")
+                        .response();
+                    let history_btn = ui
+                        .button("历史")
+                        .icon(IconName::History)
+                        .outline()
+                        .small()
+                        .tooltip("最近提交说明")
+                        .response();
+                    let history_snapshot = self.commit_message_history.clone();
+                    let mut pick_history: Option<String> = None;
+                    let mut remove_history: Option<String> = None;
+                    let mut clear_history = false;
+                    let _ = ui
+                        .dropdown_menu(&history_btn)
+                        .align(Align::End)
+                        .children(|ui| {
+                            if history_snapshot.is_empty() {
+                                ui.menu_item("（暂无提交说明历史）").disabled(true);
+                            } else {
+                                for message in &history_snapshot {
+                                    ui.row().w_fill().items_center().gap(2.0).children(|ui| {
+                                        if ui.menu_item(message.as_str()).clicked() {
+                                            pick_history = Some(message.clone());
+                                        }
+                                        if ui
+                                            .button("删除")
+                                            .icon(IconName::Trash)
+                                            .ghost()
+                                            .small()
+                                            .icon_only()
+                                            .aria_label(format!("删除历史：{message}"))
+                                            .tooltip("删除此条")
+                                            .clicked()
+                                        {
+                                            remove_history = Some(message.clone());
+                                        }
+                                    });
+                                }
+                                ui.menu_separator();
+                                if ui.menu_item("清空历史记录").icon(IconName::Trash).clicked()
+                                {
+                                    clear_history = true;
+                                }
+                            }
+                        });
+                    if let Some(message) = pick_history.take() {
+                        self.commit_message = message;
+                        ui.focus(&input_resp);
+                        ui.request_repaint();
+                    }
+                    if let Some(message) = remove_history.take() {
+                        self.remove_commit_message_history_entry(&message);
+                        ui.request_repaint();
+                    }
+                    if clear_history {
+                        self.clear_commit_message_history();
+                        ui.request_repaint();
+                    }
                     let busy = !self.preview_data
                         && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
                     let can_commit = checked > 0
@@ -4192,14 +4427,20 @@ impl WorkbenchApp {
 
     /// 声明右键菜单；返回菜单是否仍在显示（下一帧继续声明，关闭后清空状态）。
     fn show_context_menu(&mut self, ui: &mut Ui<'_>, row: usize, response: &Response) -> bool {
-        let path = self
-            .changes
-            .items()
-            .get(row)
+        let entry = self.changes.items().get(row).cloned();
+        let path = entry
+            .as_ref()
             .map(|item| item.path.clone())
             .unwrap_or_default();
         let preview = self.preview_data;
-        ui.context_menu(response)
+        let can_open_external = match &entry {
+            Some(item) if preview => external::is_openable_status(item.status),
+            Some(_) => self.external_open_path_for_row(row).is_some(),
+            None => false,
+        };
+        let mut open_external = false;
+        let menu_open = ui
+            .context_menu(response)
             .children(|ui| {
                 if ui
                     .menu_item("对比改动")
@@ -4226,6 +4467,14 @@ impl WorkbenchApp {
                         self.view_log_for_path(Some(&path_opt));
                     }
                 }
+                if ui
+                    .menu_item("用默认程序打开")
+                    .icon(IconName::ExternalLink)
+                    .disabled(!can_open_external)
+                    .clicked()
+                {
+                    open_external = true;
+                }
                 ui.menu_separator();
                 if ui.menu_item("勾选所选条目").clicked() {
                     self.changes.set_selection_checked(true);
@@ -4247,7 +4496,18 @@ impl WorkbenchApp {
                     self.on_delete_clicked();
                 }
             })
-            .is_some()
+            .is_some();
+        if open_external {
+            if preview {
+                self.notify(
+                    NoticeKind::Info,
+                    format!("阶段 1 预览：用默认程序打开“{path}”（阶段 5 接入）"),
+                );
+            } else {
+                self.open_change_row_external(row);
+            }
+        }
+        menu_open
     }
 
     fn draw_commit_dialog(&mut self, ui: &mut Ui<'_>) {
@@ -4312,6 +4572,7 @@ impl WorkbenchApp {
             ui.close_dialog("commit_confirm");
             self.commit_dialog_open = false;
             if confirm {
+                self.record_commit_message(&message);
                 self.notify(
                     NoticeKind::Ok,
                     format!("演示：已确认提交 {count} 个条目（阶段 3 接入 svn commit）"),
@@ -8598,6 +8859,7 @@ impl App for WorkbenchApp {
         // 先收取后台任务与浏览事件（日志 / 认证证书请求 / 完成 / 目录 / 文件内容），再绘制本帧。
         self.drain_hub_events();
         self.drain_browser_events();
+        self.drain_external_open_results();
         self.handle_file_dialogs(ui);
         if let Some(action) = self.pending_theme.take() {
             self.commit_theme_action(ui, action);
@@ -8693,6 +8955,13 @@ impl App for WorkbenchApp {
                 || self.browser.is_busy())
         {
             // 后台任务运行期间每 50ms 唤醒一次界面收取事件（空闲时不重绘）。
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.external_open_pending > 0 {
+            // 等待 xdg-open 退出以确认是否真正打开成功。
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.external_open_pending > 0 {
             ui.request_repaint_after(Duration::from_millis(50));
         }
 

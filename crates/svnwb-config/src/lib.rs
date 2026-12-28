@@ -22,6 +22,39 @@ pub const SETTINGS_FILE: &str = "_settings.json";
 /// 最近使用的工作副本路径最多保留条数。
 pub const RECENT_WC_LIMIT: usize = 10;
 
+/// 最近提交说明最多保留条数。
+pub const COMMIT_HISTORY_LIMIT: usize = 20;
+
+/// 规范化提交说明历史：去空白、去重并保留最新在前的顺序与条数上限。
+pub fn normalize_commit_message_history(values: &[String], limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in values {
+        let message = raw.trim();
+        if message.is_empty() || !seen.insert(message.to_owned()) {
+            continue;
+        }
+        out.push(message.to_owned());
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// 把一条提交说明放到历史最前（去重后）并截断。
+pub fn push_commit_message_history(values: &[String], message: &str, limit: usize) -> Vec<String> {
+    let current = normalize_commit_message_history(values, limit);
+    let message = message.trim();
+    if message.is_empty() {
+        return current;
+    }
+    let mut next = Vec::with_capacity(current.len() + 1);
+    next.push(message.to_owned());
+    next.extend(current);
+    normalize_commit_message_history(&next, limit)
+}
+
 /// 规范化最近工作副本路径：去空、去尾部斜杠、去重并限制条数。
 pub fn normalize_recent_wc_paths(values: &[String], limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -87,6 +120,7 @@ pub struct Settings {
     pub theme: String,
     pub recent_repo_urls: Vec<String>,
     pub recent_wc_paths: Vec<String>,
+    pub commit_message_history: Vec<String>,
     pub migrated: bool,
 }
 
@@ -100,6 +134,7 @@ impl Default for Settings {
             theme: THEME_DEFAULT.to_owned(),
             recent_repo_urls: Vec::new(),
             recent_wc_paths: Vec::new(),
+            commit_message_history: Vec::new(),
             migrated: false,
         }
     }
@@ -125,6 +160,8 @@ impl Settings {
         self.theme = normalize_theme_setting(&self.theme);
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
         self.recent_wc_paths = normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT);
+        self.commit_message_history =
+            normalize_commit_message_history(&self.commit_message_history, COMMIT_HISTORY_LIMIT);
     }
 }
 
@@ -186,6 +223,15 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(items) = value.get("recent_wc_paths").and_then(|v| v.as_array()) {
         settings.recent_wc_paths = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(items) = value
+        .get("commit_message_history")
+        .and_then(|v| v.as_array())
+    {
+        settings.commit_message_history = items
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
@@ -285,6 +331,12 @@ impl ConfigStore {
             if data.trust_server_cert {
                 self.settings.trust_server_cert = true;
             }
+            if self.settings.commit_message_history.is_empty() {
+                self.settings.commit_message_history = normalize_commit_message_history(
+                    &data.commit_message_history,
+                    COMMIT_HISTORY_LIMIT,
+                );
+            }
         }
         self.settings.migrated = true;
         self.save()
@@ -375,6 +427,29 @@ impl ConfigStore {
         self.settings.recent_wc_paths.clear();
         self.save()
     }
+
+    /// 设置提交说明历史（去重、最新在前、最多 20 条）并落盘。
+    pub fn set_commit_message_history(&mut self, messages: &[String]) -> Result<(), ConfigError> {
+        self.settings.commit_message_history =
+            normalize_commit_message_history(messages, COMMIT_HISTORY_LIMIT);
+        self.save()
+    }
+
+    /// 把一次成功提交的说明放到历史最前并落盘。
+    pub fn push_commit_message_history(&mut self, message: &str) -> Result<(), ConfigError> {
+        self.settings.commit_message_history = push_commit_message_history(
+            &self.settings.commit_message_history,
+            message,
+            COMMIT_HISTORY_LIMIT,
+        );
+        self.save()
+    }
+
+    /// 清空提交说明历史并落盘。
+    pub fn clear_commit_message_history(&mut self) -> Result<(), ConfigError> {
+        self.settings.commit_message_history.clear();
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -423,6 +498,7 @@ mod tests {
         assert_eq!(settings.theme, "晴昼");
         assert!(settings.recent_repo_urls.is_empty());
         assert!(settings.recent_wc_paths.is_empty());
+        assert!(settings.commit_message_history.is_empty());
         assert!(!settings.migrated);
     }
 
@@ -490,6 +566,12 @@ mod tests {
             theme: "   ".into(),
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
             recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
+            commit_message_history: vec![
+                "  新说明  ".into(),
+                "".into(),
+                "旧说明".into(),
+                "新说明".into(),
+            ],
             migrated: true,
         };
         settings.normalize();
@@ -501,6 +583,7 @@ mod tests {
         assert_eq!(settings.recent_repo_urls[0], "https://x/0");
         assert_eq!(settings.recent_wc_paths.len(), 10);
         assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
+        assert_eq!(settings.commit_message_history, vec!["新说明", "旧说明"]);
     }
 
     #[test]
@@ -662,6 +745,67 @@ mod tests {
         assert_eq!(store.settings().recent_repo_urls.len(), 10);
         store.clear_recent_urls().unwrap();
         assert!(store.settings().recent_repo_urls.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_message_history_dedupes_newest_first_and_persists() {
+        let dir = temp_dir("commit-history");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        for i in 0..22 {
+            store
+                .push_commit_message_history(&format!("提交说明 {i}"))
+                .unwrap();
+        }
+        assert_eq!(
+            store.settings().commit_message_history.len(),
+            COMMIT_HISTORY_LIMIT
+        );
+        assert_eq!(store.settings().commit_message_history[0], "提交说明 21");
+
+        // 重复说明不重复入列，并移到最前。
+        store.push_commit_message_history("提交说明 16").unwrap();
+        store.push_commit_message_history("  ").unwrap();
+        let history = &store.settings().commit_message_history;
+        assert_eq!(history.len(), COMMIT_HISTORY_LIMIT);
+        assert_eq!(history[0], "提交说明 16");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|entry| entry.as_str() == "提交说明 16")
+                .count(),
+            1
+        );
+
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(loaded.settings().commit_message_history[0], "提交说明 16");
+        assert_eq!(
+            loaded.settings().commit_message_history.len(),
+            COMMIT_HISTORY_LIMIT
+        );
+
+        store
+            .set_commit_message_history(&[
+                "  保留  ".to_owned(),
+                "保留".to_owned(),
+                "".to_owned(),
+                "第二条".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.settings().commit_message_history,
+            vec!["保留", "第二条"]
+        );
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(
+            loaded.settings().commit_message_history,
+            vec!["保留", "第二条"]
+        );
+        store.clear_commit_message_history().unwrap();
+        assert!(store.settings().commit_message_history.is_empty());
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert!(loaded.settings().commit_message_history.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

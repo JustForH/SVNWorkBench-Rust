@@ -173,6 +173,28 @@ fn pump_until(
     }
 }
 
+fn wait_until(
+    harness: &mut Harness<WorkbenchApp>,
+    what: &str,
+    pred: impl Fn(&WorkbenchApp) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if pred(&harness.app) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for {what}: status={:?} toast={:?} log={}",
+            harness.app.status_text(),
+            harness.app.toast_text(),
+            harness.app.log_text()
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 fn row_names(harness: &Harness<WorkbenchApp>) -> Vec<String> {
     harness
         .all(Role::ListItem)
@@ -297,6 +319,19 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
         harness.app.log_text().contains("提交完成，新版本 r2"),
         "{}",
         harness.app.log_text()
+    );
+    assert_eq!(harness.app.commit_message_history(), ["stage3 commit"]);
+    let saved = ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json"))
+        .expect("reload config");
+    assert_eq!(
+        saved.settings().commit_message_history,
+        vec!["stage3 commit"]
+    );
+    let restarted = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    assert_eq!(
+        restarted.commit_message_history(),
+        ["stage3 commit"],
+        "重启应用后提交说明历史应保留"
     );
 
     // 修改 a.txt → 刷新 → 勾选 → 还原（确认框）→ 恢复原内容
@@ -2424,4 +2459,106 @@ fn cat_dialog_syntax_highlighting_survives_search_and_encoding_switch() {
     harness.click(Role::Button, "关闭");
     harness.frame();
     assert!(harness.find(Role::Dialog, "查看内容 · script.py").is_none());
+}
+
+#[test]
+fn change_list_context_menu_opens_external_program_and_reports_failure() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping external open UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
+    fs::remove_file(wc.join("sub/b.txt")).unwrap();
+
+    let opened_log = tmp.path().join("opened.log");
+    let opener = tmp.path().join("fake-opener.sh");
+    let write_opener = |body: &str| {
+        fs::write(&opener, body).unwrap();
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_opener(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+        opened_log.display()
+    ));
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"))
+        .with_external_opener(opener.clone());
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.change_list().len() == 2
+    });
+    let names = row_names(&h);
+    let modified = names
+        .iter()
+        .find(|name| name.contains("M 修改") && name.ends_with("a.txt"))
+        .expect("modified a.txt row")
+        .clone();
+    let missing = names
+        .iter()
+        .find(|name| name.contains("! 缺失") && name.ends_with("sub/b.txt"))
+        .expect("missing sub/b.txt row")
+        .clone();
+
+    // 已修改文件：菜单项可用，点击后调用外部程序并传入工作副本内的绝对路径。
+    let row = h.get(Role::ListItem, modified.as_str()).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    let open = h
+        .find(Role::MenuItem, "用默认程序打开")
+        .expect("右键菜单缺少“用默认程序打开”");
+    assert!(!open.node.is_disabled());
+    h.click(Role::MenuItem, "用默认程序打开");
+    let expected = wc.join("a.txt").to_string_lossy().into_owned();
+    wait_until(&mut h, "external open success", |app| {
+        fs::read_to_string(&opened_log).is_ok_and(|content| content.trim() == expected)
+            && app.status_text().contains("已用默认程序打开")
+    });
+    assert!(
+        h.app.log_text().contains("调用系统默认程序")
+            && h.app.log_text().contains("系统默认程序已打开"),
+        "{}",
+        h.app.log_text()
+    );
+
+    // 打开程序失败时，错误原因必须写入提示与运行日志，不能静默失败。
+    write_opener("#!/bin/sh\necho 'no default application' >&2\nexit 7\n");
+    let row = h.get(Role::ListItem, modified.as_str()).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    h.click(Role::MenuItem, "用默认程序打开");
+    wait_until(&mut h, "external open failure", |app| {
+        app.toast_text()
+            .is_some_and(|toast| toast.contains("打开失败") && toast.contains("a.txt"))
+            && app.log_text().contains("no default application")
+    });
+    assert!(
+        h.app.log_text().contains("退出码 7"),
+        "{}",
+        h.app.log_text()
+    );
+
+    // 缺失文件：菜单项禁用，不会调用外部程序。
+    let opened_before = fs::read_to_string(&opened_log).unwrap_or_default();
+    let row = h.get(Role::ListItem, missing.as_str()).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    let open = h
+        .find(Role::MenuItem, "用默认程序打开")
+        .expect("右键菜单缺少“用默认程序打开”");
+    assert!(open.node.is_disabled(), "缺失文件的打开菜单项应禁用");
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(120));
+    assert_eq!(
+        fs::read_to_string(&opened_log).unwrap_or_default(),
+        opened_before,
+        "缺失文件不应调用外部程序"
+    );
 }

@@ -409,6 +409,58 @@ fn change_list_context_menu_exposes_quick_actions() {
 }
 
 #[test]
+fn change_list_context_menu_gates_external_open_by_file_existence() {
+    let mut h = harness(builtin_app("晴昼"));
+
+    // 缺失条目：菜单项禁用，避免误打开不存在的路径。
+    let row = h.get(Role::ListItem, LOGO).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    let open = h
+        .find(Role::MenuItem, "用默认程序打开")
+        .expect("右键菜单缺少“用默认程序打开”");
+    assert!(open.node.is_disabled(), "缺失文件的打开菜单项应禁用");
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(120));
+
+    // 删除条目同样禁用。
+    let deleted = "D 删除 · 128 · legacy/old.cpp";
+    let row = h.get(Role::ListItem, deleted).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    let open = h
+        .find(Role::MenuItem, "用默认程序打开")
+        .expect("右键菜单缺少“用默认程序打开”");
+    assert!(open.node.is_disabled(), "已删除文件的打开菜单项应禁用");
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(120));
+
+    // 已修改文件：菜单项可用；预览模式点击给出预览提示而不真正启动进程。
+    let row = h.get(Role::ListItem, APP_RS).center();
+    h.move_to(row);
+    h.frame();
+    h.secondary_click_at(row);
+    h.advance(Duration::from_millis(140));
+    let open = h
+        .find(Role::MenuItem, "用默认程序打开")
+        .expect("右键菜单缺少“用默认程序打开”");
+    assert!(!open.node.is_disabled(), "已修改文件的打开菜单项应可用");
+    h.click(Role::MenuItem, "用默认程序打开");
+    h.advance(Duration::from_millis(120));
+    assert!(
+        h.app.toast_text().is_some_and(
+            |t| t.contains("用默认程序打开") && t.contains("crates/svnwb-app/src/app.rs")
+        ),
+        "toast={:?}",
+        h.app.toast_text()
+    );
+}
+
+#[test]
 fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     let mut harness = harness(builtin_app("晴昼"));
 
@@ -459,6 +511,10 @@ fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     );
     assert_eq!(harness.app.commit_message(), "fix: logo missing");
     assert_eq!(harness.app.status_text(), "已取消提交");
+    assert!(
+        harness.app.commit_message_history().is_empty(),
+        "取消提交不应记录提交说明历史"
+    );
 
     // 再次打开并确认。
     harness.click(Role::Button, "提交");
@@ -475,5 +531,92 @@ fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     assert_eq!(
         harness.app.change_list().checked_paths(),
         vec!["assets/logo.png"]
+    );
+    assert_eq!(harness.app.commit_message_history(), ["fix: logo missing"]);
+}
+
+#[test]
+fn commit_message_history_dropdown_dedupes_and_manages_entries() {
+    let mut h = harness(builtin_app("晴昼"));
+    h.frame();
+    assert!(h.app.commit_message_history().is_empty());
+
+    // 空历史时下拉项禁用。
+    h.click(Role::Button, "历史");
+    h.frame();
+    let empty = h
+        .find(Role::MenuItem, "（暂无提交说明历史）")
+        .expect("空历史应显示占位菜单项");
+    assert!(empty.node.is_disabled());
+    h.key(cpui::Key::Escape);
+    h.frame();
+
+    let commit_with = |h: &mut Harness<WorkbenchApp>, message: &str| {
+        h.click_at(h.get(Role::TextInput, "提交说明").center());
+        h.shortcut(cpui::Shortcut::command('a'));
+        h.type_text(message);
+        h.click(Role::Button, "提交");
+        h.frame();
+        h.click(Role::Button, "确认提交（演示）");
+        h.frame();
+    };
+
+    click_row_checkbox(&mut h, LOGO);
+    h.frame();
+    commit_with(&mut h, "修复问题");
+    assert_eq!(h.app.commit_message_history(), ["修复问题"]);
+
+    commit_with(&mut h, "更新文档");
+    assert_eq!(h.app.commit_message_history(), ["更新文档", "修复问题"]);
+
+    // 重复使用旧说明：去重并移到最前。
+    commit_with(&mut h, "修复问题");
+    assert_eq!(h.app.commit_message_history(), ["修复问题", "更新文档"]);
+
+    // 先改成临时内容，再从历史下拉选择并填入输入框。
+    h.click_at(h.get(Role::TextInput, "提交说明").center());
+    h.shortcut(cpui::Shortcut::command('a'));
+    h.type_text("临时内容");
+    assert_eq!(
+        h.get(Role::TextInput, "提交说明")
+            .node
+            .value()
+            .unwrap_or_default(),
+        "临时内容"
+    );
+    h.click(Role::Button, "历史");
+    h.frame();
+    h.click(Role::MenuItem, "更新文档");
+    h.frame();
+    assert_eq!(
+        h.get(Role::TextInput, "提交说明")
+            .node
+            .value()
+            .unwrap_or_default(),
+        "更新文档",
+        "选择历史下拉项后应填入提交说明输入框"
+    );
+
+    // 删除单条历史。
+    h.click(Role::Button, "历史");
+    h.frame();
+    h.click(Role::Button, "删除历史：更新文档");
+    h.frame();
+    assert_eq!(h.app.commit_message_history(), ["修复问题"]);
+    h.key(cpui::Key::Escape);
+    h.frame();
+
+    // 一键清空历史。
+    h.click(Role::Button, "历史");
+    h.frame();
+    h.click(Role::MenuItem, "清空历史记录");
+    h.frame();
+    assert!(h.app.commit_message_history().is_empty());
+    h.click(Role::Button, "历史");
+    h.frame();
+    assert!(
+        h.get(Role::MenuItem, "（暂无提交说明历史）")
+            .node
+            .is_disabled()
     );
 }

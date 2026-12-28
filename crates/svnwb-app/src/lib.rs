@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod browser;
+mod external;
 pub mod icons;
 pub mod sample;
 pub mod search;
