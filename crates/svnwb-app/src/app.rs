@@ -17,10 +17,9 @@ use cpui::{
     accesskit::Role,
 };
 use svnwb_config::{
-    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, SVN_COMMAND_FAVORITES_LIMIT,
-    SVN_COMMAND_HISTORY_LIMIT, WcEntry, normalize_wc_alias, normalize_wc_entries,
-    normalize_wc_path, push_commit_message_history, push_recent_wc_entry, push_svn_command,
-    toggle_svn_command_favorite,
+    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, SVN_COMMAND_HISTORY_LIMIT, WcEntry,
+    normalize_wc_alias, normalize_wc_entries, normalize_wc_path, push_commit_message_history,
+    push_recent_wc_entry, push_svn_command,
 };
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
@@ -55,7 +54,7 @@ use crate::sample::sample_changes;
 use crate::search::{
     DiffMatchCell, DiffMatches, SearchState, find_matches, match_counter_label, step_match,
 };
-use crate::svn_command::{TerminalLine, parse_svn_command};
+use crate::svn_command::{TerminalLine, parse_svn_command, terminal_completions};
 use crate::syntax::{Token, for_each_visible_token, language_for_url, tokenize};
 use crate::theme::{color, cpui_theme, syntax_colors};
 use crate::theme_registry::ThemeRegistry;
@@ -833,8 +832,12 @@ pub struct WorkbenchApp {
     terminal_line: TerminalLine,
     /// 终端命令执行历史（最新在前，持久化到配置）。
     svn_command_history: Vec<String>,
-    /// 终端收藏命令（持久化到配置）。
-    svn_command_favorites: Vec<String>,
+    /// 终端补全候选当前选中下标。
+    terminal_completion_selected: usize,
+    /// 补全候选对应的输入快照（文本+光标），变化时重置选中与关闭状态。
+    terminal_completion_snapshot: String,
+    /// 用户按 Esc 关闭了当前输入的补全列表（输入变化后自动恢复）。
+    terminal_completion_dismissed: bool,
     /// 历史翻阅位置：`None` 表示正在编辑新输入，`Some(i)` 表示停在历史第 i 条。
     svn_history_cursor: Option<usize>,
     /// 开始翻历史前的新输入草稿，翻回底部时恢复。
@@ -846,6 +849,8 @@ pub struct WorkbenchApp {
 
     terminal_expanded: bool,
     terminal_auto_open: bool,
+    /// 终端放大占满右侧工作区（改动列表区域被终端替换，侧栏保留）。
+    terminal_maximized: bool,
     log_lines: Vec<LogLine>,
     status_text: String,
     toast: Option<(String, NoticeKind)>,
@@ -952,10 +957,6 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().svn_command_history.clone())
             .unwrap_or_default();
-        let svn_command_favorites = config
-            .as_ref()
-            .map(|store| store.settings().svn_command_favorites.clone())
-            .unwrap_or_default();
         let (external_open_tx, external_open_rx) = mpsc::channel();
 
         Self {
@@ -1047,7 +1048,9 @@ impl WorkbenchApp {
             command_palette: None,
             terminal_line: TerminalLine::new(),
             svn_command_history,
-            svn_command_favorites,
+            terminal_completion_selected: 0,
+            terminal_completion_snapshot: String::new(),
+            terminal_completion_dismissed: false,
             svn_history_cursor: None,
             svn_history_draft: String::new(),
             terminal_focus_pending: false,
@@ -1055,6 +1058,7 @@ impl WorkbenchApp {
             alias_dialog: None,
             terminal_expanded: false,
             terminal_auto_open: false,
+            terminal_maximized: false,
             log_lines: initial_log_lines(),
             status_text: if startup_pending {
                 "正在读取工作副本，请稍候…".into()
@@ -1747,13 +1751,32 @@ impl WorkbenchApp {
 
     /// 手动开合终端：清除自动折叠标记，之后任务结束不再自动改变。
     fn toggle_terminal_manual(&mut self) {
+        if self.terminal_maximized {
+            // 放大状态下点收起箭头：先还原回底部条，不直接折叠。
+            self.terminal_maximized = false;
+            self.terminal_auto_open = false;
+            self.terminal_focus_pending = true;
+            return;
+        }
         self.terminal_expanded = !self.terminal_expanded;
         self.terminal_auto_open = false;
+    }
+
+    /// 放大/还原终端：放大时占满右侧工作区显示更多输出，还原回底部条。
+    /// 输入行内容与历史都在状态里，切换不丢失。
+    fn toggle_terminal_maximized(&mut self) {
+        self.terminal_maximized = !self.terminal_maximized;
+        if self.terminal_maximized {
+            self.terminal_expanded = true;
+            self.terminal_auto_open = false;
+        }
+        self.terminal_focus_pending = true;
     }
 
     /// 全部任务链结束后，仅折叠由任务自动展开的终端。
     fn maybe_collapse_terminal(&mut self) {
         if self.terminal_auto_open
+            && !self.terminal_maximized
             && !self.preview_data
             && !self.hub.is_busy()
             && self.pending.is_none()
@@ -3205,6 +3228,12 @@ impl WorkbenchApp {
 
     /// 开合终端（Ctrl+` / 顶栏按钮）；展开时聚焦提示符行，手动开合后不再自动折叠。
     fn toggle_terminal(&mut self) {
+        if self.terminal_maximized {
+            self.terminal_maximized = false;
+            self.terminal_auto_open = false;
+            self.terminal_focus_pending = true;
+            return;
+        }
         self.terminal_expanded = !self.terminal_expanded;
         self.terminal_auto_open = false;
         if self.terminal_expanded {
@@ -3264,33 +3293,6 @@ impl WorkbenchApp {
         {
             self.append_log(LogKind::Warn, format!("保存命令历史失败: {err}"));
         }
-    }
-
-    fn toggle_svn_command_favorite(&mut self, command: &str) {
-        let command = command.trim().to_owned();
-        if command.is_empty() {
-            self.notify(NoticeKind::Warn, "先输入一条命令再收藏");
-            return;
-        }
-        let was_favorite = self.svn_command_favorites.iter().any(|c| c == &command);
-        self.svn_command_favorites = toggle_svn_command_favorite(
-            &self.svn_command_favorites,
-            &command,
-            SVN_COMMAND_FAVORITES_LIMIT,
-        );
-        if let Some(config) = &mut self.config
-            && let Err(err) = config.toggle_svn_command_favorite(&command)
-        {
-            self.append_log(LogKind::Warn, format!("保存命令收藏失败: {err}"));
-        }
-        self.notify(
-            NoticeKind::Info,
-            if was_favorite {
-                format!("已取消收藏：svn {command}")
-            } else {
-                format!("已收藏：svn {command}")
-            },
-        );
     }
 
     /// 历史上翻：从最新一条往旧翻，首次上翻先保存当前草稿。
@@ -4799,17 +4801,14 @@ impl WorkbenchApp {
         let spacing = theme.spacing;
         let busy = !self.preview_data
             && (self.hub.is_busy() || self.pending.is_some() || self.ask.is_some());
-        let current_is_favorite = self
-            .svn_command_favorites
-            .iter()
-            .any(|c| c == self.terminal_line.text().trim());
-        let favorites = self.svn_command_favorites.clone();
-        let mut pick_favorite: Option<String> = None;
-        let mut toggle_favorite = false;
+        let mut pick_completion: Option<String> = None;
         let mut open_system_terminal = false;
         let mut copy_all = false;
+        let maximized = self.terminal_maximized && self.terminal_expanded;
 
-        ui.column().w_fill().gap(spacing - 4.0).children(|ui| {
+        let outer = ui.column().w_fill().gap(spacing - 4.0);
+        let outer = if maximized { outer.h_fill() } else { outer };
+        outer.children(|ui| {
             ui.row()
                 .w_fill()
                 .h(theme.row_height - 4.0)
@@ -4830,27 +4829,23 @@ impl WorkbenchApp {
                             self.terminal_focus_pending = true;
                         }
                     }
-                    ui.text("直接在提示符行输入 svn 子命令，↑↓ 翻历史")
+                    ui.text("Tab 补全 · ↑↓ 选择/翻历史")
                         .text_size(13.5)
                         .text_color(color(palette.dim));
                     ui.spacer();
                     if self.terminal_expanded {
                         if ui
-                            .button(if current_is_favorite {
-                                "取消收藏"
-                            } else {
-                                "收藏"
-                            })
+                            .button(if maximized { "还原" } else { "放大" })
                             .ghost()
                             .small()
-                            .tooltip(if current_is_favorite {
-                                "取消收藏当前命令"
+                            .tooltip(if maximized {
+                                "还原回底部终端 (Ctrl+Shift+`)"
                             } else {
-                                "收藏提示符行当前命令"
+                                "放大占满右侧工作区 (Ctrl+Shift+`)"
                             })
                             .clicked()
                         {
-                            toggle_favorite = true;
+                            self.toggle_terminal_maximized();
                         }
                         if ui
                             .button("在系统终端打开")
@@ -4886,41 +4881,39 @@ impl WorkbenchApp {
                 });
 
             if self.terminal_expanded {
-                if !favorites.is_empty() {
-                    ui.row()
-                        .w_fill()
-                        .gap(spacing - 2.0)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Star)
-                                .size(13.0)
-                                .text_color(color(palette.dim));
-                            for favorite in &favorites {
-                                if ui
-                                    .button(format!("svn {favorite}"))
-                                    .outline()
-                                    .small()
-                                    .tooltip("填入提示符行")
-                                    .clicked()
-                                {
-                                    pick_favorite = Some(favorite.clone());
-                                }
-                            }
-                        });
-                }
                 let palette_snapshot = palette.clone();
                 let prompt = self.terminal_prompt();
                 let line_text = self.terminal_line.text().to_owned();
                 let caret = self.terminal_line.caret();
                 let blink_on = (self.started_at.elapsed().as_millis() / 530).is_multiple_of(2);
                 let mut prompt_response = None;
-                ui.column()
+                let body = ui
+                    .column()
                     .w_fill()
                     .bg(color(palette.head_bg))
                     .rounded(theme.radius)
                     .p(spacing)
-                    .gap(2.0)
-                    .children(|ui| {
+                    .gap(2.0);
+                let body = if maximized { body.h_fill() } else { body };
+                body.children(|ui| {
+                    if maximized {
+                        // 放大：全部输出进可滚动区并贴底跟随，提示符行固定在底部。
+                        ui.scroll()
+                            .w_fill()
+                            .h_fill()
+                            .stick_to_end()
+                            .gap(2.0)
+                            .children(|ui| {
+                                for line in &self.log_lines {
+                                    let c = log_color(line.kind, &palette_snapshot);
+                                    ui.text(&line.text)
+                                        .mono()
+                                        .text_size(13.5)
+                                        .text_color(c)
+                                        .truncate();
+                                }
+                            });
+                    } else {
                         let visible = 8;
                         let start = self.log_lines.len().saturating_sub(visible);
                         for line in &self.log_lines[start..] {
@@ -4931,111 +4924,144 @@ impl WorkbenchApp {
                                 .text_color(c)
                                 .truncate();
                         }
-                        // 提示符行：canvas 接 IME/键盘，自己绘制提示符、输入与块光标。
-                        let prompt_color = color(palette_snapshot.accent);
-                        let text_color = color(palette_snapshot.text);
-                        let dim_color = color(palette_snapshot.dim);
-                        let line_h = theme.row_height - 10.0;
-                        let response = ui
-                            .canvas(Sizing::FILL, line_h)
-                            .ime()
-                            .keys(&[
-                                Key::Backspace,
-                                Key::Delete,
-                                Key::Left,
-                                Key::Right,
-                                Key::Up,
-                                Key::Down,
-                                Key::Home,
-                                Key::End,
-                                Key::Enter,
-                                Key::WordLeft,
-                                Key::WordRight,
-                                Key::Escape,
-                            ])
-                            .aria_role(Role::TextInput)
-                            .aria_label("终端提示符行，输入 svn 子命令")
-                            .paint(move |p| {
-                                let font = Font::mono(13.5);
-                                let (w, h) = p.size();
-                                let y = (h - 13.5) / 2.0;
-                                let focused = p.response().focused();
-                                let preedit = p
-                                    .ime()
-                                    .map(|ime| ime.preedit().to_owned())
-                                    .unwrap_or_default();
-                                let before = &line_text[..caret];
-                                let after = &line_text[caret..];
-                                let prompt_w = p.measure(font, &prompt);
-                                let before_w = p.measure(font, before);
-                                let preedit_w = p.measure(font, &preedit);
-                                let char_w = p.measure(font, "M");
-                                // 输入过长时横向滚动，保证光标可见。
-                                let caret_x = prompt_w + before_w + preedit_w;
-                                let shift = (caret_x + char_w - w).max(0.0);
-                                let x0 = -shift;
-                                p.text(font, (x0, y), &prompt, prompt_color);
-                                p.text(font, (x0 + prompt_w, y), before, text_color);
-                                let mut x = x0 + caret_x;
-                                if !preedit.is_empty() {
-                                    p.text(
-                                        font,
-                                        (x0 + prompt_w + before_w, y),
-                                        &preedit,
-                                        text_color,
-                                    );
-                                    p.line(
-                                        (x0 + prompt_w + before_w, y + 15.0),
-                                        (x, y + 15.0),
-                                        1.0,
-                                        dim_color,
-                                    );
-                                }
-                                if focused && blink_on {
-                                    // 块光标：半透明填充，光标下字符仍可读。
-                                    p.rect(
-                                        Rect::new(x, y - 1.0, char_w, 16.0),
-                                        prompt_color.alpha(0.45),
-                                    );
-                                } else if !focused {
-                                    p.rect(Rect::new(x, y - 1.0, 1.5, 16.0), dim_color);
-                                }
-                                x += 0.0;
-                                p.text(font, (x, y), after, text_color);
-                                p.ime_caret(Rect::new(x, y, 1.0, 16.0));
-                                if line_text.is_empty() && preedit.is_empty() && !focused {
-                                    p.text(
-                                        font,
-                                        (x + char_w + spacing / 2.0, y),
-                                        "点击此处或按 Ctrl+` 后直接输入，例如 status",
-                                        dim_color,
-                                    );
-                                }
-                            });
-                        prompt_response = Some(response);
-                    });
+                    }
+                    // 提示符行：canvas 接 IME/键盘，自己绘制提示符、输入与块光标。
+                    let prompt_color = color(palette_snapshot.accent);
+                    let text_color = color(palette_snapshot.text);
+                    let dim_color = color(palette_snapshot.dim);
+                    let line_h = theme.row_height - 10.0;
+                    let response = ui
+                        .canvas(Sizing::FILL, line_h)
+                        .ime()
+                        .keys(&[
+                            Key::Backspace,
+                            Key::Delete,
+                            Key::Left,
+                            Key::Right,
+                            Key::Up,
+                            Key::Down,
+                            Key::Home,
+                            Key::End,
+                            Key::Enter,
+                            Key::Tab,
+                            Key::WordLeft,
+                            Key::WordRight,
+                            Key::Escape,
+                        ])
+                        .aria_role(Role::TextInput)
+                        .aria_label("终端提示符行，输入 svn 子命令")
+                        .paint(move |p| {
+                            let font = Font::mono(13.5);
+                            let (w, h) = p.size();
+                            let y = (h - 13.5) / 2.0;
+                            let focused = p.response().focused();
+                            let preedit = p
+                                .ime()
+                                .map(|ime| ime.preedit().to_owned())
+                                .unwrap_or_default();
+                            let before = &line_text[..caret];
+                            let after = &line_text[caret..];
+                            let prompt_w = p.measure(font, &prompt);
+                            let before_w = p.measure(font, before);
+                            let preedit_w = p.measure(font, &preedit);
+                            let char_w = p.measure(font, "M");
+                            // 输入过长时横向滚动，保证光标可见。
+                            let caret_x = prompt_w + before_w + preedit_w;
+                            let shift = (caret_x + char_w - w).max(0.0);
+                            let x0 = -shift;
+                            p.text(font, (x0, y), &prompt, prompt_color);
+                            p.text(font, (x0 + prompt_w, y), before, text_color);
+                            let mut x = x0 + caret_x;
+                            if !preedit.is_empty() {
+                                p.text(font, (x0 + prompt_w + before_w, y), &preedit, text_color);
+                                p.line(
+                                    (x0 + prompt_w + before_w, y + 15.0),
+                                    (x, y + 15.0),
+                                    1.0,
+                                    dim_color,
+                                );
+                            }
+                            if focused && blink_on {
+                                // 块光标：半透明填充，光标下字符仍可读。
+                                p.rect(
+                                    Rect::new(x, y - 1.0, char_w, 16.0),
+                                    prompt_color.alpha(0.45),
+                                );
+                            } else if !focused {
+                                p.rect(Rect::new(x, y - 1.0, 1.5, 16.0), dim_color);
+                            }
+                            x += 0.0;
+                            p.text(font, (x, y), after, text_color);
+                            p.ime_caret(Rect::new(x, y, 1.0, 16.0));
+                            if line_text.is_empty() && preedit.is_empty() && !focused {
+                                p.text(
+                                    font,
+                                    (x + char_w + spacing / 2.0, y),
+                                    "点击此处或按 Ctrl+` 后直接输入，例如 status",
+                                    dim_color,
+                                );
+                            }
+                        });
+                    prompt_response = Some(response);
+                });
                 if let Some(response) = prompt_response {
                     if self.terminal_focus_pending {
                         ui.focus(&response);
                         self.terminal_focus_pending = false;
                     }
                     self.handle_terminal_keys(ui, &response, busy);
+                    // 补全候选浮层：打字时自动出现，↑↓ 选择、Tab 确认、Esc 关闭。
+                    if response.focused() && !self.terminal_completion_dismissed {
+                        let candidates = terminal_completions(
+                            self.terminal_line.text(),
+                            self.terminal_line.caret(),
+                            &self.svn_command_history,
+                            self.current_wc().as_deref(),
+                        );
+                        if !candidates.is_empty() {
+                            let selected =
+                                self.terminal_completion_selected.min(candidates.len() - 1);
+                            let anchor = response.rect();
+                            ui.overlay(Place::Below(anchor))
+                                .w(420.0)
+                                .bg(color(palette.popup_bg))
+                                .border(1.0, color(palette.border))
+                                .rounded(theme.radius)
+                                .shadow(16, 4, Color::hex(0x000000).alpha(0.22))
+                                .p(spacing - 4.0)
+                                .gap(2.0)
+                                .children(|ui| {
+                                    for (index, candidate) in candidates.iter().enumerate() {
+                                        let label =
+                                            format!("{}  · {}", candidate.label, candidate.kind);
+                                        let button = ui.button(label).small().w_fill();
+                                        let button = if index == selected {
+                                            button.primary()
+                                        } else {
+                                            button.ghost()
+                                        };
+                                        if button.clicked() {
+                                            pick_completion =
+                                                Some(candidate.applied_prefix.clone());
+                                        }
+                                    }
+                                    ui.text("↑↓ 选择 · Tab 确认 · Esc 关闭")
+                                        .text_size(12.5)
+                                        .text_color(color(palette.dim));
+                                });
+                        }
+                    }
                     // 光标闪烁需要周期重绘。
                     ui.request_repaint_after(Duration::from_millis(530));
                 }
             }
         });
 
-        if let Some(favorite) = pick_favorite {
-            self.terminal_line.set(favorite);
+        if let Some(applied_prefix) = pick_completion {
+            self.terminal_line.apply_completion(&applied_prefix);
             self.svn_history_cursor = None;
             self.terminal_focus_pending = true;
             ui.request_repaint();
-        }
-        if toggle_favorite {
-            let command = self.terminal_line.text().to_owned();
-            self.toggle_svn_command_favorite(&command);
-            self.terminal_focus_pending = true;
         }
         if open_system_terminal {
             self.open_terminal_at_wc();
@@ -5123,18 +5149,66 @@ impl WorkbenchApp {
         if ui.key_pressed_on(response, Key::End) {
             self.terminal_line.move_end();
         }
-        if ui.key_pressed_on(response, Key::Up) {
-            self.svn_history_prev();
-        }
-        if ui.key_pressed_on(response, Key::Down) {
-            self.svn_history_next();
-        }
-        if ui.key_pressed_on(response, Key::Escape) {
-            ui.clear_focus();
-        }
         if edited {
             self.svn_history_cursor = None;
             ui.request_repaint();
+        }
+        // 补全状态：输入变化时重置选中并恢复被 Esc 关闭的列表。
+        let snapshot = format!(
+            "{}:{}",
+            self.terminal_line.text(),
+            self.terminal_line.caret()
+        );
+        if snapshot != self.terminal_completion_snapshot {
+            self.terminal_completion_snapshot = snapshot;
+            self.terminal_completion_selected = 0;
+            self.terminal_completion_dismissed = false;
+        }
+        let candidates = if self.terminal_completion_dismissed {
+            Vec::new()
+        } else {
+            terminal_completions(
+                self.terminal_line.text(),
+                self.terminal_line.caret(),
+                &self.svn_command_history,
+                self.current_wc().as_deref(),
+            )
+        };
+        if ui.key_pressed_on(response, Key::Tab) && !candidates.is_empty() {
+            let selected = self.terminal_completion_selected.min(candidates.len() - 1);
+            let applied = candidates[selected].applied_prefix.clone();
+            self.terminal_line.apply_completion(&applied);
+            self.svn_history_cursor = None;
+            // Tab 会触发框架焦点切换，下一帧把焦点抢回提示符行。
+            self.terminal_focus_pending = true;
+            ui.request_repaint();
+        }
+        if ui.key_pressed_on(response, Key::Up) {
+            if candidates.is_empty() {
+                self.svn_history_prev();
+            } else {
+                let len = candidates.len();
+                self.terminal_completion_selected =
+                    (self.terminal_completion_selected + len - 1) % len;
+                ui.request_repaint();
+            }
+        }
+        if ui.key_pressed_on(response, Key::Down) {
+            if candidates.is_empty() {
+                self.svn_history_next();
+            } else {
+                self.terminal_completion_selected =
+                    (self.terminal_completion_selected + 1) % candidates.len();
+                ui.request_repaint();
+            }
+        }
+        if ui.key_pressed_on(response, Key::Escape) {
+            if candidates.is_empty() {
+                ui.clear_focus();
+            } else {
+                self.terminal_completion_dismissed = true;
+                ui.request_repaint();
+            }
         }
         if ui.key_pressed_on(response, Key::Enter) {
             if busy {
@@ -5325,6 +5399,11 @@ impl WorkbenchApp {
         let gap_lg = spacing + 2.0;
         let gap = spacing;
         ui.column().w_fill().h_fill().gap(gap_lg).children(|ui| {
+            if self.terminal_maximized && self.terminal_expanded {
+                // 终端放大：占满右侧工作区，改动列表/提交说明暂时让位，侧栏保留。
+                self.draw_terminal(ui, palette);
+                return;
+            }
             // 页头 + 快速勾选
             let status_counts: Vec<(svnwb_core::status::ItemStatus, usize)> = {
                 let items = self.changes.items();
@@ -10399,6 +10478,11 @@ impl App for WorkbenchApp {
             self.open_command_palette();
         }
         if !any_modal
+            && self.command_palette.is_none()
+            && ui.shortcut_pressed(Shortcut::command('`').shift())
+        {
+            self.toggle_terminal_maximized();
+        } else if !any_modal
             && self.command_palette.is_none()
             && ui.shortcut_pressed(Shortcut::command('`'))
         {
