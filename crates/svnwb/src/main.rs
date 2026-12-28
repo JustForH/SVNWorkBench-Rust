@@ -24,6 +24,7 @@ SVNWorkBench — SVN 工作台（Rust / CPUI）
 ";
 
 fn main() {
+    attach_parent_console();
     let started_at = Instant::now();
     let mut wc = None;
     for arg in std::env::args_os().skip(1) {
@@ -71,12 +72,34 @@ fn main() {
 /// 不拦截：主界面仍可打开，SVN 功能会不可用。
 fn preflight() -> Result<(), String> {
     if !command_available("svn") {
-        eprintln!(
-            "警告：未找到 svn 命令，SVN 功能将不可用。\
-             Debian/Ubuntu 可执行 sudo apt install subversion 安装。"
-        );
+        eprintln!("{}", missing_svn_warning_for(cfg!(windows)));
     }
     preflight_gui_libs()
+}
+
+/// 从命令行启动时接上父进程控制台，让 `--help`、`--version` 与启动错误仍能显示在终端；
+/// 双击启动没有父控制台时调用失败且无副作用。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: 只尝试接上父进程的控制台；没有父控制台时调用失败且无副作用。
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+fn missing_svn_warning_for(windows: bool) -> &'static str {
+    if windows {
+        "警告：未找到 svn 命令，SVN 功能将不可用。\
+         请安装 TortoiseSVN（勾选命令行工具）或 SlikSVN，并将 svn.exe 所在目录加入 PATH。"
+    } else {
+        "警告：未找到 svn 命令，SVN 功能将不可用。\
+         Debian/Ubuntu 可执行 sudo apt install subversion 安装。"
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -248,6 +271,16 @@ mod tests {
         assert!(message.contains("libxcb-xkb.so.1"));
         assert!(message.contains("sudo apt install"));
         assert!(!message.contains("panic"));
+    }
+
+    #[test]
+    fn missing_svn_warning_matches_platform() {
+        let windows = missing_svn_warning_for(true);
+        assert!(windows.contains("TortoiseSVN"));
+        assert!(windows.contains("SlikSVN"));
+        assert!(!windows.contains("apt install"));
+        let unix = missing_svn_warning_for(false);
+        assert!(unix.contains("sudo apt install subversion"));
     }
 
     #[test]

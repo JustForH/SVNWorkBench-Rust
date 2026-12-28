@@ -2162,6 +2162,7 @@ version = "0.10.0"
 dependencies = [
  "cpui",
  "svnwb-app",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
