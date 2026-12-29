@@ -91,6 +91,14 @@ pub fn render_command(args: &[String]) -> String {
     out.join(" ")
 }
 
+/// 终端原始模式的命令参数：仅在输入参数前补 `svn`，不附加任何全局参数。
+fn raw_invocation(base: &[String]) -> Vec<String> {
+    let mut real = Vec::with_capacity(base.len() + 1);
+    real.push("svn".to_owned());
+    real.extend(base.iter().cloned());
+    real
+}
+
 /// 统一装饰：证书参数 + `--non-interactive` + 凭据参数。返回的 `[0]` 固定为占位 `"svn"`。
 pub fn decorate(
     base: &[String],
@@ -376,6 +384,43 @@ impl Runner {
             last_code,
             "多次验证未通过，已中止本次操作",
         ))
+    }
+
+    /// 终端原始模式：完全按用户输入参数执行，不附加 `--non-interactive`、证书或凭据参数，也不触发认证/证书重试。
+    fn run_raw_command(
+        &mut self,
+        base: &[String],
+        cwd: Option<&Path>,
+        sink: Sink<'_>,
+    ) -> Result<ExecOutput, TaskError> {
+        if self.is_cancelled() {
+            return Err(TaskError::cancelled());
+        }
+        let real = raw_invocation(base);
+        self.log(LogKind::Cmd, format!("$ {}", render_command(&real)));
+        let output = self.exec(&real, cwd, sink)?;
+        if output.code == 0 {
+            return Ok(output);
+        }
+        if self.is_cancelled() {
+            return Err(TaskError::cancelled());
+        }
+        let mut tail = output.lines.clone();
+        if tail.len() > 8 {
+            tail = tail.split_off(tail.len() - 8);
+        }
+        let mut err_tail = output.err_lines.clone();
+        if err_tail.len() > 4 {
+            err_tail = err_tail.split_off(err_tail.len() - 4);
+        }
+        tail.extend(err_tail);
+        let detail = tail.join("\n").trim().to_owned();
+        let message = if detail.is_empty() {
+            format!("svn 命令失败（退出码 {}）", output.code)
+        } else {
+            format!("svn 命令失败（退出码 {}）\n{detail}", output.code)
+        };
+        Err(TaskError::failed(Some(output.code), message))
     }
 
     fn spawn_command(&self, real: &[String], cwd: Option<&Path>) -> Result<Child, TaskError> {
@@ -1066,6 +1111,16 @@ impl Runner {
                 self.log(LogKind::Ok, "======== 导出完成 ========");
                 Ok(TaskResult::Exported(dst.clone()))
             }
+            SvnOp::Raw { wc, .. } => {
+                self.log(
+                    LogKind::Phase,
+                    format!("终端命令（工作目录: {}）", wc.display()),
+                );
+                let args = op.base_args();
+                self.run_raw_command(&args, Some(wc), Sink::Log)?;
+                self.log(LogKind::Ok, "命令执行完成");
+                Ok(TaskResult::Completed)
+            }
         }
     }
 }
@@ -1116,6 +1171,22 @@ mod tests {
         assert!(!real.contains(&"--no-auth-cache".to_owned()));
         assert!(real.contains(&"--config-option".to_owned()));
         assert!(real.contains(&"servers:global:store-plaintext-passwords=yes".to_owned()));
+    }
+
+    #[test]
+    fn raw_invocation_adds_only_svn_without_global_flags() {
+        let args = s(&["status", "--show-updates"]);
+        assert_eq!(
+            raw_invocation(&args),
+            s(&["svn", "status", "--show-updates"])
+        );
+
+        let args = s(&["commit", "-m", "message with space"]);
+        let real = raw_invocation(&args);
+        assert_eq!(real[0], "svn");
+        assert!(!real.iter().any(|arg| arg == "--non-interactive"));
+        assert!(!real.iter().any(|arg| arg == "--username"));
+        assert!(!real.iter().any(|arg| arg == "--trust-server-cert"));
     }
 
     #[test]

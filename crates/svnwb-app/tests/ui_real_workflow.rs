@@ -371,12 +371,12 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
         app.toast_text() == Some("更新完成") && app.status_text().contains("工作副本干净")
     });
 
-    // 任务链结束后自动折叠的运行日志仍保留事件；点击折叠标题展开后能看到命令日志
+    // 任务链结束后自动折叠的终端仍保留输出；点击折叠标题展开后能看到命令输出
     let log_button = harness
         .all(Role::Button)
         .into_iter()
-        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
-        .expect("log toggle button");
+        .find(|e| e.name().is_some_and(|name| name.contains("终端 ·")))
+        .expect("terminal toggle button");
     assert!(log_button.name().is_some_and(|name| name.starts_with("▸")));
     harness.click_at(log_button.center());
     harness.frame();
@@ -2563,15 +2563,15 @@ fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
     });
     assert!(
         !harness.app.log_panel_expanded(),
-        "启动完成后应自动折叠日志栏"
+        "启动完成后应自动折叠终端面板"
     );
 
     // 手动展开后执行 SVN 命令：执行期间保持展开，完成后不再自动折叠。
     let log_button = harness
         .all(Role::Button)
         .into_iter()
-        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
-        .expect("log toggle button");
+        .find(|e| e.name().is_some_and(|name| name.contains("终端 ·")))
+        .expect("terminal toggle button");
     harness.click_at(log_button.center());
     harness.frame();
     assert!(harness.app.log_panel_expanded());
@@ -2582,29 +2582,29 @@ fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
     });
     assert!(
         harness.app.log_panel_expanded(),
-        "执行前已手动展开的运行日志，完成后应保持展开"
+        "执行前已手动展开的终端，完成后应保持展开"
     );
 
     // 手动收起，再执行 SVN 命令：执行期间自动展开，完成后自动折叠。
     let log_button = harness
         .all(Role::Button)
         .into_iter()
-        .find(|e| e.name().is_some_and(|name| name.contains("运行日志")))
-        .expect("log toggle button");
+        .find(|e| e.name().is_some_and(|name| name.contains("终端 ·")))
+        .expect("terminal toggle button");
     harness.click_at(log_button.center());
     harness.frame();
     assert!(!harness.app.log_panel_expanded());
     harness.click(Role::Button, "更新");
     assert!(
         harness.app.log_panel_expanded(),
-        "开始执行 SVN 命令后应自动展开运行日志"
+        "开始执行 SVN 命令后应自动展开终端"
     );
     pump_until(&mut harness, "auto collapse update", |app| {
         app.toast_text() == Some("更新完成")
     });
     assert!(
         !harness.app.log_panel_expanded(),
-        "任务全部完成后应自动折叠运行日志"
+        "任务全部完成后应自动折叠终端"
     );
     assert!(harness.app.log_text().contains("svn --non-interactive"));
     // 不再提供日志文件入口/文件相关按钮
@@ -2929,7 +2929,7 @@ fn change_list_context_menu_opens_external_program_and_reports_failure() {
         h.app.log_text()
     );
 
-    // 打开程序失败时，错误原因必须写入提示与运行日志，不能静默失败。
+    // 打开程序失败时，错误原因必须写入提示与终端，不能静默失败。
     write_opener("#!/bin/sh\necho 'no default application' >&2\nexit 7\n");
     let row = h.get(Role::ListItem, modified.as_str()).center();
     h.move_to(row);
@@ -3091,7 +3091,7 @@ fn real_workflow_lock_and_unlock_clean_and_modified_files() {
             && !app.status_text().contains("已锁定")
     });
 
-    // 锁定不存在的路径：任务失败提示与运行日志都要记录原因。
+    // 锁定不存在的路径：任务失败提示与终端都要记录原因。
     h.click(Role::Button, "锁定");
     wait_until(&mut h, "manual lock dialog", |app| {
         app.workflow_dialog_open() == Some("lock")
@@ -3300,4 +3300,192 @@ fn diff_window_is_independent_non_modal_and_restores_geometry() {
     assert!(!harness.active_maximized());
     assert_eq!(harness.window_size_of(diff_key), Some((1280.0, 720.0)));
     assert_eq!(harness.window_position_of(diff_key), Some((140.0, 90.0)));
+}
+
+#[test]
+fn terminal_executes_raw_svn_commands_history_maximize_and_system_terminal() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping terminal command panel test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::write(wc.join("new file.txt"), "hello\n").unwrap();
+
+    let opened_log = tmp.path().join("terminal-opened.log");
+    let fake_terminal = tmp.path().join("fake-terminal.sh");
+    fs::write(
+        &fake_terminal,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$(pwd)\" > '{}'\n",
+            opened_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_terminal, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"))
+        .with_terminal_launcher(fake_terminal.clone());
+    let mut h = make_harness(app);
+    pump_until(&mut h, "terminal startup", |app| {
+        app.svn_url() == url && app.change_list().len() == 1 && !app.hub_busy()
+    });
+    assert!(!h.app.log_panel_expanded());
+
+    // Ctrl+` 呼出终端并聚焦输入框。
+    h.shortcut(cpui::Shortcut::command('`'));
+    h.frame();
+    assert!(h.app.log_panel_expanded());
+    assert!(h.find(Role::TextInput, "SVN 命令输入").is_some());
+
+    // 输入带 svn 前缀和引号的参数：直接解析成参数数组执行，完成后自动刷新状态列表。
+    h.click(Role::TextInput, "SVN 命令输入");
+    h.type_text("svn add \"new file.txt\"");
+    h.key(cpui::Key::Enter);
+    pump_until(&mut h, "terminal add command", |app| {
+        app.change_list().items().iter().any(|item| {
+            item.path == "new file.txt" && item.status == svnwb_core::status::ItemStatus::Added
+        })
+    });
+    assert!(h.app.log_panel_expanded(), "用户提交命令后终端应保持展开");
+    let log = h.app.log_text();
+    assert!(
+        log.contains("$ svn add 'new file.txt'"),
+        "终端原始模式应完全按输入参数执行，不附加全局参数：{log}"
+    );
+    assert!(
+        !log.lines()
+            .any(|line| line.contains("$ svn --non-interactive add")),
+        "终端命令不应自动附加 --non-interactive：{log}"
+    );
+    assert!(
+        !log.contains("status --xml"),
+        "自动刷新状态列表的内部命令不应作为终端命令显示：{log}"
+    );
+    assert_eq!(
+        h.app.terminal_history(),
+        &["svn add \"new file.txt\"".to_owned()]
+    );
+
+    // 长输出行应自动换行显示（而不是被截断），并保持每个视觉行顺序完整。
+    let long_line = format!("+LONGWRAPSTART{}LONGWRAPEND", "x".repeat(320));
+    let mut content = fs::read_to_string(wc.join("a.txt")).unwrap();
+    content.push('\n');
+    content.push_str(long_line.trim_start_matches('+'));
+    content.push('\n');
+    fs::write(wc.join("a.txt"), content).unwrap();
+    h.click(Role::TextInput, "SVN 命令输入");
+    h.type_text("svn diff a.txt");
+    h.key(cpui::Key::Enter);
+    pump_until(&mut h, "terminal wrapped diff output", |app| {
+        app.log_text().contains(&long_line)
+    });
+    let mut wrapped_parts: Vec<(f32, String)> = h
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|element| {
+            let name = element.name()?.to_owned();
+            (name.len() >= 5 && long_line.contains(&name)).then_some((element.rect().y, name))
+        })
+        .collect();
+    wrapped_parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(
+        wrapped_parts.len() >= 2,
+        "长输出行应折成多个可见视觉行，而不是截断：{:?}",
+        wrapped_parts
+            .iter()
+            .map(|(y, text)| (*y, text.len()))
+            .collect::<Vec<_>>()
+    );
+    let joined: String = wrapped_parts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert_eq!(joined, long_line, "折行后的视觉行内容应完整还原原始输出行");
+    for pair in wrapped_parts.windows(2) {
+        let advance = pair[1].0 - pair[0].0;
+        assert!(
+            (20.0..=24.0).contains(&advance),
+            "折行后应占用相邻视觉行高度：{:?}",
+            pair
+        );
+    }
+    assert!(
+        !h.app.log_text().contains("status --xml"),
+        "终端命令完成后的自动状态刷新仍不应显示内部命令"
+    );
+
+    // 失败命令也必须显示错误与明确状态，不能静默失败。
+    h.click(Role::TextInput, "SVN 命令输入");
+    h.type_text("nonexistent-subcommand");
+    h.key(cpui::Key::Enter);
+    pump_until(&mut h, "terminal failing command", |app| {
+        app.status_text().contains("任务失败（详情见终端）")
+    });
+    assert!(h.app.log_text().contains("错误:"));
+    assert!(h.app.log_text().contains("nonexistent-subcommand"));
+    assert!(h.app.log_panel_expanded());
+
+    // 上下键翻阅命令历史，并能恢复为空输入。
+    h.click(Role::TextInput, "SVN 命令输入");
+    h.key(cpui::Key::Up);
+    assert_eq!(h.app.terminal_input(), "nonexistent-subcommand");
+    h.key(cpui::Key::Up);
+    assert_eq!(h.app.terminal_input(), "svn diff a.txt");
+    h.key(cpui::Key::Up);
+    assert_eq!(h.app.terminal_input(), "svn add \"new file.txt\"");
+    h.key(cpui::Key::Down);
+    assert_eq!(h.app.terminal_input(), "svn diff a.txt");
+    h.key(cpui::Key::Down);
+    assert_eq!(h.app.terminal_input(), "nonexistent-subcommand");
+    h.key(cpui::Key::Down);
+    assert_eq!(h.app.terminal_input(), "");
+    assert_eq!(h.app.terminal_history().len(), 3);
+    let saved =
+        ConfigStore::load_from(&tmp.path().join("cfg"), &tmp.path().join("legacy.json")).unwrap();
+    assert_eq!(
+        saved.settings().command_history,
+        vec![
+            "nonexistent-subcommand".to_owned(),
+            "svn diff a.txt".to_owned(),
+            "svn add \"new file.txt\"".to_owned(),
+        ]
+    );
+
+    // 放大占满右侧工作区，再还原。
+    h.click(Role::Button, "放大终端");
+    h.frame();
+    assert!(h.app.terminal_maximized());
+    assert!(h.find(Role::Button, "还原终端").is_some());
+    assert!(h.find(Role::Label, "本地改动").is_none());
+    assert!(h.find(Role::TextInput, "SVN 命令输入").is_some());
+    h.click(Role::Button, "还原终端");
+    h.frame();
+    assert!(!h.app.terminal_maximized());
+    assert!(h.find(Role::Button, "放大终端").is_some());
+    assert!(h.find(Role::Label, "本地改动").is_some());
+
+    // 兜底入口：在系统终端打开当前工作副本（测试注入假终端）。
+    h.click(Role::Button, "在系统终端打开当前工作副本");
+    let expected = wc.to_string_lossy().into_owned();
+    wait_until(&mut h, "system terminal open", |app| {
+        app.status_text().contains("已在系统终端中打开")
+            && fs::read_to_string(&opened_log)
+                .is_ok_and(|text| text.lines().filter(|line| *line == expected).count() == 2)
+    });
+    assert!(h.app.log_text().contains("系统终端已打开"));
+
+    // 输入框聚焦时再次按 Ctrl+` 也能收起终端。
+    h.click(Role::TextInput, "SVN 命令输入");
+    h.shortcut(cpui::Shortcut::command('`'));
+    h.frame();
+    assert!(!h.app.log_panel_expanded());
+    assert!(
+        h.all(Role::Button)
+            .iter()
+            .any(|e| e.name().is_some_and(|name| name.starts_with("▸ 终端")))
+    );
+    h.shortcut(cpui::Shortcut::command('`'));
+    h.frame();
+    assert!(h.app.log_panel_expanded());
 }

@@ -45,6 +45,33 @@ fn default_label() -> &'static str {
     }
 }
 
+/// 在系统终端中打开目录时使用的启动方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalLauncher {
+    /// 按当前平台选择系统终端。
+    PlatformDefault,
+    /// 显式指定终端程序（测试或自定义配置），目录同时作为工作目录与首个参数传入。
+    Program(OsString),
+}
+
+impl TerminalLauncher {
+    /// 用于日志展示的启动方式名称。
+    pub fn label(&self) -> String {
+        match self {
+            Self::PlatformDefault => {
+                if cfg!(target_os = "macos") {
+                    "Terminal".to_owned()
+                } else if cfg!(windows) {
+                    "Windows Terminal".to_owned()
+                } else {
+                    "系统终端".to_owned()
+                }
+            }
+            Self::Program(program) => program.to_string_lossy().into_owned(),
+        }
+    }
+}
+
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn create_stderr_capture() -> Result<(PathBuf, File), String> {
@@ -133,6 +160,10 @@ fn open_with_platform_default(path: &Path) -> Result<(), String> {
 
 /// 启动指定程序并等待结束；stderr 重定向到独立文件，避免目标程序继承管道。
 fn run_command(program: &OsStr, path: &Path) -> Result<(), String> {
+    run_command_args(program, &[path.as_os_str().to_os_string()])
+}
+
+fn run_command_args(program: &OsStr, args: &[OsString]) -> Result<(), String> {
     let (stderr_path, stderr_file) = create_stderr_capture()?;
     let mut command = Command::new(program);
     #[cfg(windows)]
@@ -142,7 +173,7 @@ fn run_command(program: &OsStr, path: &Path) -> Result<(), String> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let child = command
-        .arg(path)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file))
@@ -181,6 +212,94 @@ fn run_command(program: &OsStr, path: &Path) -> Result<(), String> {
         Err(format!("{program} {status}"))
     } else {
         Err(format!("{program} {status}：{stderr}"))
+    }
+}
+
+/// 在系统终端中打开指定目录；会启动终端并在后台等待其退出，应在后台线程调用。
+pub fn open_terminal(launcher: &TerminalLauncher, dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("工作副本目录不存在: {}", dir.display()));
+    }
+    match launcher {
+        TerminalLauncher::PlatformDefault => open_terminal_platform_default(dir),
+        TerminalLauncher::Program(program) => {
+            let args = [dir.as_os_str().to_os_string()];
+            spawn_detached(program, &args, Some(dir))
+        }
+    }
+}
+
+/// 启动终端程序后立即返回（终端可能长时间保持打开），由后台线程回收子进程。
+fn spawn_detached(program: &OsStr, args: &[OsString], cwd: Option<&Path>) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("启动 {} 失败：{err}", program.to_string_lossy()))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn open_terminal_platform_default(dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        run_command_args(
+            OsStr::new("open"),
+            &[
+                OsString::from("-a"),
+                OsString::from("Terminal"),
+                dir.as_os_str().to_os_string(),
+            ],
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut candidates: Vec<OsString> = Vec::new();
+        if let Some(term) = std::env::var_os("TERMINAL").filter(|value| !value.is_empty()) {
+            candidates.push(term);
+        }
+        for name in [
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "kitty",
+            "alacritty",
+            "foot",
+            "xterm",
+        ] {
+            candidates.push(OsString::from(name));
+        }
+        let mut last_error = String::new();
+        for candidate in candidates {
+            match spawn_detached(&candidate, &[], Some(dir)) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_error = err,
+            }
+        }
+        match run_command(OsStr::new("xdg-open"), dir) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(format!(
+                "未找到可用的系统终端（{last_error}；xdg-open 失败：{err}）"
+            )),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_terminal(dir)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = dir;
+        Err("当前平台不支持打开系统终端".to_owned())
     }
 }
 
@@ -246,5 +365,54 @@ mod tests {
             err.contains("启动") && err.contains(&missing.to_string_lossy().into_owned()),
             "{err}"
         );
+    }
+
+    #[test]
+    fn terminal_launcher_passes_directory_and_backgrounds_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let wc = dir.path().join("wc");
+        std::fs::create_dir_all(&wc).unwrap();
+        let output = dir.path().join("seen.txt");
+        let script = dir.path().join("fake-terminal");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$(pwd)\" > {}\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let launcher = TerminalLauncher::Program(script.into_os_string());
+        open_terminal(&launcher, &wc).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !output.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = std::fs::read_to_string(&output).unwrap();
+        let expected = wc.to_string_lossy();
+        assert!(text.contains(expected.as_ref()), "{text}");
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            vec![expected.as_ref(), expected.as_ref()]
+        );
+        assert!(open_terminal(&launcher, &dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn terminal_launcher_missing_program_reports_spawn_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-terminal");
+        let launcher = TerminalLauncher::Program(missing.clone().into_os_string());
+        let err = open_terminal(&launcher, dir.path()).unwrap_err();
+        assert!(
+            err.contains("启动") && err.contains(&missing.to_string_lossy().into_owned()),
+            "{err}"
+        );
+        assert!(TerminalLauncher::PlatformDefault.label().contains("终端"));
     }
 }

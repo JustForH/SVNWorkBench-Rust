@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use cpui::Color;
+use cpui::{Color, Key};
 use cpui_test::{Harness, Role, Setup};
 use svnwb_app::WorkbenchApp;
 use svnwb_app::theme_registry::ThemeRegistry;
@@ -272,27 +272,367 @@ fn custom_json_theme_loads_and_switches_without_losing_state() {
 }
 
 #[test]
-fn log_panel_starts_collapsed_and_toggles_without_blocking() {
+fn terminal_panel_starts_collapsed_and_toggles_without_blocking() {
     let mut harness = harness(builtin_app("晴昼"));
-    assert!(harness.find(Role::Button, "▸ 运行日志 · 4 行").is_some());
+    assert!(harness.find(Role::Button, "▸ 终端 · 4 行").is_some());
     assert!(
         harness
-            .find(Role::Label, "SVNWorkBench 阶段 3 · 工作副本页")
+            .find(Role::Label, "SVNWorkBench 终端 · 工作副本页")
             .is_none(),
-        "折叠时日志正文不应出现在界面树里"
+        "折叠时终端正文不应出现在界面树里"
     );
 
-    harness.click(Role::Button, "▸ 运行日志 · 4 行");
-    assert!(harness.find(Role::Button, "▾ 运行日志 · 4 行").is_some());
+    harness.click(Role::Button, "▸ 终端 · 4 行");
+    assert!(harness.find(Role::Button, "▾ 终端 · 4 行").is_some());
     assert!(
         harness
-            .find(Role::Label, "SVNWorkBench 阶段 3 · 工作副本页")
+            .find(Role::Label, "SVNWorkBench 终端 · 工作副本页")
+            .is_some()
+    );
+    assert!(harness.find(Role::TextInput, "SVN 命令输入").is_some());
+    assert!(
+        harness
+            .find(Role::Button, "在系统终端打开当前工作副本")
             .is_some()
     );
 
-    harness.click(Role::Button, "清空显示");
-    assert!(harness.find(Role::Button, "▾ 运行日志 · 0 行").is_some());
-    assert!(harness.find(Role::Label, "（暂无日志）").is_some());
+    harness.click(Role::Button, "清空终端");
+    assert!(harness.find(Role::Button, "▾ 终端 · 0 行").is_some());
+    assert!(harness.find(Role::Label, "（暂无终端输出）").is_some());
+}
+
+#[test]
+fn terminal_maximizes_restores_and_reports_empty_preview_commands() {
+    let mut harness = harness(builtin_app("晴昼"));
+    harness.click(Role::Button, "▸ 终端 · 4 行");
+    assert!(harness.find(Role::Button, "放大终端").is_some());
+    assert!(!harness.app.terminal_maximized());
+    assert!(harness.find(Role::Label, "本地改动").is_some());
+
+    harness.click(Role::Button, "放大终端");
+    assert!(harness.app.terminal_maximized());
+    assert!(harness.find(Role::Button, "还原终端").is_some());
+    assert!(
+        harness.find(Role::Label, "本地改动").is_none(),
+        "放大终端时应占满右侧工作区"
+    );
+    harness.click(Role::Button, "还原终端");
+    assert!(!harness.app.terminal_maximized());
+    assert!(harness.find(Role::Label, "本地改动").is_some());
+
+    // 空命令不能静默失败：错误写入终端并给出状态栏提示。
+    harness.click(Role::TextInput, "SVN 命令输入");
+    harness.key(Key::Enter);
+    harness.frame();
+    assert!(harness.app.log_text().contains("无法执行"));
+    assert!(harness.app.log_text().contains("请输入要执行的 SVN 子命令"));
+    assert!(
+        harness
+            .app
+            .status_text()
+            .contains("请输入要执行的 SVN 子命令")
+    );
+
+    // 预览模式输入有效命令也不调用 svn，明确提示。
+    harness.click(Role::TextInput, "SVN 命令输入");
+    harness.type_text("svn status");
+    harness.key(Key::Enter);
+    harness.frame();
+    assert!(harness.app.log_text().contains("预览模式下不执行 SVN 命令"));
+    assert_eq!(harness.app.terminal_input(), "");
+    assert!(harness.app.terminal_history().is_empty());
+
+    // 预览模式点击系统终端入口只提示，不启动外部终端。
+    harness.click(Role::Button, "在系统终端打开当前工作副本");
+    harness.frame();
+    assert!(
+        harness
+            .app
+            .log_text()
+            .contains("预览模式：在系统终端打开当前工作副本")
+    );
+}
+
+#[test]
+fn terminal_completion_suggests_cycles_and_accepts_with_mouse() {
+    use cpui::Shortcut;
+
+    let mut harness = harness(builtin_app("晴昼"));
+    harness.shortcut(Shortcut::command('`'));
+    harness.frame();
+
+    // 输入前缀即显示候选，Tab 接受并补空格。
+    harness.type_text("sta");
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "sta");
+    assert!(harness.find(Role::MenuItem, "status").is_some());
+    harness.key(Key::Tab);
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "status ");
+
+    // 单候选接受后继续展示该子命令的常用选项。
+    assert!(
+        harness.find(Role::MenuItem, "--show-updates").is_some(),
+        "status 后应提示 --show-updates 等常用选项"
+    );
+    harness.key(Key::Enter);
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "");
+    assert!(harness.app.log_text().contains("预览模式下不执行 SVN 命令"));
+
+    // 多候选时点击某候选，之后 Tab 从该候选继续轮换。
+    harness.type_text("co");
+    harness.frame();
+    assert!(harness.find(Role::MenuItem, "checkout").is_some());
+    assert!(harness.find(Role::MenuItem, "commit").is_some());
+    assert!(harness.find(Role::MenuItem, "copy").is_some());
+    harness.click(Role::MenuItem, "commit");
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "commit ");
+    harness.key(Key::Tab);
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "copy ");
+    harness.key(Key::Tab);
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "checkout ");
+
+    // 选项取值补全：--depth in → infinity。
+    harness.key(Key::Enter);
+    harness.frame();
+    harness.type_text("commit --depth in");
+    harness.frame();
+    assert!(harness.find(Role::MenuItem, "infinity").is_some());
+    harness.key(Key::Tab);
+    harness.frame();
+    assert_eq!(harness.app.terminal_input(), "commit --depth infinity ");
+
+    // Esc 关闭候选，继续输入后重新显示。
+    harness.key(Key::Enter);
+    harness.frame();
+    harness.type_text("st");
+    harness.frame();
+    assert!(harness.find(Role::MenuItem, "status").is_some());
+    harness.key(Key::Escape);
+    harness.frame();
+    assert!(harness.find(Role::MenuItem, "status").is_none());
+    assert_eq!(harness.app.terminal_input(), "st");
+    harness.type_text("a");
+    harness.frame();
+    assert!(harness.find(Role::MenuItem, "status").is_some());
+}
+
+#[test]
+fn terminal_output_supports_drag_selection_and_copy() {
+    use cpui::Shortcut;
+
+    let mut harness = harness(builtin_app("晴昼"));
+    harness.click(Role::Button, "▸ 终端 · 4 行");
+    harness.frame();
+    // 输入框此时可持有键盘焦点，拖选终端文本仍应能复制终端选区而不是输入框内容。
+    let input = harness.get(Role::TextInput, "SVN 命令输入").center();
+    harness.click_at(input);
+    harness.type_text("draft");
+    harness.frame();
+
+    let first = "SVNWorkBench 终端 · 工作副本页";
+    let second = "$ svn --version --quiet   # 命令层已就绪，按需调用系统 svn";
+    let first_rect = harness.get(Role::Label, first).rect();
+    let second_rect = harness.get(Role::Label, second).rect();
+    let from = (first_rect.x + 1.0, first_rect.y + first_rect.h / 2.0);
+    let to = (
+        second_rect.x + second_rect.w - 1.0,
+        second_rect.y + second_rect.h / 2.0,
+    );
+    harness.press_at(from);
+    harness.move_to(to);
+    harness.release_at(to);
+    let expected = format!("{first}\n{second}");
+    let copied = harness.shortcut(Shortcut::command('c'));
+    assert_eq!(
+        copied.clipboard.as_deref(),
+        Some(expected.as_str()),
+        "终端输出应支持跨行拖选并复制"
+    );
+
+    // 右键菜单同样提供 Copy / Select All，且不依赖输入框焦点。
+    harness.advance(Duration::from_millis(30));
+    harness.secondary_click_at((first_rect.x + 4.0, first_rect.y + first_rect.h / 2.0));
+    harness.advance(Duration::from_millis(30));
+    let menu_items: Vec<String> = harness
+        .all(Role::MenuItem)
+        .iter()
+        .filter_map(|element| element.name().map(str::to_owned))
+        .collect();
+    assert!(
+        menu_items.iter().any(|name| name == "Copy")
+            && menu_items.iter().any(|name| name == "Select All"),
+        "终端选区右键应显示复制/全选菜单，实际：{menu_items:?}"
+    );
+    let copied_menu = harness.click(Role::MenuItem, "Copy");
+    harness.advance(Duration::from_millis(30));
+    assert_eq!(
+        copied_menu.clipboard.as_deref(),
+        Some(expected.as_str()),
+        "右键菜单 Copy 应复制终端跨行选区"
+    );
+
+    // 双击选词同样基于终端行文本生效。
+    harness.advance(Duration::from_millis(700));
+    let word_point = (first_rect.x + 6.0, first_rect.y + first_rect.h / 2.0);
+    harness.click_at(word_point);
+    harness.click_at(word_point);
+    let copied_word = harness.shortcut(Shortcut::command('c'));
+    assert_eq!(
+        copied_word.clipboard.as_deref(),
+        Some("SVNWorkBench"),
+        "双击终端文本应选中一个词并可复制"
+    );
+
+    // 右键菜单全选后可继续用快捷键复制全部终端输出。
+    harness.advance(Duration::from_millis(700));
+    harness.secondary_click_at((first_rect.x + 4.0, first_rect.y + first_rect.h / 2.0));
+    harness.advance(Duration::from_millis(30));
+    harness.click(Role::MenuItem, "Select All");
+    harness.frame();
+    let copied_all = harness.shortcut(Shortcut::command('c'));
+    let all_text = copied_all.clipboard.expect("全选复制应写入剪贴板");
+    assert!(all_text.contains("SVNWorkBench 终端 · 工作副本页"));
+    assert!(all_text.contains("$ svn --version --quiet"));
+    assert_eq!(
+        all_text.lines().count(),
+        4,
+        "全选应覆盖全部终端输出，实际：{all_text:?}"
+    );
+}
+
+#[test]
+fn terminal_scrolls_to_bottom_quickly() {
+    use cpui::Key;
+
+    let mut harness = harness(builtin_app("晴昼"));
+    harness.click(Role::Button, "▸ 终端 · 4 行");
+    harness.frame();
+
+    // 滚动到底部图标位于标题栏放大终端图标之后，而不是悬浮在窗口角落。
+    let maximize = harness.get(Role::Button, "放大终端").rect();
+    let scroll_button = harness.get(Role::Button, "滚动到底部").rect();
+    assert!(
+        scroll_button.x > maximize.x + maximize.w - 1.0,
+        "滚动到底部应紧跟在放大终端图标之后: maximize={maximize:?}, scroll={scroll_button:?}"
+    );
+    assert!(
+        (scroll_button.y + scroll_button.h / 2.0 - (maximize.y + maximize.h / 2.0)).abs() < 2.0,
+        "滚动到底部应与放大终端图标处于同一行"
+    );
+
+    // 预览模式下每个命令都会追加一行提示，制造可滚动输出。
+    for index in 0..18 {
+        let input = harness.get(Role::TextInput, "SVN 命令输入").center();
+        harness.click_at(input);
+        harness.type_text(&format!("status {index}"));
+        harness.key(Key::Enter);
+        harness.frame();
+    }
+    let bottom_label = |harness: &Harness<WorkbenchApp>| {
+        harness
+            .all(Role::Label)
+            .into_iter()
+            .filter(|element| {
+                element.name() == Some("预览模式下不执行 SVN 命令") && element.rect().x < 500.0
+            })
+            .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+            .expect("终端输出行")
+            .rect()
+    };
+    let before = bottom_label(&harness);
+    harness.scroll_at(
+        (before.x + before.w / 2.0, before.y + before.h / 2.0),
+        0.0,
+        -220.0,
+    );
+    harness.frame();
+    let scrolled = bottom_label(&harness);
+    assert!(
+        scrolled.y > before.y,
+        "向上滚动后输出应离开底部: before={before:?}, scrolled={scrolled:?}"
+    );
+
+    harness.click(Role::Button, "滚动到底部");
+    harness.frame();
+    harness.frame();
+    let restored = bottom_label(&harness);
+    assert!(
+        (restored.y - before.y).abs() < 1.0,
+        "点击滚动到底部后应回到最新输出: before={before:?}, restored={restored:?}"
+    );
+
+    // 回到底部后恢复跟随新输出。
+    let input = harness.get(Role::TextInput, "SVN 命令输入").center();
+    harness.click_at(input);
+    harness.type_text("status final");
+    harness.key(Key::Enter);
+    harness.frame();
+    assert!(harness.app.log_text().contains("预览模式下不执行 SVN 命令"));
+    let followed = bottom_label(&harness);
+    assert!(
+        followed.y >= restored.y,
+        "回到底部后新输出应继续跟随: restored={restored:?}, followed={followed:?}"
+    );
+    assert!(harness.find(Role::Button, "滚动到底部").is_some());
+}
+
+#[test]
+fn terminal_shortcut_focuses_input_and_keeps_layout_in_bounds() {
+    use cpui::Shortcut;
+
+    let mut harness = harness(builtin_app("晴昼"));
+    harness.shortcut(Shortcut::command('`'));
+    harness.frame();
+    assert!(harness.app.log_panel_expanded());
+    assert!(
+        harness
+            .find(Role::Button, "在系统终端打开当前工作副本")
+            .is_some()
+    );
+    let input = harness.get(Role::TextInput, "SVN 命令输入").rect();
+    assert!(input.h > 0.0 && input.y + input.h <= 780.0, "{input:?}");
+
+    // Ctrl+` 呼出后输入框自动聚焦：无需点击即可直接输入命令。
+    harness.type_text("status");
+    assert_eq!(harness.app.terminal_input(), "status");
+    harness.key(Key::Enter);
+    harness.frame();
+    assert!(harness.app.log_text().contains("预览模式下不执行 SVN 命令"));
+    assert_eq!(harness.app.terminal_input(), "");
+
+    // 放大后标题栏、输出区与输入行都应位于窗口内且输入行不被挤出。
+    harness.click(Role::Button, "放大终端");
+    harness.frame();
+    assert!(harness.app.terminal_maximized());
+    let input = harness.get(Role::TextInput, "SVN 命令输入").rect();
+    let toggle = harness
+        .all(Role::Button)
+        .into_iter()
+        .find(|e| e.name() == Some("还原终端"))
+        .expect("restore button")
+        .rect();
+    assert!(input.y > toggle.y, "输入行应位于标题栏下方");
+    assert!(input.y + input.h <= 780.0, "输入行不应超出窗口: {input:?}");
+    assert!(
+        input.y + input.h <= 780.0 - 20.0,
+        "输入行应位于状态栏上方: {input:?}"
+    );
+
+    // 输入框聚焦时按 Ctrl+` 收起，再按一次恢复展开并重新聚焦。
+    harness.shortcut(Shortcut::command('`'));
+    harness.frame();
+    assert!(!harness.app.log_panel_expanded());
+    assert!(!harness.app.terminal_maximized());
+    harness.shortcut(Shortcut::command('`'));
+    harness.frame();
+    assert!(harness.app.log_panel_expanded());
+    harness.type_text("info");
+    assert_eq!(harness.app.terminal_input(), "info");
 }
 
 #[test]

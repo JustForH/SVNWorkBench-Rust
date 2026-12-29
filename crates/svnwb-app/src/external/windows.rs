@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
@@ -57,4 +57,19 @@ pub(super) fn open_with_default_app(path: &Path) -> Result<(), String> {
     // SAFETY: 与上面成功的 `CoInitializeEx` 调用配对。
     unsafe { CoUninitialize() };
     result
+}
+
+/// 在系统终端中打开指定目录：优先 Windows Terminal，其次退回 cmd 控制台窗口。
+pub(super) fn open_terminal(dir: &Path) -> Result<(), String> {
+    let wt_args = [OsString::from("-d"), dir.as_os_str().to_os_string()];
+    match super::spawn_detached(OsStr::new("wt.exe"), &wt_args, Some(dir)) {
+        Ok(()) => Ok(()),
+        Err(wt_err) => {
+            let command = format!("cd /d \"{}\"", dir.display());
+            let cmd_args = [OsString::from("/K"), OsString::from(command)];
+            super::spawn_detached(OsStr::new("cmd.exe"), &cmd_args, Some(dir)).map_err(|cmd_err| {
+                format!("启动 Windows Terminal 失败（{wt_err}）；启动 cmd.exe 失败（{cmd_err}）")
+            })
+        }
+    }
 }

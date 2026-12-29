@@ -196,6 +196,8 @@ pub enum SvnOp {
         paths: Vec<String>,
         force: bool,
     },
+    /// 终端直接输入的子命令：参数已解析为数组，不经过 shell，`cwd` 为当前工作副本。
+    Raw { wc: PathBuf, args: Vec<String> },
 }
 
 /// `svn log` 默认条数。
@@ -230,6 +232,7 @@ impl SvnOp {
             Self::ReverseMerge { .. } => "reversemerge",
             Self::Lock { .. } => "lock",
             Self::Unlock { .. } => "unlock",
+            Self::Raw { .. } => "raw",
         }
     }
 
@@ -259,6 +262,7 @@ impl SvnOp {
             Self::ReverseMerge { .. } => "撤销版本改动",
             Self::Lock { .. } => "锁定文件",
             Self::Unlock { .. } => "解锁文件",
+            Self::Raw { .. } => "终端命令",
         }
     }
 
@@ -309,7 +313,8 @@ impl SvnOp {
             | Self::Relocate { wc, .. }
             | Self::ReverseMerge { wc, .. }
             | Self::Lock { wc, .. }
-            | Self::Unlock { wc, .. } => non_empty(from_path(wc)),
+            | Self::Unlock { wc, .. }
+            | Self::Raw { wc, .. } => non_empty(from_path(wc)),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => non_empty(from_path(wc)),
                 LogSource::Url(url) => non_empty(from_url(url)),
@@ -492,6 +497,15 @@ impl SvnOp {
                     return Err("请先勾选要解锁的文件".to_owned());
                 }
             }
+            Self::Raw { wc, args } => {
+                check_wc(wc)?;
+                if args.is_empty() {
+                    return Err("请输入要执行的 SVN 命令（例如 status、info 或 update）".to_owned());
+                }
+                if args.iter().any(|arg| arg.contains('\0')) {
+                    return Err("命令参数不能包含空字符".to_owned());
+                }
+            }
         }
         Ok(())
     }
@@ -623,6 +637,7 @@ impl SvnOp {
                 args.push(dst.to_string_lossy().into_owned());
                 args
             }
+            Self::Raw { args, .. } => args.clone(),
         }
     }
 
@@ -650,7 +665,8 @@ impl SvnOp {
             | Self::Relocate { wc, .. }
             | Self::ReverseMerge { wc, .. }
             | Self::Lock { wc, .. }
-            | Self::Unlock { wc, .. } => Some(wc.as_path()),
+            | Self::Unlock { wc, .. }
+            | Self::Raw { wc, .. } => Some(wc.as_path()),
             Self::Log { source, .. } => match source {
                 LogSource::WorkCopy(wc) => Some(wc.as_path()),
                 LogSource::Url(_) => None,
@@ -734,6 +750,32 @@ mod tests {
                 "src/a.c"
             ]
         );
+    }
+
+    #[test]
+    fn raw_command_keeps_argument_array_and_validates() {
+        let wc = temp_wc();
+        let op = SvnOp::Raw {
+            wc: wc.clone(),
+            args: vec!["status".into(), "路径 with space".into()],
+        };
+        assert_eq!(op.mode_key(), "raw");
+        assert_eq!(op.mode_label(), "终端命令");
+        assert_eq!(op.target_name(), wc.file_name().unwrap().to_string_lossy());
+        assert_eq!(op.base_args(), vec!["status", "路径 with space"]);
+        assert_eq!(op.cwd(), Some(wc.as_path()));
+        assert!(op.validate().is_ok());
+
+        let empty = SvnOp::Raw {
+            wc,
+            args: Vec::new(),
+        };
+        assert!(empty.validate().is_err());
+        let bad_wc = SvnOp::Raw {
+            wc: PathBuf::from("/definitely/not/here"),
+            args: vec!["info".into()],
+        };
+        assert!(bad_wc.validate().is_err());
     }
 
     #[test]

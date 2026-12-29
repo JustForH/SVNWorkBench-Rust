@@ -7,7 +7,7 @@ use svnwb_core::encoding::DiffStats;
 use svnwb_core::status::ChangeEntry;
 use svnwb_core::xml::{Info, ListEntry, LogEntry};
 
-/// 运行日志标签（与界面颜色对应）。
+/// 日志标签（终端输出按此着色）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogKind {
     Cmd,

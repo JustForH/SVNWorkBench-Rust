@@ -455,7 +455,7 @@ pub struct TreeBackgrounds {
     pub gray: Rgb,
 }
 
-/// 运行日志语义色。
+/// 终端/日志语义色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogColors {
     pub cmd: Rgb,

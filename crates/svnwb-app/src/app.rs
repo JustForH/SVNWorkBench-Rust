@@ -13,16 +13,16 @@ use std::time::{Duration, Instant};
 
 use cpui::{
     Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
-    Locale, Options, Painter, Place, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, Window,
-    accesskit::Role,
+    Locale, Options, Painter, Place, Rect, Response, Shortcut, Side, Sizing, Style, Theme, Ui,
+    Window, accesskit::Role,
 };
 use svnwb_config::{
     CAT_WINDOW_DEFAULT_HEIGHT, CAT_WINDOW_DEFAULT_WIDTH, CAT_WINDOW_MAX_HEIGHT,
-    CAT_WINDOW_MAX_WIDTH, CAT_WINDOW_MIN_HEIGHT, CAT_WINDOW_MIN_WIDTH, COMMIT_HISTORY_LIMIT,
-    ConfigStore, DIFF_WINDOW_DEFAULT_HEIGHT, DIFF_WINDOW_DEFAULT_WIDTH, DIFF_WINDOW_MAX_HEIGHT,
-    DIFF_WINDOW_MAX_WIDTH, DIFF_WINDOW_MIN_HEIGHT, DIFF_WINDOW_MIN_WIDTH, RECENT_WC_LIMIT, WcEntry,
-    normalize_wc_alias, normalize_wc_entries, normalize_wc_path, push_commit_message_history,
-    push_recent_wc_entry,
+    CAT_WINDOW_MAX_WIDTH, CAT_WINDOW_MIN_HEIGHT, CAT_WINDOW_MIN_WIDTH, COMMAND_HISTORY_LIMIT,
+    COMMIT_HISTORY_LIMIT, ConfigStore, DIFF_WINDOW_DEFAULT_HEIGHT, DIFF_WINDOW_DEFAULT_WIDTH,
+    DIFF_WINDOW_MAX_HEIGHT, DIFF_WINDOW_MAX_WIDTH, DIFF_WINDOW_MIN_HEIGHT, DIFF_WINDOW_MIN_WIDTH,
+    RECENT_WC_LIMIT, WcEntry, normalize_wc_alias, normalize_wc_entries, normalize_wc_path,
+    push_command_history, push_commit_message_history, push_recent_wc_entry,
 };
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
@@ -116,7 +116,7 @@ enum NoticeKind {
     Info,
 }
 
-/// 运行日志行类型。
+/// 终端输出行类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogKind {
     Cmd,
@@ -133,10 +133,17 @@ struct LogLine {
     kind: LogKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalOpenKind {
+    DefaultApp,
+    Terminal,
+}
+
 struct ExternalOpenResult {
     display: String,
     label: String,
     result: Result<(), String>,
+    kind: ExternalOpenKind,
 }
 
 enum ThemeAction {
@@ -557,6 +564,7 @@ enum PendingKind {
     UpdateToRevision {
         rev: String,
     },
+    Terminal,
     Cleanup,
     Resolve {
         count: usize,
@@ -772,6 +780,135 @@ struct CommitHistoryDropdownState {
     panel_rect: Option<Rect>,
 }
 
+/// 终端命令补全候选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminalCompletion {
+    /// 接受后插入输入框的文本。
+    insert: String,
+    /// 候选项说明。
+    description: &'static str,
+}
+
+/// 终端补全候选集合与替换范围。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminalCompletions {
+    /// 当前 token 在输入框中的字节范围。
+    range: Range<usize>,
+    /// 是否在候选后补空格，方便继续输入参数。
+    add_space: bool,
+    candidates: Vec<TerminalCompletion>,
+}
+
+/// 一次 Tab 补全后的候选轮换状态；继续按 Tab 在多个候选之间切换。
+#[derive(Debug, Clone)]
+struct TerminalCompletionCycle {
+    candidates: Vec<TerminalCompletion>,
+    index: usize,
+    /// 当前已插入文本在输入框中的范围（含可选空格），再次替换时使用。
+    range: Range<usize>,
+    add_space: bool,
+    /// 插入后的完整输入内容，用于判断用户是否继续编辑。
+    input: String,
+    /// 插入后的光标位置。
+    caret: usize,
+}
+
+/// 终端补全浮层的交互状态：点击浮层内部时跨过 press/release 两帧保持可见。
+#[derive(Debug, Clone, Copy, Default)]
+struct TerminalCompletionPopupState {
+    pressed_inside: bool,
+    panel_rect: Option<Rect>,
+}
+
+/// 终端输出行高（与单行文本高度一致，便于选区按行定位）。
+const TERMINAL_LINE_HEIGHT: f32 = 20.0;
+
+/// 终端文本选区坐标：行号 + 行内字节偏移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSelectionPos {
+    row: usize,
+    byte: usize,
+}
+
+/// 终端输出文本的跨行选区状态（与差异视图相同的拖选/双击/右键复制体验）。
+#[derive(Debug, Clone, Default)]
+struct TerminalSelection {
+    anchor: Option<TerminalSelectionPos>,
+    focus: Option<TerminalSelectionPos>,
+    dragging: bool,
+    /// 按下时的指针位置；同帧多趟绘制或未移动指针时不把双击选词改写成单点拖选。
+    drag_origin: Option<(f32, f32)>,
+    last_press: Option<(Duration, (f32, f32), u32)>,
+    menu_target: Option<Response>,
+}
+
+impl TerminalSelection {
+    fn normalized(&self) -> Option<(TerminalSelectionPos, TerminalSelectionPos)> {
+        let (anchor, focus) = (self.anchor?, self.focus?);
+        let key = |pos: TerminalSelectionPos| (pos.row, pos.byte);
+        Some(if key(anchor) <= key(focus) {
+            (anchor, focus)
+        } else {
+            (focus, anchor)
+        })
+    }
+
+    fn has_selection(&self) -> bool {
+        self.normalized()
+            .is_some_and(|(start, end)| start.row != end.row || start.byte != end.byte)
+    }
+
+    fn clear(&mut self) {
+        self.anchor = None;
+        self.focus = None;
+        self.dragging = false;
+        self.drag_origin = None;
+        self.menu_target = None;
+    }
+
+    fn range_for_line(&self, row: usize, text: &str) -> Option<Range<usize>> {
+        let (start, end) = self.normalized()?;
+        terminal_selection_row_range(start, end, row, text)
+    }
+
+    fn selected_text(&self, lines: &[LogLine]) -> String {
+        let Some((start, end)) = self.normalized() else {
+            return String::new();
+        };
+        if start.row >= lines.len() {
+            return String::new();
+        }
+        let last = end.row.min(lines.len().saturating_sub(1));
+        let mut copied = Vec::new();
+        for (row, line) in lines
+            .iter()
+            .enumerate()
+            .skip(start.row)
+            .take(last - start.row + 1)
+        {
+            if let Some(range) = terminal_selection_row_range(start, end, row, &line.text) {
+                copied.push(line.text[range].to_owned());
+            } else {
+                // 选区覆盖到的空白行 / 空片段也保留一个换行，避免复制结果吞掉空行。
+                copied.push(String::new());
+            }
+        }
+        copied.join("\n")
+    }
+}
+
+/// 终端逻辑行按可用宽度折行后的一个视觉行，用于渲染与指针命中映射。
+#[derive(Debug, Clone, Copy)]
+struct TerminalLineHit {
+    /// 所属逻辑行号（`log_lines` 下标）。
+    row: usize,
+    /// 本视觉行在逻辑行文本中的字节起点。
+    start: usize,
+    /// 本视觉行在逻辑行文本中的字节终点（不含）。
+    end: usize,
+    response: Response,
+}
+
 /// 主应用状态。所有界面状态都由应用持有，主题切换只换颜色、不重建状态。
 pub struct WorkbenchApp {
     started_at: Instant,
@@ -813,6 +950,18 @@ pub struct WorkbenchApp {
     wc_loading_done: Option<String>,
     commit_message: String,
     commit_message_history: Vec<String>,
+    terminal_input: String,
+    terminal_history: Vec<String>,
+    terminal_history_index: Option<usize>,
+    terminal_draft: String,
+    terminal_input_focused: bool,
+    terminal_maximized: bool,
+    terminal_focus_requested: bool,
+    terminal_completion_cycle: Option<TerminalCompletionCycle>,
+    terminal_completion_dismissed: bool,
+    terminal_completion_last_input: String,
+    terminal_selection: TerminalSelection,
+    terminal_launcher: external::TerminalLauncher,
     trust_cert: bool,
     external_opener: external::OpenLauncher,
     external_open_tx: Sender<ExternalOpenResult>,
@@ -982,6 +1131,10 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().commit_message_history.clone())
             .unwrap_or_default();
+        let terminal_history = config
+            .as_ref()
+            .map(|store| store.settings().command_history.clone())
+            .unwrap_or_default();
         let (external_open_tx, external_open_rx) = mpsc::channel();
 
         Self {
@@ -1017,6 +1170,18 @@ impl WorkbenchApp {
             wc_loading_done: startup_pending.then(|| "工作副本已就绪".to_owned()),
             commit_message: String::new(),
             commit_message_history,
+            terminal_input: String::new(),
+            terminal_history,
+            terminal_history_index: None,
+            terminal_draft: String::new(),
+            terminal_input_focused: false,
+            terminal_maximized: false,
+            terminal_focus_requested: false,
+            terminal_completion_cycle: None,
+            terminal_completion_dismissed: false,
+            terminal_completion_last_input: String::new(),
+            terminal_selection: TerminalSelection::default(),
+            terminal_launcher: external::TerminalLauncher::PlatformDefault,
             trust_cert,
             external_opener: external::OpenLauncher::PlatformDefault,
             external_open_tx,
@@ -1108,6 +1273,13 @@ impl WorkbenchApp {
         self
     }
 
+    /// 覆盖“在系统终端中打开工作副本”的终端程序；不设置时按平台选择。
+    /// 测试可注入脚本，避免真的弹出终端窗口。
+    pub fn with_terminal_launcher(mut self, program: impl Into<OsString>) -> Self {
+        self.terminal_launcher = external::TerminalLauncher::Program(program.into());
+        self
+    }
+
     /// 使用示例改动数据（不调用 svn），保留阶段 1 的列表/弹窗交互测试路径。
     pub fn with_preview_data(mut self) -> Self {
         self.preview_data = true;
@@ -1152,12 +1324,27 @@ impl WorkbenchApp {
         &self.status_text
     }
 
-    /// 运行日志栏当前是否展开（测试/只读检查）。
+    /// 终端面板当前是否展开（兼容旧访问器命名，测试/只读检查）。
     pub fn log_panel_expanded(&self) -> bool {
         self.log_expanded
     }
 
-    /// 当前界面运行日志文本（不含磁盘文件，仅内存事件）。
+    /// 终端面板是否已放大占满右侧工作区（测试/只读检查）。
+    pub fn terminal_maximized(&self) -> bool {
+        self.terminal_maximized && self.log_expanded
+    }
+
+    /// 终端输入框当前内容。
+    pub fn terminal_input(&self) -> &str {
+        &self.terminal_input
+    }
+
+    /// 终端命令历史（最新在前、已去重）。
+    pub fn terminal_history(&self) -> &[String] {
+        &self.terminal_history
+    }
+
+    /// 当前界面终端输出文本（不含磁盘文件，仅内存事件）。
     pub fn log_text(&self) -> String {
         self.log_lines
             .iter()
@@ -1212,6 +1399,7 @@ impl WorkbenchApp {
         if self.log_lines.len() > 2000 {
             let excess = self.log_lines.len() - 2000;
             self.log_lines.drain(..excess);
+            self.terminal_selection.clear();
         }
     }
 
@@ -1765,7 +1953,7 @@ impl WorkbenchApp {
         self.note_svn_task_started();
     }
 
-    /// 启动 SVN 命令时自动展开运行日志栏；若用户已手动展开则保持不动。
+    /// 启动 SVN 命令时自动展开终端；若用户已手动展开则保持不动。
     fn note_svn_task_started(&mut self) {
         if !self.log_expanded {
             self.log_expanded = true;
@@ -1773,18 +1961,43 @@ impl WorkbenchApp {
         }
     }
 
-    /// 手动开合运行日志栏：清除自动折叠标记，之后任务结束不再自动改变。
+    /// 手动开合终端：清除自动折叠标记，之后任务结束不再自动改变。
     fn toggle_log_panel_manual(&mut self) {
         self.log_expanded = !self.log_expanded;
         self.log_auto_open = false;
+        if self.log_expanded {
+            self.terminal_focus_requested = true;
+            self.terminal_completion_cycle = None;
+            self.terminal_completion_dismissed = false;
+        } else {
+            self.terminal_maximized = false;
+            self.terminal_focus_requested = false;
+            self.terminal_input_focused = false;
+            self.terminal_completion_cycle = None;
+            self.terminal_completion_dismissed = false;
+        }
     }
 
-    /// 全部任务链结束后，仅折叠由任务自动展开的日志栏。
+    /// 放大/还原终端面板；放大时占满右侧工作区，折叠状态会被展开。
+    fn toggle_terminal_maximized(&mut self) {
+        if !self.log_expanded {
+            self.log_expanded = true;
+        }
+        self.log_auto_open = false;
+        self.terminal_maximized = !self.terminal_maximized;
+        self.terminal_focus_requested = true;
+    }
+
+    /// 全部任务链结束后，仅折叠由任务自动展开的终端。
     fn maybe_collapse_svn_log(&mut self) {
         if self.log_auto_open && !self.preview_data && !self.hub.is_busy() && self.pending.is_none()
         {
             self.log_expanded = false;
             self.log_auto_open = false;
+            self.terminal_maximized = false;
+            self.terminal_input_focused = false;
+            self.terminal_completion_cycle = None;
+            self.terminal_completion_dismissed = false;
         }
     }
 
@@ -2089,6 +2302,105 @@ impl WorkbenchApp {
         }
     }
 
+    /// 记录一条成功提交的终端命令到历史并落盘。
+    fn record_terminal_command(&mut self, command: &str) {
+        let next = push_command_history(&self.terminal_history, command, COMMAND_HISTORY_LIMIT);
+        if next == self.terminal_history {
+            return;
+        }
+        self.terminal_history = next.clone();
+        if let Some(config) = &mut self.config
+            && let Err(err) = config.set_command_history(&next)
+        {
+            self.append_log(LogKind::Warn, format!("保存终端命令历史失败: {err}"));
+        }
+    }
+
+    /// 上翻终端命令历史（最新在前）。首次上翻会暂存当前输入。
+    fn terminal_history_up(&mut self) {
+        if self.terminal_history.is_empty() {
+            return;
+        }
+        match self.terminal_history_index {
+            None => {
+                self.terminal_draft = self.terminal_input.clone();
+                self.terminal_history_index = Some(0);
+                self.terminal_input = self.terminal_history[0].clone();
+            }
+            Some(index) if index + 1 < self.terminal_history.len() => {
+                let next = index + 1;
+                self.terminal_history_index = Some(next);
+                self.terminal_input = self.terminal_history[next].clone();
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// 下翻终端命令历史；回到最新一条之后恢复暂存的输入。
+    fn terminal_history_down(&mut self) {
+        let Some(index) = self.terminal_history_index else {
+            return;
+        };
+        if index > 0 {
+            let next = index - 1;
+            self.terminal_history_index = Some(next);
+            self.terminal_input = self.terminal_history[next].clone();
+        } else {
+            self.terminal_history_index = None;
+            self.terminal_input = std::mem::take(&mut self.terminal_draft);
+        }
+    }
+
+    /// 提交终端输入：解析为参数数组，不经过 shell，直接以当前工作副本为 cwd 调用 svn。
+    fn submit_terminal_command(&mut self) {
+        let raw = std::mem::take(&mut self.terminal_input);
+        self.terminal_history_index = None;
+        self.terminal_draft.clear();
+        self.terminal_completion_cycle = None;
+        self.terminal_completion_dismissed = false;
+        let command = raw.trim().to_owned();
+        let args = match parse_terminal_command(&command) {
+            Ok(args) => args,
+            Err(err) => {
+                self.append_log(LogKind::Err, format!("无法执行：{err}"));
+                self.status_text = format!("就绪 · {err}");
+                self.toast = Some((err, NoticeKind::Error));
+                return;
+            }
+        };
+        if self.preview_data {
+            const MESSAGE: &str = "预览模式下不执行 SVN 命令";
+            self.append_log(LogKind::Warn, MESSAGE);
+            self.status_text = format!("就绪 · {MESSAGE}");
+            self.toast = Some((MESSAGE.to_owned(), NoticeKind::Warn));
+            return;
+        }
+        if self.hub.is_busy() || self.pending.is_some() || self.ask.is_some() {
+            const MESSAGE: &str = "已有任务在运行，请等待完成或取消后再执行命令";
+            self.append_log(LogKind::Warn, MESSAGE);
+            self.status_text = format!("就绪 · {MESSAGE}");
+            self.toast = Some((MESSAGE.to_owned(), NoticeKind::Warn));
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径再执行命令");
+            return;
+        };
+        if !wc.is_dir() {
+            self.notify(
+                NoticeKind::Warn,
+                format!("工作副本目录不存在: {}", wc.display()),
+            );
+            return;
+        }
+        // 用户主动在终端提交的命令：终端保持展开，不随任务结束自动折叠。
+        self.log_expanded = true;
+        self.log_auto_open = false;
+        if self.start_op(SvnOp::Raw { wc, args }, PendingKind::Terminal) {
+            self.record_terminal_command(&command);
+        }
+    }
+
     fn push_svn_log(&mut self, kind: SvnLogKind, text: &str) {
         let kind = match kind {
             SvnLogKind::Cmd => LogKind::Cmd,
@@ -2107,7 +2419,17 @@ impl WorkbenchApp {
         }
         while let Some(event) = self.hub.try_recv() {
             match event {
-                SvnEvent::Log { text, kind, .. } => self.push_svn_log(kind, &text),
+                SvnEvent::Log { text, kind, .. } => {
+                    // 自动刷新状态列表是 GUI 内部任务：实际仍按统一装饰执行，
+                    // 但不再把附加了 --non-interactive/证书参数的内部 status 命令行刷进终端。
+                    let internal_status_refresh =
+                        matches!(self.pending, Some(PendingKind::Status { .. }))
+                            && kind == SvnLogKind::Cmd
+                            && text.contains(" status --xml");
+                    if !internal_status_refresh {
+                        self.push_svn_log(kind, &text);
+                    }
+                }
                 SvnEvent::AskAuth { message, .. } => {
                     self.ask = Some(AskDialog::Auth {
                         message,
@@ -2195,7 +2517,7 @@ impl WorkbenchApp {
             err.message.lines().next().unwrap_or("任务失败").to_owned(),
             NoticeKind::Error,
         ));
-        self.status_text = "就绪 · 任务失败（详情见运行日志）".into();
+        self.status_text = "就绪 · 任务失败（详情见终端）".into();
     }
 
     fn on_task_success(&mut self, pending: Option<PendingKind>, value: TaskResult) {
@@ -2411,6 +2733,10 @@ impl WorkbenchApp {
             }
             (Some(PendingKind::Unlock { count }), TaskResult::Completed) => {
                 self.notify(NoticeKind::Ok, format!("已解锁 {count} 个文件"));
+                self.start_status(true);
+            }
+            (Some(PendingKind::Terminal), TaskResult::Completed) => {
+                // 终端命令执行完成后自动刷新工作副本状态列表。
                 self.start_status(true);
             }
             (Some(PendingKind::Export), TaskResult::Exported(path)) => {
@@ -3861,6 +4187,52 @@ impl WorkbenchApp {
                 display,
                 label,
                 result,
+                kind: ExternalOpenKind::DefaultApp,
+            });
+        });
+    }
+
+    /// 兜底入口：在系统终端中打开当前工作副本目录。
+    fn open_workspace_in_system_terminal(&mut self) {
+        if self.preview_data {
+            self.notify(
+                NoticeKind::Info,
+                "预览模式：在系统终端打开当前工作副本（真实工作副本可用）",
+            );
+            return;
+        }
+        let Some(wc) = self.current_wc() else {
+            self.notify(NoticeKind::Warn, "请先填写工作副本路径");
+            return;
+        };
+        if !wc.is_dir() {
+            self.notify(
+                NoticeKind::Warn,
+                format!("工作副本目录不存在: {}", wc.display()),
+            );
+            return;
+        }
+        let launcher = self.terminal_launcher.clone();
+        let display = wc.to_string_lossy().into_owned();
+        let label = wc
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| display.clone());
+        self.append_log(
+            LogKind::Info,
+            format!("调用系统终端（{}）打开：{display}", launcher.label()),
+        );
+        self.status_text = format!("正在系统终端中打开：{label}");
+        self.external_open_pending += 1;
+        let tx = self.external_open_tx.clone();
+        std::thread::spawn(move || {
+            let result = external::open_terminal(&launcher, &wc);
+            let _ = tx.send(ExternalOpenResult {
+                display,
+                label,
+                result,
+                kind: ExternalOpenKind::Terminal,
             });
         });
     }
@@ -3868,16 +4240,27 @@ impl WorkbenchApp {
     fn drain_external_open_results(&mut self) {
         while let Ok(done) = self.external_open_rx.try_recv() {
             self.external_open_pending = self.external_open_pending.saturating_sub(1);
-            match done.result {
-                Ok(()) => {
+            match (done.kind, done.result) {
+                (ExternalOpenKind::DefaultApp, Ok(())) => {
                     self.status_text = format!("已用默认程序打开：{}", done.label);
                     self.append_log(LogKind::Ok, format!("系统默认程序已打开：{}", done.display));
                 }
-                Err(err) => {
+                (ExternalOpenKind::DefaultApp, Err(err)) => {
                     self.status_text = format!("打开失败：{}", done.label);
                     self.notify(
                         NoticeKind::Error,
                         format!("打开失败（{}）：{err}", done.label),
+                    );
+                }
+                (ExternalOpenKind::Terminal, Ok(())) => {
+                    self.status_text = format!("已在系统终端中打开：{}", done.label);
+                    self.append_log(LogKind::Ok, format!("系统终端已打开：{}", done.display));
+                }
+                (ExternalOpenKind::Terminal, Err(err)) => {
+                    self.status_text = format!("打开系统终端失败：{}", done.label);
+                    self.notify(
+                        NoticeKind::Error,
+                        format!("打开失败（在系统终端打开 {}）：{err}", done.label),
                     );
                 }
             }
@@ -4425,9 +4808,9 @@ impl WorkbenchApp {
                         }
                         if ui
                             .menu_item(if self.log_expanded {
-                                "收起运行日志"
+                                "收起终端"
                             } else {
-                                "展开运行日志"
+                                "展开终端"
                             })
                             .icon(IconName::PanelBottom)
                             .clicked()
@@ -4948,66 +5331,497 @@ impl WorkbenchApp {
     }
 
     fn draw_log_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        let theme = ui.theme();
-        ui.column().w_fill().gap(4.0).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(theme.row_height - 4.0)
-                .gap(theme.spacing - 2.0)
-                .items_center()
-                .children(|ui| {
-                    let arrow = if self.log_expanded { "▾" } else { "▸" };
-                    if ui
-                        .button(format!("{arrow} 运行日志 · {} 行", self.log_lines.len()))
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        self.toggle_log_panel_manual();
-                    }
-                    ui.text("执行 SVN 命令时自动展开，完成后自动折叠")
-                        .text_size(13.5)
-                        .text_color(color(palette.dim));
-                    ui.spacer();
-                    if ui
-                        .button("清空显示")
-                        .icon(IconName::Eraser)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        self.log_lines.clear();
-                        self.status_text = "已清空日志显示".into();
-                    }
-                });
+        self.draw_terminal_panel(ui, palette, false);
+    }
 
-            if self.log_expanded {
-                let palette_snapshot = palette.clone();
-                ui.column()
+    fn draw_terminal_maximized(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        self.draw_terminal_panel(ui, palette, true);
+    }
+
+    /// 底部可呼出的终端面板；`maximized` 时占满右侧工作区。
+    fn draw_terminal_panel(&mut self, ui: &mut Ui<'_>, palette: &Palette, maximized: bool) {
+        let theme = ui.theme();
+        // 输出区左右内边距、边框与滚动条占用的宽度余量；用外层已知宽度预先折行，
+        // 避免滚动容器内首帧拿不到已测量宽度而把面板撑宽。
+        let terminal_wrap_width = (ui.available_width() - 32.0).max(1.0);
+        let expanded = self.log_expanded;
+        let is_maximized = maximized && expanded;
+        if !expanded {
+            self.terminal_input_focused = false;
+        }
+        let line_count = self.log_lines.len();
+        let dot_rgb = if self.hub.is_busy() || self.pending.is_some() {
+            palette.log.warn
+        } else if self.preview_data {
+            palette.muted
+        } else {
+            palette.log.ok
+        };
+        let work_dir = self
+            .current_wc()
+            .map(|wc| format!("工作目录：{}", wc.display()))
+            .unwrap_or_else(|| "未设置工作副本".to_owned());
+        let mut toggle_clicked = false;
+        let mut clear_clicked = false;
+        let mut maximize_clicked = false;
+        let mut scroll_bottom_clicked = false;
+        let mut system_terminal_clicked = false;
+        let mut submit_clicked = false;
+        let mut history_step = 0_i8;
+        let focus_request = self.terminal_focus_requested;
+        if focus_request && expanded {
+            self.terminal_focus_requested = false;
+        }
+
+        let palette_snapshot = palette.clone();
+        let mut completion_cycle = self.terminal_completion_cycle.clone();
+        let mut completion_dismissed = self.terminal_completion_dismissed;
+        let mut completion_last_input = self.terminal_completion_last_input.clone();
+        let mut terminal_selection = std::mem::take(&mut self.terminal_selection);
+        let mut terminal_line_hits: Vec<TerminalLineHit> = Vec::new();
+        let mut terminal_scroll: Option<Response> = None;
+        let lines = &self.log_lines;
+        let input_value = &mut self.terminal_input;
+        let input_focused = &mut self.terminal_input_focused;
+        let container = if is_maximized {
+            ui.column().fill()
+        } else {
+            ui.column().w_fill()
+        };
+        container
+            .gap(if is_maximized { theme.spacing } else { 4.0 })
+            .children(|ui| {
+                ui.row()
                     .w_fill()
-                    .bg(color(palette.head_bg))
-                    .rounded(8.0)
-                    .p(theme.spacing)
-                    .gap(2.0)
+                    .h(theme.row_height - 4.0)
+                    .gap(theme.spacing - 2.0)
+                    .items_center()
                     .children(|ui| {
-                        let start = self.log_lines.len().saturating_sub(8);
-                        if self.log_lines[start..].is_empty() {
-                            ui.text("（暂无日志）")
-                                .mono()
-                                .text_size(13.5)
-                                .text_color(color(palette_snapshot.muted));
+                        ui.canvas(8.0, 8.0).paint(move |p| {
+                            p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, color(dot_rgb));
+                        });
+                        let arrow = if expanded { "▾" } else { "▸" };
+                        if ui
+                            .button(format!("{arrow} 终端 · {line_count} 行"))
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            toggle_clicked = true;
                         }
-                        for line in &self.log_lines[start..] {
-                            let c = log_color(line.kind, &palette_snapshot);
-                            ui.text(&line.text)
+                        if expanded {
+                            ui.text(work_dir.as_str())
                                 .mono()
-                                .text_size(13.5)
-                                .text_color(c)
+                                .text_size(12.5)
+                                .text_color(color(palette_snapshot.muted))
+                                .truncate();
+                        } else {
+                            ui.text("按 Ctrl+` 呼出/收起，直接执行 svn 子命令")
+                                .text_size(13.0)
+                                .text_color(color(palette_snapshot.dim))
                                 .truncate();
                         }
+                        ui.spacer();
+                        if expanded {
+                            let (max_label, max_icon, max_tip) = if is_maximized {
+                                ("还原终端", IconName::WindowRestore, "还原终端到工作区底部")
+                            } else {
+                                (
+                                    "放大终端",
+                                    IconName::WindowMaximize,
+                                    "放大终端，占满右侧工作区",
+                                )
+                            };
+                            if ui
+                                .button(max_label)
+                                .icon(max_icon)
+                                .ghost()
+                                .icon_only()
+                                .tooltip(max_tip)
+                                .clicked()
+                            {
+                                maximize_clicked = true;
+                            }
+                            if ui
+                                .button("滚动到底部")
+                                .icon(IconName::ArrowDown)
+                                .ghost()
+                                .icon_only()
+                                .tooltip("滚动到底部")
+                                .clicked()
+                            {
+                                scroll_bottom_clicked = true;
+                            }
+                            if ui
+                                .button("清空终端")
+                                .icon(IconName::Eraser)
+                                .ghost()
+                                .icon_only()
+                                .tooltip("清空终端输出")
+                                .clicked()
+                            {
+                                clear_clicked = true;
+                            }
+                            if ui
+                                .button("在系统终端打开当前工作副本")
+                                .icon(IconName::Terminal)
+                                .ghost()
+                                .icon_only()
+                                .tooltip("在系统终端打开当前工作副本")
+                                .clicked()
+                            {
+                                system_terminal_clicked = true;
+                            }
+                        }
                     });
+
+                if expanded {
+                    let selection_bg = ui.theme().selection;
+                    let scroll = if is_maximized {
+                        ui.scroll().fill()
+                    } else {
+                        ui.scroll().w_fill().h(160.0)
+                    };
+                    let output_palette = palette_snapshot.clone();
+                    let ((), scroll_response) = scroll
+                        .bg(color(palette_snapshot.frame_bg))
+                        .border(1.0, color(palette_snapshot.border))
+                        .rounded(8.0)
+                        .p(8.0)
+                        .gap(2.0)
+                        .stick_to_end()
+                        .children_with_response(|ui| {
+                            if lines.is_empty() {
+                                ui.text("（暂无终端输出）")
+                                    .mono()
+                                    .text_size(13.0)
+                                    .text_color(color(output_palette.muted));
+                            } else {
+                                let wrapped: Vec<Vec<Range<usize>>> = {
+                                    let fonts = ui.font_system();
+                                    lines
+                                        .iter()
+                                        .map(|line| {
+                                            terminal_wrapped_ranges(
+                                                &line.text,
+                                                terminal_wrap_width,
+                                                fonts,
+                                            )
+                                        })
+                                        .collect()
+                                };
+                                for (row, line) in lines.iter().enumerate() {
+                                    let c = log_color(line.kind, &output_palette);
+                                    let selected =
+                                        terminal_selection.range_for_line(row, &line.text);
+                                    for range in wrapped[row].clone() {
+                                        let snippet = &line.text[range.clone()];
+                                        let snippet_selection =
+                                            selected.as_ref().and_then(|selected| {
+                                                let lo = selected.start.max(range.start);
+                                                let hi = selected.end.min(range.end);
+                                                (lo < hi).then_some(
+                                                    (lo - range.start)..(hi - range.start),
+                                                )
+                                            });
+                                        let response = draw_terminal_line(
+                                            ui,
+                                            snippet,
+                                            c,
+                                            snippet_selection,
+                                            selection_bg,
+                                        );
+                                        terminal_line_hits.push(TerminalLineHit {
+                                            row,
+                                            start: range.start,
+                                            end: range.end,
+                                            response,
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    terminal_scroll = Some(scroll_response);
+
+                    let input_palette = palette_snapshot.clone();
+                    ui.row()
+                        .w_fill()
+                        .h(34.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .items_center()
+                        .bg(color(input_palette.card_bg))
+                        .border(1.0, color(input_palette.border_strong))
+                        .rounded(7.0)
+                        .children(|ui| {
+                            ui.text("svn")
+                                .mono()
+                                .text_size(13.5)
+                                .text_color(color(input_palette.log.cmd));
+                            let mut popup_ui = ui.local_mut(
+                                "terminal_completion_popup",
+                                TerminalCompletionPopupState::default,
+                                std::mem::take,
+                            );
+                            // 补全浮层可见时先截获 Esc，只关闭浮层，不让输入框失焦。
+                            if *input_focused
+                                && popup_ui.panel_rect.is_some()
+                                && ui.take_key(Key::Escape)
+                            {
+                                completion_dismissed = true;
+                                ui.request_repaint();
+                            }
+                            let response = ui
+                                .text_input(input_value)
+                                .mono()
+                                .small()
+                                .unframed()
+                                .w_fill()
+                                .placeholder(
+                                    "输入子命令，例如 status / info / update（Tab 补全，回车执行）",
+                                )
+                                .aria_label("SVN 命令输入")
+                                .response();
+                            if focus_request {
+                                ui.focus(&response);
+                            }
+                            if focus_request || (response.focused() && ui.input().pressed) {
+                                terminal_selection.clear();
+                            }
+                            *input_focused = response.focused();
+                            let focused = response.focused();
+                            if focused {
+                                if ui.take_key(Key::Up) {
+                                    history_step = -1;
+                                }
+                                if ui.take_key(Key::Down) {
+                                    history_step = 1;
+                                }
+                            }
+                            if response.submitted() {
+                                submit_clicked = true;
+                            }
+                            if ui.button("执行").small().primary().clicked() {
+                                submit_clicked = true;
+                            }
+
+                            let pointer_inside = ui.input().pointer.is_some_and(|(x, y)| {
+                                popup_ui.panel_rect.is_some_and(|rect| rect.contains(x, y))
+                            });
+                            if ui.input().pressed {
+                                popup_ui.pressed_inside = pointer_inside;
+                            }
+
+                            if completion_last_input.as_str() != input_value.as_str() {
+                                if completion_cycle.as_ref().is_none_or(|cycle| {
+                                    cycle.input.as_str() != input_value.as_str()
+                                }) {
+                                    completion_cycle = None;
+                                }
+                                completion_dismissed = false;
+                                completion_last_input = input_value.clone();
+                            }
+                            let caret = ui
+                                .text_selection(&response)
+                                .map(|selection| selection.caret.min(input_value.len()))
+                                .unwrap_or(input_value.len());
+                            if completion_cycle.as_ref().is_some_and(|cycle| {
+                                cycle.input.as_str() != input_value.as_str() || cycle.caret != caret
+                            }) {
+                                completion_cycle = None;
+                            }
+
+                            if history_step == 0 && !submit_clicked {
+                                let cycle_valid = completion_cycle.clone();
+                                let completed = terminal_completions(input_value, caret);
+                                let display_candidates = if let Some(cycle) = &cycle_valid {
+                                    cycle.candidates.clone()
+                                } else {
+                                    completed.candidates.clone()
+                                };
+                                let selected_index =
+                                    cycle_valid.as_ref().map(|cycle| cycle.index).unwrap_or(0);
+                                let mut popup_visible = (focused || popup_ui.pressed_inside)
+                                    && !completion_dismissed
+                                    && !display_candidates.is_empty();
+
+                                if focused
+                                    && !display_candidates.is_empty()
+                                    && ui.take_key(Key::Tab)
+                                {
+                                    completion_dismissed = false;
+                                    if let Some(cycle) = cycle_valid.as_ref() {
+                                        let next_index = (cycle.index + 1) % cycle.candidates.len();
+                                        let replace_range = cycle.range.clone();
+                                        let (replacement, next_cycle) = complete_terminal_input(
+                                            input_value.as_str(),
+                                            replace_range.clone(),
+                                            cycle.add_space,
+                                            &cycle.candidates,
+                                            next_index,
+                                        );
+                                        ui.replace_text(&response, replace_range, &replacement);
+                                        completion_cycle = next_cycle;
+                                    } else {
+                                        let replace_range = completed.range.clone();
+                                        let (replacement, next_cycle) = complete_terminal_input(
+                                            input_value.as_str(),
+                                            replace_range.clone(),
+                                            completed.add_space,
+                                            &completed.candidates,
+                                            0,
+                                        );
+                                        ui.replace_text(&response, replace_range, &replacement);
+                                        completion_cycle = next_cycle;
+                                    }
+                                    popup_visible = false;
+                                    ui.request_repaint();
+                                }
+
+                                if popup_visible {
+                                    let anchor = response.rect();
+                                    let width = anchor.w.clamp(280.0, 520.0);
+                                    let popup_palette = palette_snapshot.clone();
+                                    let mut clicked = None;
+                                    let ((), panel_resp) = ui
+                                        .overlay(Place::Anchored {
+                                            anchor,
+                                            side: Side::Top,
+                                            align: Align::Start,
+                                        })
+                                        .w(width)
+                                        .bg(color(popup_palette.popup_bg))
+                                        .border(1.0, color(popup_palette.border))
+                                        .rounded(8.0)
+                                        .shadow(16, 4, Color::hex(0x000000).alpha(0.22))
+                                        .p(4.0)
+                                        .gap(2.0)
+                                        .children_with_response(|ui| {
+                                            ui.menu_label(
+                                                "命令补全 · Tab 接受 / 再按切换 · Esc 关闭",
+                                            );
+                                            ui.scroll().w_fill().max_h(220.0).gap(2.0).children(
+                                                |ui| {
+                                                    for (index, candidate) in
+                                                        display_candidates.iter().enumerate()
+                                                    {
+                                                        let mut item = ui
+                                                            .menu_item(candidate.insert.as_str())
+                                                            .description(candidate.description);
+                                                        if index == selected_index {
+                                                            item = item.icon(IconName::Check);
+                                                        }
+                                                        if item.clicked() {
+                                                            clicked = Some(index);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    if panel_resp.rect().w > 0.0 && panel_resp.rect().h > 0.0 {
+                                        popup_ui.panel_rect = Some(panel_resp.rect());
+                                    }
+                                    if let Some(index) = clicked {
+                                        let (replace_range, add_space, candidates) =
+                                            if let Some(cycle) = cycle_valid.as_ref() {
+                                                (
+                                                    cycle.range.clone(),
+                                                    cycle.add_space,
+                                                    cycle.candidates.as_slice(),
+                                                )
+                                            } else {
+                                                (
+                                                    completed.range.clone(),
+                                                    completed.add_space,
+                                                    completed.candidates.as_slice(),
+                                                )
+                                            };
+                                        let (replacement, next_cycle) = complete_terminal_input(
+                                            input_value.as_str(),
+                                            replace_range.clone(),
+                                            add_space,
+                                            candidates,
+                                            index,
+                                        );
+                                        ui.replace_text(&response, replace_range, &replacement);
+                                        completion_cycle = next_cycle;
+                                        completion_dismissed = false;
+                                        ui.focus(&response);
+                                        ui.request_repaint();
+                                    }
+                                } else {
+                                    popup_ui.panel_rect = None;
+                                }
+                            } else {
+                                popup_ui.panel_rect = None;
+                            }
+
+                            if popup_ui.pressed_inside {
+                                ui.focus(&response);
+                            }
+                            if ui.input().released {
+                                popup_ui.pressed_inside = false;
+                            }
+                            ui.local_mut(
+                                "terminal_completion_popup",
+                                TerminalCompletionPopupState::default,
+                                |stored| *stored = popup_ui,
+                            );
+                        });
+                }
+            });
+
+        if expanded {
+            handle_terminal_selection_input(
+                ui,
+                lines,
+                &terminal_line_hits,
+                &mut terminal_selection,
+            );
+            if scroll_bottom_clicked && let Some(scroll_response) = terminal_scroll {
+                ui.scroll_to_end(&scroll_response);
+                ui.request_repaint();
             }
-        });
+        }
+        self.terminal_selection = terminal_selection;
+
+        self.terminal_completion_cycle = completion_cycle;
+        self.terminal_completion_dismissed = completion_dismissed;
+        self.terminal_completion_last_input = completion_last_input;
+
+        if history_step < 0 {
+            self.terminal_history_up();
+            self.terminal_completion_cycle = None;
+            self.terminal_completion_dismissed = false;
+            ui.request_repaint();
+        } else if history_step > 0 {
+            self.terminal_history_down();
+            self.terminal_completion_cycle = None;
+            self.terminal_completion_dismissed = false;
+            ui.request_repaint();
+        }
+        if toggle_clicked {
+            self.toggle_log_panel_manual();
+            ui.request_repaint();
+        }
+        if maximize_clicked {
+            self.toggle_terminal_maximized();
+            ui.request_repaint();
+        }
+        if clear_clicked {
+            self.log_lines.clear();
+            self.terminal_selection.clear();
+            self.status_text = "已清空终端输出".into();
+            ui.request_repaint();
+        }
+        if system_terminal_clicked {
+            self.open_workspace_in_system_terminal();
+            ui.request_repaint();
+        }
+        if submit_clicked {
+            self.submit_terminal_command();
+            ui.request_repaint();
+        }
     }
 
     fn draw_commit_composer(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
@@ -9382,6 +10196,7 @@ impl WorkbenchApp {
             || self.alias_dialog.is_some()
             || self.command_palette.is_some()
             || self.browser_open
+            || self.terminal_input_focused
             || self.changes.is_empty()
         {
             return;
@@ -9974,6 +10789,306 @@ fn select_all_diff(
     }
 }
 
+fn terminal_selection_row_range(
+    start: TerminalSelectionPos,
+    end: TerminalSelectionPos,
+    row: usize,
+    text: &str,
+) -> Option<Range<usize>> {
+    if row < start.row || row > end.row {
+        return None;
+    }
+    let lo = if row == start.row { start.byte } else { 0 };
+    let hi = if row == end.row { end.byte } else { text.len() };
+    let lo = clamp_char_boundary(text, lo);
+    let hi = clamp_char_boundary(text, hi);
+    (lo < hi).then_some(lo..hi)
+}
+
+/// 把一条终端逻辑行按可用宽度折成若干视觉行的字节范围（保留全部字符）。
+fn terminal_wrapped_ranges(
+    text: &str,
+    max_width: f32,
+    fonts: &cpui::FontSystem,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if text.is_empty() {
+        ranges.push(0..0);
+        return ranges;
+    }
+    let font = Font::mono(13.0);
+    if !max_width.is_finite() || max_width <= 0.0 || fonts.measure(font, text) <= max_width {
+        ranges.push(0..text.len());
+        return ranges;
+    }
+    let mut line_start = 0;
+    let mut used = 0.0_f32;
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        let width = fonts.measure(font, &text[idx..end]);
+        // 至少保留一个字符，避免单字符比可用宽度还宽时产生空视觉行。
+        if idx > line_start && used + width > max_width {
+            ranges.push(line_start..idx);
+            line_start = idx;
+            used = 0.0;
+        }
+        used += width;
+        if end == text.len() {
+            ranges.push(line_start..text.len());
+        }
+    }
+    if ranges.is_empty() {
+        ranges.push(0..text.len());
+    }
+    ranges
+}
+
+fn draw_terminal_line(
+    ui: &mut Ui<'_>,
+    text: &str,
+    fg: Color,
+    selection: Option<Range<usize>>,
+    selection_bg: Color,
+) -> Response {
+    let ((), response) = ui
+        .container(Style::stack().h(TERMINAL_LINE_HEIGHT).w_fill())
+        .children_with_response(|ui| {
+            if let Some(range) = selection {
+                ui.rich_text::<()>(|t| {
+                    if range.start > 0 {
+                        t.text(&text[..range.start]).mono().text_color(fg);
+                    }
+                    t.text(&text[range.clone()])
+                        .mono()
+                        .text_color(fg)
+                        .bg(selection_bg);
+                    if range.end < text.len() {
+                        t.text(&text[range.end..]).mono().text_color(fg);
+                    }
+                })
+                // 每个视觉行已按面板宽度折好；truncate 仅防止首帧宽度未稳定时把面板撑宽。
+                .truncate()
+                .text_size(13.0)
+                .line_height(TERMINAL_LINE_HEIGHT);
+            } else {
+                ui.text(text)
+                    .mono()
+                    .text_size(13.0)
+                    .text_color(fg)
+                    .line_height(TERMINAL_LINE_HEIGHT)
+                    .truncate();
+            }
+        });
+    response
+}
+
+fn terminal_hit_byte(ui: &Ui<'_>, hit: &TerminalLineHit, text: &str, at: (f32, f32)) -> usize {
+    let rect = hit.response.rect();
+    let snippet = &text[hit.start..hit.end];
+    let byte = ui.font_system().index_at(
+        Font::mono(13.0),
+        snippet,
+        cpui::TextDirection::Ltr,
+        at.0 - rect.x,
+    );
+    hit.start + clamp_char_boundary(snippet, byte)
+}
+
+fn terminal_drag_target(hits: &[TerminalLineHit], pointer: (f32, f32)) -> Option<&TerminalLineHit> {
+    let contains = |rect: Rect| {
+        pointer.0 >= rect.x
+            && pointer.0 <= rect.x + rect.w
+            && pointer.1 >= rect.y
+            && pointer.1 <= rect.y + rect.h
+    };
+    if let Some(hit) = hits.iter().find(|hit| contains(hit.response.rect())) {
+        return Some(hit);
+    }
+    let distance = |rect: Rect| {
+        if pointer.1 < rect.y {
+            rect.y - pointer.1
+        } else if pointer.1 > rect.y + rect.h {
+            pointer.1 - (rect.y + rect.h)
+        } else {
+            0.0
+        }
+    };
+    hits.iter()
+        .min_by(|a, b| distance(a.response.rect()).total_cmp(&distance(b.response.rect())))
+}
+
+fn select_all_terminal(lines: &[LogLine], selection: &mut TerminalSelection) {
+    let Some(last) = lines.last() else {
+        selection.clear();
+        return;
+    };
+    selection.anchor = Some(TerminalSelectionPos { row: 0, byte: 0 });
+    selection.focus = Some(TerminalSelectionPos {
+        row: lines.len() - 1,
+        byte: last.text.len(),
+    });
+}
+
+fn handle_terminal_selection_input(
+    ui: &mut Ui<'_>,
+    lines: &[LogLine],
+    hits: &[TerminalLineHit],
+    selection: &mut TerminalSelection,
+) {
+    let pointer = ui.input().pointer;
+    let pressed = ui.input().pressed;
+    let down = ui.input().down;
+    let released = ui.input().released;
+    let shift = ui.input().shift;
+    let mut changed = false;
+    let mut pressed_this_frame = false;
+
+    if let Some(target) = selection.menu_target {
+        selection.menu_target = hits
+            .iter()
+            .find(|hit| hit.response.id() == target.id())
+            .map(|hit| hit.response);
+    }
+    for hit in hits {
+        if hit.response.secondary_clicked() {
+            selection.menu_target = Some(hit.response);
+            ui.clear_focus();
+        }
+        if pressed && hit.response.pressed() && !pressed_this_frame {
+            pressed_this_frame = true;
+            // 拖选终端文本时把键盘焦点从命令输入框移走，避免 Ctrl+C / Ctrl+A 被输入框截获。
+            ui.clear_focus();
+            let at = pointer.unwrap_or((0.0, 0.0));
+            let now = ui.elapsed();
+            let count = match selection.last_press {
+                Some((time, pos, count))
+                    if now.saturating_sub(time) <= Duration::from_millis(500)
+                        && (at.0 - pos.0).abs() <= 4.0
+                        && (at.1 - pos.1).abs() <= 4.0 =>
+                {
+                    count + 1
+                }
+                _ => 1,
+            };
+            selection.last_press = Some((now, at, count));
+            let Some(line) = lines.get(hit.row) else {
+                continue;
+            };
+            let text = line.text.as_str();
+            let byte = terminal_hit_byte(ui, hit, text, at);
+            match count {
+                2 => {
+                    let word = diff_word_range(text, byte);
+                    selection.anchor = Some(TerminalSelectionPos {
+                        row: hit.row,
+                        byte: word.start,
+                    });
+                    selection.focus = Some(TerminalSelectionPos {
+                        row: hit.row,
+                        byte: word.end,
+                    });
+                }
+                n if n >= 3 => {
+                    selection.anchor = Some(TerminalSelectionPos {
+                        row: hit.row,
+                        byte: 0,
+                    });
+                    selection.focus = Some(TerminalSelectionPos {
+                        row: hit.row,
+                        byte: text.len(),
+                    });
+                }
+                _ => {
+                    let pos = TerminalSelectionPos { row: hit.row, byte };
+                    if shift && selection.anchor.is_some() {
+                        selection.focus = Some(pos);
+                    } else {
+                        selection.anchor = Some(pos);
+                        selection.focus = Some(pos);
+                    }
+                }
+            }
+            selection.dragging = true;
+            selection.drag_origin = Some(at);
+            changed = true;
+        }
+    }
+    if selection.dragging
+        && down
+        && !pressed_this_frame
+        && selection.anchor.is_some()
+        && let Some(pointer) = pointer
+        && selection.drag_origin.is_some_and(|origin| {
+            (pointer.0 - origin.0).abs() > 0.5 || (pointer.1 - origin.1).abs() > 0.5
+        })
+        && let Some(target) = terminal_drag_target(hits, pointer)
+        && let Some(line) = lines.get(target.row)
+    {
+        let byte = terminal_hit_byte(ui, target, &line.text, pointer);
+        let focus = TerminalSelectionPos {
+            row: target.row,
+            byte,
+        };
+        if selection.focus != Some(focus) {
+            selection.focus = Some(focus);
+            changed = true;
+        }
+    }
+    if released {
+        selection.dragging = false;
+    }
+
+    if let Some(target) = selection.menu_target {
+        let locale = ui.locale();
+        let copy_enabled = selection.has_selection();
+        let mut menu_copy = false;
+        let mut menu_select_all = false;
+        let _ = ui.context_menu(&target).children(|ui| {
+            if ui
+                .menu_item(locale.copy)
+                .shortcut(Shortcut::command('c'))
+                .disabled(!copy_enabled)
+                .clicked()
+            {
+                menu_copy = true;
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item(locale.select_all)
+                .shortcut(Shortcut::command('a'))
+                .clicked()
+            {
+                menu_select_all = true;
+            }
+        });
+        if menu_copy {
+            let text = selection.selected_text(lines);
+            if !text.is_empty() {
+                ui.copy_text(text);
+            }
+        }
+        if menu_select_all {
+            select_all_terminal(lines, selection);
+            ui.clear_focus();
+            changed = true;
+        }
+    }
+    if ui.shortcut_pressed(Shortcut::command('a')) {
+        select_all_terminal(lines, selection);
+        ui.clear_focus();
+        changed = true;
+    }
+    if selection.has_selection() && ui.shortcut_pressed(Shortcut::command('c')) {
+        let text = selection.selected_text(lines);
+        if !text.is_empty() {
+            ui.copy_text(text);
+        }
+    }
+    if changed {
+        ui.request_repaint();
+    }
+}
+
 fn handle_diff_selection_input(
     ui: &mut Ui<'_>,
     document: &DiffDocument,
@@ -10293,6 +11408,13 @@ impl App for WorkbenchApp {
             || self.alias_dialog.is_some();
         if !any_modal
             && self.command_palette.is_none()
+            && ui.shortcut_pressed(Shortcut::command('`'))
+        {
+            self.toggle_log_panel_manual();
+            ui.request_repaint();
+        }
+        if !any_modal
+            && self.command_palette.is_none()
             && ui.shortcut_pressed(Shortcut::command('k'))
         {
             self.open_command_palette();
@@ -10327,7 +11449,9 @@ impl App for WorkbenchApp {
                                     .p(spacing + 6.0)
                                     .gap(spacing + 2.0)
                                     .children(|ui| {
-                                        if self.browser_open {
+                                        if self.log_expanded && self.terminal_maximized {
+                                            self.draw_terminal_maximized(ui, &palette);
+                                        } else if self.browser_open {
                                             self.draw_repo_browser(ui, &palette);
                                         } else {
                                             self.draw_workspace(ui, &palette);
@@ -10490,10 +11614,523 @@ fn resolve_wc_path(input: &str) -> PathBuf {
     }
 }
 
+/// 常用 SVN 子命令（名称、说明）。说明中标注常见别名。
+const SVN_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("status", "查看工作副本状态（st / stat）"),
+    ("update", "更新到仓库最新版本（up）"),
+    ("commit", "提交本地修改（ci）"),
+    ("add", "将未版本控制文件加入版本控制"),
+    ("delete", "删除受版本控制的文件或目录（rm / del）"),
+    ("revert", "撤销本地修改"),
+    ("diff", "查看修改差异（di）"),
+    ("log", "查看提交历史（-l / -r 常用）"),
+    ("info", "查看工作副本或条目的信息"),
+    ("cleanup", "清理未完成的锁或中断的操作"),
+    ("resolve", "解决文件冲突"),
+    ("resolved", "将冲突标记为已解决"),
+    ("propget", "读取文件或目录属性（pg）"),
+    ("propset", "设置文件或目录属性（ps）"),
+    ("propdel", "删除文件或目录属性（pd）"),
+    ("proplist", "列出文件或目录属性（pl）"),
+    ("propedit", "编辑文件或目录属性（pe）"),
+    ("merge", "合并分支或修订"),
+    ("switch", "切换工作副本指向的分支或 URL（sw）"),
+    ("relocate", "重定位工作副本的仓库 URL"),
+    ("export", "导出干净的工作副本"),
+    ("import", "导入未版本控制的文件到仓库"),
+    ("checkout", "检出工作副本（co）"),
+    ("cat", "输出指定版本的文件内容"),
+    ("list", "列出仓库目录内容（ls）"),
+    ("mkdir", "创建受版本控制的目录"),
+    ("copy", "复制文件或目录（cp）"),
+    ("move", "移动或重命名文件或目录（mv）"),
+    ("lock", "锁定文件或目录"),
+    ("unlock", "解锁文件或目录"),
+    ("blame", "逐行显示文件修改信息（praise / annotate）"),
+    ("changelist", "管理更改列表（cl）"),
+    ("upgrade", "升级工作副本格式"),
+    ("patch", "应用补丁文件"),
+    ("version", "显示 SVN 版本信息"),
+    ("help", "显示 SVN 帮助信息"),
+];
+
+/// SVN 常见子命令别名（别名 → 规范子命令名）。
+const SVN_COMMAND_ALIASES: &[(&str, &str)] = &[
+    ("st", "status"),
+    ("stat", "status"),
+    ("up", "update"),
+    ("ci", "commit"),
+    ("co", "checkout"),
+    ("di", "diff"),
+    ("rm", "delete"),
+    ("del", "delete"),
+    ("mv", "move"),
+    ("cp", "copy"),
+    ("ls", "list"),
+    ("pl", "proplist"),
+    ("sw", "switch"),
+    ("cl", "changelist"),
+    ("praise", "blame"),
+    ("annotate", "blame"),
+    ("ann", "blame"),
+    ("pg", "propget"),
+    ("ps", "propset"),
+    ("pd", "propdel"),
+    ("pe", "propedit"),
+];
+
+/// 各 SVN 子命令下最常用的选项。
+fn svn_command_options(command: Option<&str>) -> &'static [(&'static str, &'static str)] {
+    match command {
+        Some("status") => &[
+            ("--show-updates", "显示仓库中的最新状态（-u）"),
+            ("-u", "显示仓库中的最新状态（--show-updates）"),
+            ("--no-ignore", "不要忽略被 ignore 的文件"),
+            ("--ignore-externals", "不处理外部引用"),
+        ],
+        Some("update") => &[
+            ("--accept", "冲突处理策略"),
+            ("--set-depth", "设置工作副本深度"),
+            ("--ignore-externals", "不处理外部引用"),
+            ("--force", "允许原地更新或切换"),
+        ],
+        Some("commit") => &[
+            ("-m", "指定提交说明（--message）"),
+            ("--message", "指定提交说明（-m）"),
+            ("--with-revprop", "同时设置修订属性"),
+            ("--depth", "限制提交深度"),
+        ],
+        Some("diff") => &[
+            ("--summarize", "只输出摘要（--summarize）"),
+            ("--git", "以 Git 格式显示差异"),
+            ("--change", "查看单个修订的差异（-c）"),
+            ("--revision", "指定修订范围（-r）"),
+        ],
+        Some("log") => &[
+            ("-l", "限制显示的提交条数（--limit）"),
+            ("--limit", "限制显示的提交条数（-l）"),
+            ("--stop-on-copy", "遇到复制操作时停止"),
+            ("--search", "按提交说明或作者搜索"),
+            ("--verbose", "显示修改的路径（-v）"),
+        ],
+        Some("add") => &[
+            ("--force", "忽略忽略规则强制添加"),
+            ("--no-ignore", "包含被忽略的文件"),
+            ("--depth", "限制添加深度"),
+        ],
+        Some("revert") => &[
+            ("-R", "递归还原（--recursive）"),
+            ("--recursive", "递归还原（-R）"),
+            ("--depth", "限制还原深度"),
+        ],
+        Some("delete") => &[
+            ("--force", "强制删除"),
+            ("--keep-local", "保留本地文件"),
+            ("--dry-run", "仅模拟删除"),
+        ],
+        Some("merge") => &[
+            ("--dry-run", "仅模拟合并"),
+            ("--record-only", "仅记录合并信息"),
+            ("--reintegrate", "反向合并回源分支"),
+            ("--allow-mixed-revisions", "允许混合修订版本合并"),
+            ("-c", "指定单个修订（--change）"),
+        ],
+        Some("switch") => &[
+            ("--accept", "冲突处理策略"),
+            ("--ignore-ancestry", "忽略祖先关系"),
+            ("--force", "强制切换"),
+        ],
+        Some("checkout") => &[
+            ("--revision", "指定检出修订版本（-r）"),
+            ("--depth", "限制检出深度"),
+            ("--force", "允许覆盖已有文件"),
+        ],
+        Some("info") => &[
+            ("--show-item", "只显示指定信息项"),
+            ("--show-revs", "显示修订类型（eligible / merged）"),
+            ("-R", "递归显示（--recursive）"),
+        ],
+        Some("resolve") => &[
+            ("--accept", "冲突处理策略"),
+            ("-R", "递归解决（--recursive）"),
+        ],
+        _ => &[],
+    }
+}
+
+/// 所有 SVN 子命令都适用的常用选项。
+const SVN_COMMON_OPTIONS: &[(&str, &str)] = &[
+    ("-m", "指定提交说明（--message）"),
+    ("--message", "指定提交说明（-m）"),
+    ("-r", "指定修订版本（--revision）"),
+    ("--revision", "指定修订版本（-r）"),
+    ("-c", "指定单个修订（--change）"),
+    ("--change", "指定单个修订（-c）"),
+    ("-v", "输出详细信息（--verbose）"),
+    ("--verbose", "输出详细信息（-v）"),
+    ("-R", "递归操作（--recursive）"),
+    ("--recursive", "递归操作（-R）"),
+    ("--depth", "操作深度：empty / files / immediates / infinity"),
+    ("--set-depth", "设置工作副本深度"),
+    ("--force", "强制执行（视子命令而定）"),
+    ("--dry-run", "仅模拟，不实际执行"),
+    ("--accept", "冲突处理策略"),
+    ("--show-item", "显示指定信息项（info）"),
+    ("--xml", "以 XML 格式输出"),
+    ("--changelist", "仅操作指定更改列表"),
+    ("--username", "指定认证用户名"),
+    ("--password", "指定认证密码"),
+    ("--no-auth-cache", "不缓存认证信息"),
+    ("--non-interactive", "不进行交互式认证提示"),
+    ("--config-dir", "指定配置目录"),
+    ("--ignore-externals", "忽略外部引用"),
+    ("--include-externals", "包含外部引用"),
+    ("--revprop", "操作修订属性"),
+    ("-h", "显示帮助信息（--help）"),
+    ("--help", "显示帮助信息（-h）"),
+];
+
+const SVN_DEPTH_VALUES: &[(&str, &str)] = &[
+    ("empty", "只处理目标本身"),
+    ("files", "处理目标及其文件"),
+    ("immediates", "处理目标及其直接子项"),
+    ("infinity", "完全递归处理"),
+];
+
+const SVN_ACCEPT_VALUES: &[(&str, &str)] = &[
+    ("postpone", "稍后手动处理冲突"),
+    ("base", "保留冲突前的本地版本"),
+    ("mine-full", "保留全部本地修改"),
+    ("theirs-full", "采用全部仓库版本"),
+    ("working", "保留当前工作文件"),
+    ("mine-conflict", "保留冲突处的本地修改"),
+    ("theirs-conflict", "采用冲突处的仓库修改"),
+];
+
+const SVN_SHOW_ITEM_VALUES: &[(&str, &str)] = &[
+    ("kind", "条目类型"),
+    ("url", "完整 URL"),
+    ("relative-url", "相对 URL"),
+    ("repos-root-url", "仓库根 URL"),
+    ("repos-uuid", "仓库 UUID"),
+    ("revision", "当前修订号"),
+    ("last-changed-revision", "最后修改的修订号"),
+    ("last-changed-date", "最后修改时间"),
+    ("last-changed-author", "最后修改作者"),
+    ("wc-root", "工作副本根目录"),
+];
+
+const SVN_REVISION_VALUES: &[(&str, &str)] = &[
+    ("HEAD", "仓库最新修订"),
+    ("BASE", "工作副本基准修订"),
+    ("COMMITTED", "最后提交的修订"),
+    ("PREV", "上一个修订"),
+];
+
+const SVN_SHOW_REVS_VALUES: &[(&str, &str)] =
+    &[("eligible", "尚未合并的修订"), ("merged", "已合并的修订")];
+
+/// 某选项后应补全的常用取值。
+fn terminal_option_values(option: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    match option {
+        "--depth" | "--set-depth" => Some(SVN_DEPTH_VALUES),
+        "--accept" => Some(SVN_ACCEPT_VALUES),
+        "--show-item" => Some(SVN_SHOW_ITEM_VALUES),
+        "-r" | "--revision" => Some(SVN_REVISION_VALUES),
+        "--show-revs" => Some(SVN_SHOW_REVS_VALUES),
+        _ => None,
+    }
+}
+
+/// 将 SVN 子命令别名或全名映射到规范子命令名。
+fn canonical_svn_subcommand(token: &str) -> Option<&'static str> {
+    let lower = token.to_ascii_lowercase();
+    if let Some((name, _)) = SVN_SUBCOMMANDS.iter().find(|(name, _)| *name == lower) {
+        return Some(*name);
+    }
+    SVN_COMMAND_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lower)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// 生成子命令补全候选；支持全名、别名与大小写不敏感匹配。
+fn svn_subcommand_completions(prefix: &str) -> Vec<TerminalCompletion> {
+    let lower = prefix.to_ascii_lowercase();
+    let mut ranked: Vec<(u8, usize, TerminalCompletion)> = Vec::new();
+    for (index, (name, description)) in SVN_SUBCOMMANDS.iter().enumerate() {
+        let rank = if *name == lower {
+            Some(0)
+        } else if SVN_COMMAND_ALIASES
+            .iter()
+            .any(|(alias, canonical)| canonical == name && *alias == lower)
+        {
+            Some(1)
+        } else if name.starts_with(&lower) {
+            Some(2)
+        } else if SVN_COMMAND_ALIASES
+            .iter()
+            .any(|(alias, canonical)| canonical == name && alias.starts_with(&lower))
+        {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(rank) = rank {
+            ranked.push((
+                rank,
+                index,
+                TerminalCompletion {
+                    insert: (*name).to_owned(),
+                    description,
+                },
+            ));
+        }
+    }
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// 生成选项补全候选：优先当前子命令相关选项，再补充全局常用选项。
+fn svn_option_completions(subcommand: Option<&str>, prefix: &str) -> Vec<TerminalCompletion> {
+    let lower = prefix.to_ascii_lowercase();
+    let mut options: Vec<(&str, &str)> = Vec::new();
+    if let Some(command) = subcommand {
+        options.extend_from_slice(svn_command_options(Some(command)));
+    }
+    options.extend_from_slice(SVN_COMMON_OPTIONS);
+
+    let mut seen: Vec<&str> = Vec::new();
+    let mut ranked: Vec<(u8, usize, TerminalCompletion)> = Vec::new();
+    for (insert, description) in options {
+        if seen.contains(&insert) {
+            continue;
+        }
+        seen.push(insert);
+        let insert_lower = insert.to_ascii_lowercase();
+        let rank = if insert_lower == lower {
+            Some(0)
+        } else if lower.is_empty() || insert_lower.starts_with(&lower) {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(rank) = rank {
+            ranked.push((
+                rank,
+                ranked.len(),
+                TerminalCompletion {
+                    insert: insert.to_owned(),
+                    description,
+                },
+            ));
+        }
+    }
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// 生成选项取值补全候选（如 `--depth`、`--accept`、`-r`）。
+fn svn_option_value_completions(option: &str, prefix: &str) -> Vec<TerminalCompletion> {
+    let Some(values) = terminal_option_values(option) else {
+        return Vec::new();
+    };
+    let lower = prefix.to_ascii_lowercase();
+    let mut ranked: Vec<(u8, usize, TerminalCompletion)> = Vec::new();
+    for (index, (value, description)) in values.iter().enumerate() {
+        let value_lower = value.to_ascii_lowercase();
+        let rank = if value_lower == lower {
+            Some(0)
+        } else if value_lower.starts_with(&lower) {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(rank) = rank {
+            ranked.push((
+                rank,
+                index,
+                TerminalCompletion {
+                    insert: (*value).to_owned(),
+                    description,
+                },
+            ));
+        }
+    }
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// 光标前的终端 token 扫描结果。
+struct TerminalTokenScan {
+    /// 当前 token 之前的完整参数（已按引号/转义规则拆分）。
+    completed: Vec<String>,
+    /// 光标所在正在输入的 token。
+    token: String,
+    /// 当前 token 起始字节位置；末尾为空白时光标位置即插入点。
+    token_start: usize,
+    /// 当前位于未闭合引号或未完成转义中，此时不提供补全。
+    incomplete: bool,
+}
+
+/// 扫描 `input[..caret]`，识别光标所在 token 与之前已完成的参数。
+fn scan_terminal_tokens(input: &str, caret: usize) -> TerminalTokenScan {
+    let prefix = &input[..caret];
+    let mut completed: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut escape_next = false;
+
+    for (index, ch) in prefix.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if escape_next {
+            current.push(ch);
+            escape_next = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                start.get_or_insert(index);
+                escape_next = true;
+            }
+            '\'' | '"' => {
+                start.get_or_insert(index);
+                quote = Some(ch);
+            }
+            c if c.is_whitespace() => {
+                if start.take().is_some() {
+                    completed.push(std::mem::take(&mut current));
+                }
+            }
+            _ => {
+                start.get_or_insert(index);
+                current.push(ch);
+            }
+        }
+    }
+
+    let incomplete = quote.is_some() || escape_next || escaped;
+    match start {
+        Some(token_start) => TerminalTokenScan {
+            completed,
+            token: current,
+            token_start,
+            incomplete,
+        },
+        None => TerminalTokenScan {
+            completed,
+            token: String::new(),
+            token_start: caret,
+            incomplete,
+        },
+    }
+}
+
+/// 剥离输入开头可选的 `svn` / `svn.exe` 前缀。
+fn strip_svn_prefix(mut tokens: Vec<String>) -> Vec<String> {
+    if tokens.first().is_some_and(|token| {
+        token.eq_ignore_ascii_case("svn") || token.eq_ignore_ascii_case("svn.exe")
+    }) {
+        tokens.remove(0);
+    }
+    tokens
+}
+
+/// 按当前输入与光标位置计算终端补全候选（子命令 / 选项 / 常用取值）。
+fn terminal_completions(input: &str, caret: usize) -> TerminalCompletions {
+    let caret = caret.min(input.len());
+    if !input.is_char_boundary(caret) || input.trim().is_empty() {
+        return TerminalCompletions {
+            range: caret..caret,
+            add_space: false,
+            candidates: Vec::new(),
+        };
+    }
+    let scan = scan_terminal_tokens(input, caret);
+    let range = scan.token_start..caret;
+    let add_space = caret == input.len();
+    if scan.incomplete {
+        return TerminalCompletions {
+            range,
+            add_space,
+            candidates: Vec::new(),
+        };
+    }
+    let completed = strip_svn_prefix(scan.completed);
+    let prefix = scan.token;
+    let candidates = if completed.is_empty() {
+        svn_subcommand_completions(&prefix)
+    } else {
+        let subcommand = canonical_svn_subcommand(&completed[0]);
+        let previous = completed.last().map(|token| token.to_ascii_lowercase());
+        if let Some(previous) = previous.as_deref()
+            && terminal_option_values(previous).is_some()
+            && !prefix.starts_with('-')
+        {
+            svn_option_value_completions(previous, &prefix)
+        } else if prefix.starts_with('-') || (prefix.is_empty() && completed.len() <= 1) {
+            svn_option_completions(subcommand, &prefix)
+        } else {
+            Vec::new()
+        }
+    };
+    TerminalCompletions {
+        range,
+        add_space,
+        candidates,
+    }
+}
+
+/// 计算接受某个补全候选后的插入文本与轮换状态。
+fn complete_terminal_input(
+    input: &str,
+    replace_range: Range<usize>,
+    add_space: bool,
+    candidates: &[TerminalCompletion],
+    index: usize,
+) -> (String, Option<TerminalCompletionCycle>) {
+    let candidate = &candidates[index];
+    let replacement = if add_space {
+        format!("{} ", candidate.insert)
+    } else {
+        candidate.insert.clone()
+    };
+    let new_end = replace_range.start + replacement.len();
+    let new_input = format!(
+        "{}{}{}",
+        &input[..replace_range.start],
+        replacement,
+        &input[replace_range.end..]
+    );
+    let cycle = (candidates.len() > 1).then(|| TerminalCompletionCycle {
+        candidates: candidates.to_vec(),
+        index,
+        range: replace_range.start..new_end,
+        add_space,
+        input: new_input,
+        caret: new_end,
+    });
+    (replacement, cycle)
+}
+
 fn initial_log_lines() -> Vec<LogLine> {
     vec![
         LogLine {
-            text: "SVNWorkBench 阶段 3 · 工作副本页".into(),
+            text: "SVNWorkBench 终端 · 工作副本页".into(),
             kind: LogKind::Phase,
         },
         LogLine {
@@ -10501,14 +12138,89 @@ fn initial_log_lines() -> Vec<LogLine> {
             kind: LogKind::Cmd,
         },
         LogLine {
-            text: "启动后自动反查工作副本地址，再刷新本地改动".into(),
+            text: "工作目录自动使用当前工作副本；输出与错误都会显示在这里".into(),
             kind: LogKind::Info,
         },
         LogLine {
-            text: "运行 SVN 命令时运行日志自动展开，完成后自动折叠".into(),
+            text: "按 Ctrl+` 呼出/收起终端；输入子命令（Tab 补全）后回车执行".into(),
             kind: LogKind::Info,
         },
     ]
+}
+
+/// 解析终端输入为 svn 参数数组（不经过 shell）：
+/// 剥离可选的 `svn` 前缀，支持单双引号与反斜杠转义，拒绝空命令与未闭合引号。
+fn parse_terminal_command(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some('\'') => {
+                current.push(ch);
+                in_token = true;
+            }
+            Some(_) => {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push(ch);
+                }
+                in_token = true;
+            }
+            None => match ch {
+                c if c.is_whitespace() => {
+                    if in_token || !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err("命令末尾存在未完成的转义字符 \\".to_owned());
+                    };
+                    current.push(next);
+                    in_token = true;
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("命令中存在未闭合的引号".to_owned());
+    }
+    if in_token || !current.is_empty() {
+        tokens.push(current);
+    }
+    if tokens.first().is_some_and(|token| {
+        token.eq_ignore_ascii_case("svn") || token.eq_ignore_ascii_case("svn.exe")
+    }) {
+        tokens.remove(0);
+    }
+    if tokens.is_empty() || tokens[0].is_empty() {
+        return Err("请输入要执行的 SVN 子命令（例如 status、info 或 update）".to_owned());
+    }
+    if tokens.iter().any(|arg| arg.contains('\0')) {
+        return Err("命令参数不能包含空字符".to_owned());
+    }
+    Ok(tokens)
 }
 
 /// 取文本末尾若干非空行（认证/证书弹窗展示 svn 错误摘要）。
@@ -10550,6 +12262,228 @@ mod tests {
     use svnwb_core::status::ItemStatus;
 
     #[test]
+    fn terminal_command_parser_strips_svn_and_handles_quotes() {
+        assert_eq!(
+            parse_terminal_command("svn status").unwrap(),
+            vec!["status"]
+        );
+        assert_eq!(
+            parse_terminal_command("  SVN   info  --show-item revision  ").unwrap(),
+            vec!["info", "--show-item", "revision"]
+        );
+        assert_eq!(
+            parse_terminal_command("commit -m \"含 空格 的说明\" \"a b.txt\"").unwrap(),
+            vec!["commit", "-m", "含 空格 的说明", "a b.txt"]
+        );
+        assert_eq!(
+            parse_terminal_command("commit -m 'single quoted'").unwrap(),
+            vec!["commit", "-m", "single quoted"]
+        );
+        assert_eq!(
+            parse_terminal_command(r#"commit -m "esc \" quote" path\ with\ space"#).unwrap(),
+            vec!["commit", "-m", "esc \" quote", "path with space"]
+        );
+        assert_eq!(
+            parse_terminal_command("commit -m \"\"").unwrap(),
+            vec!["commit", "-m", ""]
+        );
+        assert!(parse_terminal_command("").is_err());
+        assert!(parse_terminal_command("   ").is_err());
+        assert!(parse_terminal_command("svn").is_err());
+        assert!(parse_terminal_command("svn status \"unclosed").is_err());
+        assert!(parse_terminal_command("status trailing\\").is_err());
+        // 解析结果永不经过 shell：分号、管道、重定向保留为普通参数。
+        assert_eq!(
+            parse_terminal_command("status ; echo hi | cat > out").unwrap(),
+            vec!["status", ";", "echo", "hi", "|", "cat", ">", "out"]
+        );
+    }
+
+    #[test]
+    fn terminal_completion_suggests_subcommands_options_and_values() {
+        // 空输入不弹补全。
+        assert!(terminal_completions("", 0).candidates.is_empty());
+        assert!(terminal_completions("   ", 3).candidates.is_empty());
+
+        // 子命令前缀与别名（st → status），插入后补空格。
+        let sta = terminal_completions("sta", 3);
+        assert_eq!(sta.range, 0..3);
+        assert!(sta.add_space);
+        assert_eq!(sta.candidates[0].insert, "status");
+        assert_eq!(sta.candidates.first().unwrap().insert, "status");
+        assert_eq!(sta.candidates.len(), 1);
+
+        // 允许显式输入 svn 前缀，替换范围只覆盖当前 token。
+        let prefixed = terminal_completions("svn st", 6);
+        assert_eq!(prefixed.range, 4..6);
+        assert_eq!(prefixed.candidates[0].insert, "status");
+
+        // 别名精确命中排在普通前缀匹配之前：co → checkout、commit、copy。
+        let co = terminal_completions("co", 2);
+        let names: Vec<&str> = co
+            .candidates
+            .iter()
+            .map(|item| item.insert.as_str())
+            .collect();
+        assert_eq!(&names[..3], ["checkout", "commit", "copy"]);
+
+        // 子命令后按 Tab 提示该子命令常用选项。
+        let commit = terminal_completions("commit ", 7);
+        assert!(
+            commit
+                .candidates
+                .iter()
+                .any(|item| item.insert == "-m" && item.description.contains("提交说明"))
+        );
+        assert!(
+            commit
+                .candidates
+                .iter()
+                .any(|item| item.insert == "--depth")
+        );
+        let status = terminal_completions("status -", 8);
+        assert!(
+            status
+                .candidates
+                .iter()
+                .any(|item| item.insert == "--show-updates")
+        );
+
+        // 选项取值补全：--depth、--accept、--show-item、-r。
+        let depth = terminal_completions("commit --depth in", 17);
+        assert_eq!(depth.candidates.len(), 1);
+        assert_eq!(depth.candidates[0].insert, "infinity");
+        let accept = terminal_completions("update --accept mine-", 21);
+        let accept_names: Vec<&str> = accept
+            .candidates
+            .iter()
+            .map(|item| item.insert.as_str())
+            .collect();
+        assert_eq!(accept_names, ["mine-full", "mine-conflict"]);
+        let show_item = terminal_completions("info --show-item last-", 22);
+        assert!(
+            show_item
+                .candidates
+                .iter()
+                .any(|item| item.insert == "last-changed-revision")
+        );
+        let revision = terminal_completions("log -r he", 9);
+        assert_eq!(revision.candidates[0].insert, "HEAD");
+
+        // 未闭合引号与路径参数不胡乱补全命令。
+        assert!(
+            terminal_completions("commit -m \"unfinished", 23)
+                .candidates
+                .is_empty()
+        );
+        assert!(
+            terminal_completions("add path/to/file", 16)
+                .candidates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn terminal_completion_replaces_token_and_cycles_candidates() {
+        let candidates = terminal_completions("co", 2).candidates;
+        let input = "co";
+        let (replacement, cycle) = complete_terminal_input(input, 0..2, true, &candidates, 0);
+        assert_eq!(replacement, "checkout ");
+        let cycle = cycle.expect("多个候选应保留轮换状态");
+        assert_eq!(cycle.index, 0);
+        assert_eq!(cycle.range, 0..9);
+        assert_eq!(cycle.input, "checkout ");
+        assert_eq!(cycle.caret, 9);
+
+        let (replacement, next) = complete_terminal_input(
+            &cycle.input,
+            cycle.range.clone(),
+            cycle.add_space,
+            &cycle.candidates,
+            1,
+        );
+        assert_eq!(replacement, "commit ");
+        let next = next.expect("继续保留轮换状态");
+        assert_eq!(next.index, 1);
+        assert_eq!(next.range, 0..7);
+        assert_eq!(next.input, "commit ");
+        assert_eq!(next.caret, 7);
+
+        // 唯一候选不进入轮换，下一次 Tab 可继续补全后续 token。
+        let single = terminal_completions("sta", 3).candidates;
+        let (replacement, cycle) = complete_terminal_input("sta", 0..3, true, &single, 0);
+        assert_eq!(replacement, "status ");
+        assert!(cycle.is_none());
+    }
+
+    #[test]
+    fn terminal_wrapped_ranges_split_long_lines_without_losing_text() {
+        let fonts = cpui::FontSystem::new(&cpui_test::fonts()).unwrap();
+        let font = Font::mono(13.0);
+        let text = "LONGWRAPSTART-abcdefghijklmnopqrstuvwxyz-0123456789-LONGWRAPEND";
+        let char_width = fonts.measure(font, "a");
+        let max_width = char_width * 12.5;
+
+        let ranges = terminal_wrapped_ranges(text, max_width, &fonts);
+        assert!(ranges.len() > 1, "长行应拆成多个视觉行: {ranges:?}");
+        assert_eq!(ranges.first().unwrap().start, 0);
+        assert_eq!(ranges.last().unwrap().end, text.len());
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "视觉行应连续覆盖原始字节");
+        }
+        for range in &ranges {
+            let width = fonts.measure(font, &text[range.clone()]);
+            assert!(
+                width <= max_width + 0.01,
+                "视觉行宽度应适配可用宽度: {range:?} width={width}"
+            );
+        }
+        let joined: String = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(joined, text, "折行不能丢失任何字符");
+
+        assert_eq!(terminal_wrapped_ranges("", max_width, &fonts), vec![0..0]);
+        assert_eq!(
+            terminal_wrapped_ranges("short", max_width, &fonts),
+            vec![0..5]
+        );
+    }
+
+    #[test]
+    fn terminal_selection_text_preserves_blank_lines() {
+        let lines = vec![
+            LogLine {
+                kind: LogKind::Info,
+                text: "alpha".into(),
+            },
+            LogLine {
+                kind: LogKind::Info,
+                text: String::new(),
+            },
+            LogLine {
+                kind: LogKind::Info,
+                text: "omega".into(),
+            },
+        ];
+        // 从空行开头跨到第三行末尾，复制结果应保留前导与中间空行。
+        let mut selection = TerminalSelection {
+            anchor: Some(TerminalSelectionPos { row: 1, byte: 0 }),
+            focus: Some(TerminalSelectionPos { row: 2, byte: 5 }),
+            ..TerminalSelection::default()
+        };
+        assert_eq!(selection.selected_text(&lines), "\nomega");
+
+        // 从第一行末尾到第三行开头，应保留行分隔换行。
+        selection.anchor = Some(TerminalSelectionPos { row: 0, byte: 5 });
+        selection.focus = Some(TerminalSelectionPos { row: 2, byte: 0 });
+        assert_eq!(selection.selected_text(&lines), "\n\n");
+
+        // 跨行反向选择与正向选择结果一致。
+        selection.anchor = Some(TerminalSelectionPos { row: 2, byte: 5 });
+        selection.focus = Some(TerminalSelectionPos { row: 0, byte: 0 });
+        assert_eq!(selection.selected_text(&lines), "alpha\n\nomega");
+    }
+
+    #[test]
     fn notice_color_keeps_semantics_across_themes() {
         let light = svnwb_core::theme::palette_for("晴昼");
         assert_eq!(notice_color(NoticeKind::Ok, &light), light.tree.added);
@@ -10564,6 +12498,15 @@ mod tests {
         let p = svnwb_core::theme::palette_for("晴昼");
         assert_eq!(log_color(LogKind::Cmd, &p), color(p.log.cmd));
         assert_eq!(log_color(LogKind::Warn, &p), color(p.log.warn));
+        assert_eq!(log_color(LogKind::Ok, &p), color(p.log.ok));
+        assert_eq!(log_color(LogKind::Err, &p), color(p.log.err));
+        assert_eq!(log_color(LogKind::Info, &p), color(p.log.info));
+        assert_eq!(log_color(LogKind::Phase, &p), color(p.text));
+        assert_ne!(
+            log_color(LogKind::Ok, &p),
+            log_color(LogKind::Err, &p),
+            "成功与失败必须使用可区分的颜色"
+        );
     }
 
     #[test]

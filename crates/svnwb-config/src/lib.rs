@@ -25,6 +25,9 @@ pub const RECENT_WC_LIMIT: usize = 10;
 /// 最近提交说明最多保留条数。
 pub const COMMIT_HISTORY_LIMIT: usize = 20;
 
+/// 终端命令历史最多保留条数。
+pub const COMMAND_HISTORY_LIMIT: usize = 50;
+
 /// 规范化提交说明历史：去空白、去重并保留最新在前的顺序与条数上限。
 pub fn normalize_commit_message_history(values: &[String], limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -53,6 +56,36 @@ pub fn push_commit_message_history(values: &[String], message: &str, limit: usiz
     next.push(message.to_owned());
     next.extend(current);
     normalize_commit_message_history(&next, limit)
+}
+
+/// 规范化终端命令历史：去空白、去空、去重并保留最新在前的顺序与条数上限。
+pub fn normalize_command_history(values: &[String], limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in values {
+        let command = raw.trim();
+        if command.is_empty() || !seen.insert(command.to_owned()) {
+            continue;
+        }
+        out.push(command.to_owned());
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// 把一条终端命令放到历史最前（去重后）并截断。
+pub fn push_command_history(values: &[String], command: &str, limit: usize) -> Vec<String> {
+    let current = normalize_command_history(values, limit);
+    let command = command.trim();
+    if command.is_empty() {
+        return current;
+    }
+    let mut next = Vec::with_capacity(current.len() + 1);
+    next.push(command.to_owned());
+    next.extend(current);
+    normalize_command_history(&next, limit)
 }
 
 /// 规范化最近工作副本路径：去空、去尾部斜杠、去重并限制条数。
@@ -310,6 +343,8 @@ pub struct Settings {
     /// 工作副本条目（路径 + 别名 + 置顶），与 `recent_wc_paths` 保持同步。
     pub wc_entries: Vec<WcEntry>,
     pub commit_message_history: Vec<String>,
+    /// 终端命令历史（最新在前，已去重）。
+    pub command_history: Vec<String>,
     pub migrated: bool,
 }
 
@@ -335,6 +370,7 @@ impl Default for Settings {
             recent_wc_paths: Vec::new(),
             wc_entries: Vec::new(),
             commit_message_history: Vec::new(),
+            command_history: Vec::new(),
             migrated: false,
         }
     }
@@ -398,6 +434,8 @@ impl Settings {
             .collect();
         self.commit_message_history =
             normalize_commit_message_history(&self.commit_message_history, COMMIT_HISTORY_LIMIT);
+        self.command_history =
+            normalize_command_history(&self.command_history, COMMAND_HISTORY_LIMIT);
     }
 }
 
@@ -548,6 +586,12 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
     }
+    if let Some(items) = value.get("command_history").and_then(|v| v.as_array()) {
+        settings.command_history = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
     if let Some(v) = value.get("migrated").and_then(|v| v.as_bool()) {
         settings.migrated = v;
     }
@@ -648,6 +692,10 @@ impl ConfigStore {
                     &data.commit_message_history,
                     COMMIT_HISTORY_LIMIT,
                 );
+            }
+            if self.settings.command_history.is_empty() {
+                self.settings.command_history =
+                    normalize_command_history(&data.command_history, COMMAND_HISTORY_LIMIT);
             }
             if self.settings.wc_entries.is_empty() && self.settings.recent_wc_paths.is_empty() {
                 if !data.wc_entries.is_empty() {
@@ -900,6 +948,28 @@ impl ConfigStore {
         self.settings.commit_message_history.clear();
         self.save()
     }
+
+    /// 设置终端命令历史（去重、最新在前、限条数）并落盘。
+    pub fn set_command_history(&mut self, commands: &[String]) -> Result<(), ConfigError> {
+        self.settings.command_history = normalize_command_history(commands, COMMAND_HISTORY_LIMIT);
+        self.save()
+    }
+
+    /// 把一条终端命令放到历史最前并落盘。
+    pub fn push_command_history(&mut self, command: &str) -> Result<(), ConfigError> {
+        self.settings.command_history = push_command_history(
+            &self.settings.command_history,
+            command,
+            COMMAND_HISTORY_LIMIT,
+        );
+        self.save()
+    }
+
+    /// 清空终端命令历史并落盘。
+    pub fn clear_command_history(&mut self) -> Result<(), ConfigError> {
+        self.settings.command_history.clear();
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -1055,6 +1125,12 @@ mod tests {
                 "旧说明".into(),
                 "新说明".into(),
             ],
+            command_history: vec![
+                "  status  ".into(),
+                "".into(),
+                "info".into(),
+                "status".into(),
+            ],
             migrated: true,
         };
         settings.normalize();
@@ -1091,6 +1167,7 @@ mod tests {
         assert_eq!(settings.recent_wc_paths.len(), 10);
         assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
         assert_eq!(settings.commit_message_history, vec!["新说明", "旧说明"]);
+        assert_eq!(settings.command_history, vec!["status", "info"]);
     }
 
     #[test]
@@ -1444,6 +1521,48 @@ mod tests {
         assert!(store.settings().commit_message_history.is_empty());
         let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
         assert!(loaded.settings().commit_message_history.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_history_dedupes_newest_first_and_persists() {
+        let dir = temp_dir("command-history");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        for i in 0..55 {
+            store.push_command_history(&format!("info -r {i}")).unwrap();
+        }
+        assert_eq!(
+            store.settings().command_history.len(),
+            COMMAND_HISTORY_LIMIT
+        );
+        assert_eq!(store.settings().command_history[0], "info -r 54");
+        store.push_command_history("  info -r 10  ").unwrap();
+        store.push_command_history("   ").unwrap();
+        let history = &store.settings().command_history;
+        assert_eq!(history.len(), COMMAND_HISTORY_LIMIT);
+        assert_eq!(history[0], "info -r 10");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|entry| entry.as_str() == "info -r 10")
+                .count(),
+            1
+        );
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(loaded.settings().command_history[0], "info -r 10");
+        store
+            .set_command_history(&[" status ".into(), "status".into(), "".into()])
+            .unwrap();
+        assert_eq!(
+            ConfigStore::load_from(&dir, &legacy)
+                .unwrap()
+                .settings()
+                .command_history,
+            vec!["status"]
+        );
+        store.clear_command_history().unwrap();
+        assert!(store.settings().command_history.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
