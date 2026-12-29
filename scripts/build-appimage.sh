@@ -1,5 +1,5 @@
 #!/bin/sh
-# 构建 AppImage：dist/SVNWorkBench-<version>-<arch>.AppImage
+# 构建 AppImage：dist/SVNWorkBench-<version>-linux-<arch>.AppImage
 # 若本机没有 appimagetool，会下载 AppImageKit continuous 工具到 target/tools/。
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -79,7 +79,7 @@ if [ -z "$AI_BIN" ]; then
     fi
 fi
 
-OUT="$ROOT/dist/SVNWorkBench-${VERSION}-${AI_ARCH}.AppImage"
+OUT="$ROOT/dist/SVNWorkBench-${VERSION}-linux-${AI_ARCH}.AppImage"
 rm -rf "$ROOT/dist/right-menu"
 mkdir -p "$ROOT/dist/right-menu"
 cp -a "$ROOT/scripts/right-menu/." "$ROOT/dist/right-menu/"

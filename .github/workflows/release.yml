@@ -84,8 +84,8 @@ jobs:
         run: |
           set -euo pipefail
           version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
-          deb="dist/svnworkbench_${version}-1_${SVNWB_DEB_ARCH}.deb"
-          appimage="dist/SVNWorkBench-${version}-${SVNWB_APPIMAGE_ARCH}.AppImage"
+          deb="dist/svnworkbench-linux_${version}-1_${SVNWB_DEB_ARCH}.deb"
+          appimage="dist/SVNWorkBench-${version}-linux-${SVNWB_APPIMAGE_ARCH}.AppImage"
           ls -lh "$deb" "$appimage"
           dpkg-deb -f "$deb" Package Version Architecture Depends Recommends
           test -x "$appimage"
@@ -182,7 +182,7 @@ jobs:
           set -euo pipefail
           version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
           cd release-assets
-          tar -czf "svnworkbench-right-menu-${version}.tar.gz" \
+          tar -czf "svnworkbench-right-menu-${version}-linux.tar.gz" \
             -C "$GITHUB_WORKSPACE/scripts" right-menu
           sha256sum ./*.deb ./*.AppImage ./*.zip ./*.tar.gz > SHA256SUMS
           ls -lh

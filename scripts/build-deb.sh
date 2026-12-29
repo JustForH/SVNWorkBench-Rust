@@ -1,5 +1,5 @@
 #!/bin/sh
-# 构建 Debian/Ubuntu 软件包：dist/svnworkbench_<version>_<arch>.deb
+# 构建 Debian/Ubuntu 软件包：dist/svnworkbench-linux_<version>-1_<arch>.deb
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
@@ -62,7 +62,7 @@ rm -rf "$ROOT/dist/right-menu"
 mkdir -p "$ROOT/dist/right-menu"
 cp -a "$ROOT/scripts/right-menu/." "$ROOT/dist/right-menu/"
 find "$ROOT/dist/right-menu" -type f -name '*.sh' -exec chmod 0755 {} +
-OUT="$ROOT/dist/svnworkbench_${VERSION}-1_${ARCH}.deb"
+OUT="$ROOT/dist/svnworkbench-linux_${VERSION}-1_${ARCH}.deb"
 if dpkg-deb --help 2>/dev/null | grep -q -- '--root-owner-group'; then
     dpkg-deb --build --root-owner-group "$STAGE" "$OUT" >/dev/null
 else

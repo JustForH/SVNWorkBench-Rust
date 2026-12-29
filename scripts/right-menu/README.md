@@ -39,7 +39,7 @@ bash scripts/right-menu/Kylin-V10-SP1/1-安装-Kylin-V10-SP1-Peony右键菜单.s
 也可把路径作为第一个参数显式传入：
 
 ```bash
-bash scripts/right-menu/UOS/1-安装-UOS文件管理器右键菜单.sh /path/to/SVNWorkBench-x86_64.AppImage
+bash scripts/right-menu/UOS/1-安装-UOS文件管理器右键菜单.sh /path/to/SVNWorkBench-<version>-linux-x86_64.AppImage
 ```
 
 ## 行为说明

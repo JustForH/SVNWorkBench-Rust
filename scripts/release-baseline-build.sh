@@ -55,8 +55,8 @@ if [ "$(printf '%s\n' 2.23 "$MAX_GLIBC" | sort -V | tail -n1)" != "2.23" ]; then
 fi
 
 # 2) .deb 内容与桌面文件检查。
-DEB="dist/svnworkbench_${VERSION}-1_${DEB_ARCH}.deb"
-APPIMAGE="dist/SVNWorkBench-${VERSION}-${SVNWB_APPIMAGE_ARCH:-$(uname -m)}.AppImage"
+DEB="dist/svnworkbench-linux_${VERSION}-1_${DEB_ARCH}.deb"
+APPIMAGE="dist/SVNWorkBench-${VERSION}-linux-${SVNWB_APPIMAGE_ARCH:-$(uname -m)}.AppImage"
 test -f "$DEB"
 test -x "$APPIMAGE"
 dpkg-deb -c "$DEB" > /tmp/svnwb-deb-contents.txt
