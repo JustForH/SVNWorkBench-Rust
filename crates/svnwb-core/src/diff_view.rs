@@ -580,7 +580,8 @@ fn inline_tokens(text: &str) -> Vec<InlineToken<'_>> {
 }
 
 fn exceeds_inline_line_limit(text: &str) -> bool {
-    text.len() > INLINE_MAX_LINE_CHARS && text.chars().count() > INLINE_MAX_LINE_CHARS
+    // 找到第 `INLINE_MAX_LINE_CHARS + 1` 个字符即可判定超长，避免对超长行完整扫描字符数。
+    text.chars().nth(INLINE_MAX_LINE_CHARS).is_some()
 }
 
 #[cfg(test)]
@@ -907,6 +908,26 @@ mod tests {
     }
 
     #[test]
+    fn inline_ranges_mix_cjk_words_and_repeated_tokens() {
+        // 中文按单字、英文按整词：只高亮变化的中文单字和英文单词。
+        let left = "提交 old_name 版本，今天晴天";
+        let right = "提交 new_name 版本，今天雨天";
+        let (left_ranges, right_ranges) = inline_diff_ranges(left, right);
+        assert_eq!(left_text(left, &left_ranges), "old_name|晴");
+        assert_eq!(left_text(right, &right_ranges), "new_name|雨");
+
+        // 中文中间插入内容时只高亮插入的字。
+        let (left, right) = inline_diff_ranges("今天晴", "今天天气晴");
+        assert!(left.is_empty());
+        assert_eq!(left_text("今天天气晴", &right), "天气");
+
+        // 重复词场景下 LCS 仍只标出真正变化的那一处。
+        let (left, right) = inline_diff_ranges("foo bar foo", "foo baz foo");
+        assert_eq!(left_text("foo bar foo", &left), "bar");
+        assert_eq!(left_text("foo baz foo", &right), "baz");
+    }
+
+    #[test]
     fn inline_falls_back_when_token_or_line_limits_exceeded() {
         // 词数乘积超过 LCS 上限时退回整行着色。
         let left = "中".repeat(129);
@@ -915,7 +936,15 @@ mod tests {
         assert!(left_ranges.is_empty());
         assert!(right_ranges.is_empty());
 
-        // 超长行不做逐词比较，避免卡顿。
+        // 恰好达到单行长度上限仍可计算；超过一个字符即退回整行着色。
+        let prefix = "x ".repeat(510);
+        let at_limit_left = format!("{prefix}old ");
+        let at_limit_right = format!("{prefix}new ");
+        assert_eq!(at_limit_left.chars().count(), INLINE_MAX_LINE_CHARS);
+        let (left_ranges, right_ranges) = inline_diff_ranges(&at_limit_left, &at_limit_right);
+        assert_eq!(left_text(&at_limit_left, &left_ranges), "old");
+        assert_eq!(left_text(&at_limit_right, &right_ranges), "new");
+
         let left = "a".repeat(INLINE_MAX_LINE_CHARS + 1);
         let right = "b".repeat(INLINE_MAX_LINE_CHARS + 1);
         let (left_ranges, right_ranges) = inline_diff_ranges(&left, &right);

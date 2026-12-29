@@ -1726,6 +1726,80 @@ fn diff_change_navigation_centers_and_pulses_target() {
 }
 
 #[test]
+fn diff_inline_highlight_splits_cjk_and_falls_back_for_long_lines() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping inline diff UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, _url) = setup_repo(tmp.path());
+    let old_long = format!("{}old\n", "long ".repeat(220));
+    let new_long = format!("{}new\n", "long ".repeat(220));
+    fs::write(wc.join("a.txt"), format!("中文行：今天晴天\n{old_long}")).unwrap();
+    run_svn(&wc, &["commit", "-m", "chinese line"]);
+    fs::write(wc.join("a.txt"), format!("中文行：今天雨天\n{new_long}")).unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup with chinese edit", |app| {
+        app.change_list().len() == 1
+    });
+    let row = row_names(&harness)[0].clone();
+    assert!(row.contains("M 修改") && row.ends_with("a.txt"), "{row}");
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "chinese inline diff", |app| {
+        app.diff_view_open()
+    });
+
+    let dialog = "差异对比 · a.txt";
+    let document = harness.app.diff_document().expect("diff document");
+    let modified: Vec<_> = document
+        .rows
+        .iter()
+        .filter(|row| row.kind == svnwb_core::diff_view::DiffRowKind::Modified)
+        .collect();
+    assert_eq!(modified.len(), 2);
+
+    let chinese_left = modified[0].left.as_ref().unwrap();
+    let chinese_right = modified[0].right.as_ref().unwrap();
+    assert_eq!(
+        chinese_left
+            .inline
+            .iter()
+            .map(|range| &chinese_left.text[range.clone()])
+            .collect::<Vec<_>>(),
+        vec!["晴"],
+        "中文修改应只标出变化的单字"
+    );
+    assert_eq!(
+        chinese_right
+            .inline
+            .iter()
+            .map(|range| &chinese_right.text[range.clone()])
+            .collect::<Vec<_>>(),
+        vec!["雨"],
+        "中文修改应只标出变化的单字"
+    );
+    let palette = harness.app.current_palette();
+    let right_rect = dialog_cell_rect(&harness, dialog, "中文行：今天雨天", false);
+    let inline_cols = color_columns_in_rect(&harness, right_rect, palette.diff.added_inline_bg);
+    let row_cols = color_columns_in_rect(&harness, right_rect, palette.diff.added_bg);
+    let first_inline = *inline_cols.first().expect("中文变化字应绘制行内高亮底色");
+    assert!(
+        row_cols.iter().any(|&x| x < first_inline),
+        "中文修改行未变化部分应保留整行浅底色：row_cols={row_cols:?} inline_cols={inline_cols:?}"
+    );
+
+    let long_left = modified[1].left.as_ref().unwrap();
+    let long_right = modified[1].right.as_ref().unwrap();
+    assert!(long_left.inline.is_empty() && long_right.inline.is_empty());
+    assert!(
+        long_left.text.chars().count() > svnwb_core::diff_view::INLINE_MAX_LINE_CHARS,
+        "测试行应超过行内比较阈值"
+    );
+}
+
+#[test]
 fn change_list_diff_log_whole_and_file_diff_workflow() {
     if !have_tool("svn") || !have_tool("svnadmin") {
         eprintln!("skipping log/diff UI test: svn/svnadmin not installed");
