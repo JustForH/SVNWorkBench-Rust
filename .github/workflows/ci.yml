@@ -116,7 +116,7 @@ jobs:
       matrix:
         include:
           - arch: aarch64
-            runner: macos-latest
+            runner: macos-15-intel
           - arch: x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
@@ -138,7 +138,15 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           test -x "$app/Contents/MacOS/svnworkbench"
           test -f "$app/Contents/Resources/svnworkbench.icns"
-          test "$("$app/Contents/MacOS/svnworkbench" --version)" = "svnworkbench ${version}"
+          case "${{ matrix.arch }}" in
+            aarch64) expected_arch=arm64 ;;
+            x86_64) expected_arch=x86_64 ;;
+          esac
+          file "$app/Contents/MacOS/svnworkbench"
+          file "$app/Contents/MacOS/svnworkbench" | grep -q "$expected_arch"
+          if [ "$(uname -m)" = "$expected_arch" ]; then
+            test "$("$app/Contents/MacOS/svnworkbench" --version)" = "svnworkbench ${version}"
+          fi
           codesign --verify --deep --strict "$app"
           unzip -l "$archive"
       - uses: actions/upload-artifact@v4

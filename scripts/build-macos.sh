@@ -11,14 +11,31 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 VERSION=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
-MACHINE=${SVNWB_MACOS_ARCH:-$(uname -m)}
+HOST_MACHINE=$(uname -m)
+case "$HOST_MACHINE" in
+    arm64|aarch64) HOST_ARCH=aarch64 ;;
+    x86_64|amd64) HOST_ARCH=x86_64 ;;
+    *) echo "unsupported host architecture: $HOST_MACHINE" >&2; exit 1 ;;
+esac
+MACHINE=${SVNWB_MACOS_ARCH:-$HOST_MACHINE}
 case "$MACHINE" in
     arm64|aarch64) MAC_ARCH=aarch64 ;;
     x86_64|amd64) MAC_ARCH=x86_64 ;;
     *) echo "unsupported architecture: $MACHINE" >&2; exit 1 ;;
 esac
-BIN=${SVNWB_BIN:-target/release/svnworkbench}
-cargo build --release --locked -p svnwb
+
+if [ "$MAC_ARCH" = "$HOST_ARCH" ]; then
+    cargo build --release --locked -p svnwb
+    DEFAULT_BIN=target/release/svnworkbench
+else
+    TARGET_TRIPLE="${MAC_ARCH}-apple-darwin"
+    if command -v rustup >/dev/null 2>&1; then
+        rustup target add "$TARGET_TRIPLE"
+    fi
+    cargo build --release --locked -p svnwb --target "$TARGET_TRIPLE"
+    DEFAULT_BIN="target/${TARGET_TRIPLE}/release/svnworkbench"
+fi
+BIN=${SVNWB_BIN:-$DEFAULT_BIN}
 
 APP="$ROOT/dist/SVNWorkBench.app"
 rm -rf "$APP"
