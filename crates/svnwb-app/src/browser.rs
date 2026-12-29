@@ -9,8 +9,24 @@ use svnwb_core::auth::cached_credentials;
 use svnwb_core::paths::subversion_auth_dir;
 use svnwb_core::urlutil::{join_url, looks_like_collection_error};
 use svnwb_core::xml::{ListEntry, file_suffix, parse_list_xml};
-use svnwb_svn::collection::fetch_collection_index;
-use svnwb_svn::process;
+use svnwb_svn::collection::{CollectionError, fetch_collection_index_with_credentials};
+use svnwb_svn::{AUTH_HINTS, Credentials, contains_any, process};
+
+/// 浏览器认证失败时最多弹窗询问的次数，避免输错密码死循环弹窗。
+const MAX_AUTH_PROMPTS: usize = 3;
+
+/// 浏览器后台线程向 UI 请求登录凭据；UI 弹窗后通过 `respond` 回复，
+/// `None` 表示用户取消。后台线程阻塞等待回复。
+pub struct BrowserAuthRequest {
+    pub message: String,
+    respond: Sender<Option<Credentials>>,
+}
+
+impl BrowserAuthRequest {
+    pub fn respond(self, credentials: Option<Credentials>) {
+        let _ = self.respond.send(credentials);
+    }
+}
 
 /// 仓库浏览右侧列表可排序的列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +285,7 @@ enum BrowserRequest {
 pub struct BrowserService {
     tx: Sender<BrowserRequest>,
     rx: Receiver<BrowserReply>,
+    auth_rx: Receiver<BrowserAuthRequest>,
     inflight: usize,
 }
 
@@ -282,15 +299,27 @@ impl BrowserService {
     pub fn new() -> Self {
         let (req_tx, req_rx) = mpsc::channel::<BrowserRequest>();
         let (rep_tx, rep_rx) = mpsc::channel::<BrowserReply>();
+        let (auth_tx, auth_rx) = mpsc::channel::<BrowserAuthRequest>();
         thread::spawn(move || {
+            // 认证失败时向 UI 请求凭据并阻塞等待；UI 不可用/用户取消返回 None。
+            let mut ask_auth = |message: &str| -> Option<Credentials> {
+                let (respond_tx, respond_rx) = mpsc::channel::<Option<Credentials>>();
+                auth_tx
+                    .send(BrowserAuthRequest {
+                        message: message.to_owned(),
+                        respond: respond_tx,
+                    })
+                    .ok()?;
+                respond_rx.recv().ok().flatten()
+            };
             while let Ok(request) = req_rx.recv() {
                 let reply = match request {
                     BrowserRequest::List { url, trust_cert } => {
-                        let result = list_url(&url, trust_cert);
+                        let result = list_url(&url, trust_cert, &mut ask_auth);
                         BrowserReply::Listed { url, result }
                     }
                     BrowserRequest::Cat { url, trust_cert } => {
-                        let result = cat_url(&url, trust_cert);
+                        let result = cat_url(&url, trust_cert, &mut ask_auth);
                         BrowserReply::Cat { url, result }
                     }
                 };
@@ -302,6 +331,7 @@ impl BrowserService {
         Self {
             tx: req_tx,
             rx: rep_rx,
+            auth_rx,
             inflight: 0,
         }
     }
@@ -342,6 +372,11 @@ impl BrowserService {
         }
     }
 
+    /// 取一条待处理的登录凭据请求（UI 弹窗后调用其 `respond` 回复）。
+    pub fn try_recv_auth(&mut self) -> Option<BrowserAuthRequest> {
+        self.auth_rx.try_recv().ok()
+    }
+
     pub fn is_busy(&self) -> bool {
         self.inflight > 0
     }
@@ -368,23 +403,51 @@ fn trust_flags(trust_cert: bool) -> Vec<String> {
     }
 }
 
-fn svn_base(url: &str, trust_cert: bool) -> Command {
+/// 凭据参数：弹窗输入的凭据优先；无弹窗凭据时回退到明文缓存。
+/// 与 runner 的 `decorate` 语义一致：记住密码时允许 svn 明文缓存，否则 `--no-auth-cache`。
+fn credential_args(url: &str, credentials: Option<&Credentials>) -> Vec<String> {
+    if let Some(cred) = credentials {
+        let mut args = vec!["--username".to_owned(), cred.username.clone()];
+        if !cred.password.is_empty() {
+            args.push("--password".to_owned());
+            args.push(cred.password.clone());
+        }
+        if cred.remember {
+            args.push("--config-option".to_owned());
+            args.push("servers:global:store-plaintext-passwords=yes".to_owned());
+        } else {
+            args.push("--no-auth-cache".to_owned());
+        }
+        return args;
+    }
+    if let Some(cred) = cached_credentials(url, &subversion_auth_dir()) {
+        let mut args = vec!["--username".to_owned(), cred.username];
+        if !cred.password.is_empty() {
+            args.push("--password".to_owned());
+            args.push(cred.password);
+        }
+        args.push("--no-auth-cache".to_owned());
+        return args;
+    }
+    Vec::new()
+}
+
+fn svn_base(url: &str, trust_cert: bool, credentials: Option<&Credentials>) -> Command {
     let mut cmd = process::command("svn");
     cmd.arg("--non-interactive");
     for flag in trust_flags(trust_cert) {
         cmd.arg(flag);
     }
-    if let Some(cred) = cached_credentials(url, &subversion_auth_dir()) {
-        cmd.args(["--username", &cred.username]);
-        if !cred.password.is_empty() {
-            cmd.args(["--password", &cred.password]);
-        }
-        cmd.arg("--no-auth-cache");
-    }
+    cmd.args(credential_args(url, credentials));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+/// 输出是否表明认证失败（无可用凭据或凭据错误），与 runner 共用提示表。
+fn is_auth_failure(text: &str) -> bool {
+    contains_any(text, &AUTH_HINTS)
 }
 
 fn stderr_tail(bytes: &[u8]) -> String {
@@ -401,62 +464,129 @@ fn stderr_tail(bytes: &[u8]) -> String {
     }
 }
 
-fn list_url(url: &str, trust_cert: bool) -> Result<Listing, String> {
-    let output = svn_base(url, trust_cert)
-        .args(["list", "--xml", url])
-        .output()
-        .map_err(|err| format!("无法运行 svn list: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if output.status.success() {
-        let entries = parse_list_xml(&stdout).map_err(|err| err.0)?;
-        return Ok(Listing {
-            items: entries
-                .into_iter()
-                .map(|entry| BrowserItem::from_list(url, entry))
-                .collect(),
-            collection: false,
-        });
+fn list_url(
+    url: &str,
+    trust_cert: bool,
+    ask_auth: &mut dyn FnMut(&str) -> Option<Credentials>,
+) -> Result<Listing, String> {
+    let mut credentials: Option<Credentials> = None;
+    let mut prompts = 0;
+    loop {
+        let output = svn_base(url, trust_cert, credentials.as_ref())
+            .args(["list", "--xml", url])
+            .output()
+            .map_err(|err| format!("无法运行 svn list: {err}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success() {
+            let entries = parse_list_xml(&stdout).map_err(|err| err.0)?;
+            return Ok(Listing {
+                items: entries
+                    .into_iter()
+                    .map(|entry| BrowserItem::from_list(url, entry))
+                    .collect(),
+                collection: false,
+            });
+        }
+        let combined = format!("{stderr}\n{stdout}");
+        if looks_like_collection_error(&combined) {
+            // 仓库集合根：回退到 mod_dav_svn 网页索引；需要登录时同样弹窗重试。
+            let cred_pair = credentials
+                .as_ref()
+                .map(|cred| (cred.username.as_str(), cred.password.as_str()));
+            match fetch_collection_index_with_credentials(
+                url,
+                trust_cert,
+                &subversion_auth_dir(),
+                cred_pair,
+            ) {
+                Ok(entries) => {
+                    return Ok(Listing {
+                        items: entries
+                            .into_iter()
+                            .map(|entry| BrowserItem {
+                                kind: entry.kind,
+                                name: entry.name,
+                                revision: entry.revision,
+                                author: entry.author,
+                                date: entry.date,
+                                size: entry.size,
+                                url: entry.url,
+                            })
+                            .collect(),
+                        collection: true,
+                    });
+                }
+                Err(CollectionError::NeedAuth(message)) if prompts < MAX_AUTH_PROMPTS => {
+                    prompts += 1;
+                    match ask_auth(&message) {
+                        Some(cred) => {
+                            credentials = Some(cred);
+                            continue;
+                        }
+                        None => return Err(format!("集合根索引需要登录: {message}")),
+                    }
+                }
+                Err(err) => return Err(format!("{err}")),
+            }
+        }
+        if is_auth_failure(&combined) && prompts < MAX_AUTH_PROMPTS {
+            prompts += 1;
+            match ask_auth(&combined) {
+                Some(cred) => {
+                    credentials = Some(cred);
+                    continue;
+                }
+                None => {
+                    return Err(format!(
+                        "读取目录失败：\n{}",
+                        stderr_tail(stderr.as_bytes())
+                    ));
+                }
+            }
+        }
+        return Err(format!(
+            "读取目录失败：\n{}",
+            stderr_tail(stderr.as_bytes())
+        ));
     }
-    let combined = format!("{stderr}\n{stdout}");
-    if looks_like_collection_error(&combined) {
-        // 仓库集合根：回退到 mod_dav_svn 网页索引。
-        let entries = fetch_collection_index(url, trust_cert, &subversion_auth_dir())
-            .map_err(|err| format!("{err}"))?;
-        return Ok(Listing {
-            items: entries
-                .into_iter()
-                .map(|entry| BrowserItem {
-                    kind: entry.kind,
-                    name: entry.name,
-                    revision: entry.revision,
-                    author: entry.author,
-                    date: entry.date,
-                    size: entry.size,
-                    url: entry.url,
-                })
-                .collect(),
-            collection: true,
-        });
-    }
-    Err(format!(
-        "读取目录失败：\n{}",
-        stderr_tail(stderr.as_bytes())
-    ))
 }
 
-fn cat_url(url: &str, trust_cert: bool) -> Result<Vec<u8>, String> {
-    let output = svn_base(url, trust_cert)
-        .args(["cat", "--non-interactive", url])
-        .output()
-        .map_err(|err| format!("无法运行 svn cat: {err}"))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(format!(
+fn cat_url(
+    url: &str,
+    trust_cert: bool,
+    ask_auth: &mut dyn FnMut(&str) -> Option<Credentials>,
+) -> Result<Vec<u8>, String> {
+    let mut credentials: Option<Credentials> = None;
+    let mut prompts = 0;
+    loop {
+        let output = svn_base(url, trust_cert, credentials.as_ref())
+            .args(["cat", "--non-interactive", url])
+            .output()
+            .map_err(|err| format!("无法运行 svn cat: {err}"))?;
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if is_auth_failure(&stderr) && prompts < MAX_AUTH_PROMPTS {
+            prompts += 1;
+            match ask_auth(&stderr) {
+                Some(cred) => {
+                    credentials = Some(cred);
+                    continue;
+                }
+                None => {
+                    return Err(format!(
+                        "读取文件内容失败：\n{}",
+                        stderr_tail(&output.stderr)
+                    ));
+                }
+            }
+        }
+        return Err(format!(
             "读取文件内容失败：\n{}",
             stderr_tail(&output.stderr)
-        ))
+        ));
     }
 }
 
@@ -565,6 +695,48 @@ mod tests {
         assert_eq!(browser_search_counter_label("doc", 2, 1), "第 2/2 项");
         assert_eq!(browser_search_counter_label("doc", 0, 0), "无匹配");
         assert_eq!(browser_search_counter_label(" ", 2, 0), "");
+    }
+
+    #[test]
+    fn auth_failure_recognizes_e170001() {
+        assert!(is_auth_failure(
+            "svn: E170013: Unable to connect\nsvn: E170001: Can't get password"
+        ));
+        assert!(!is_auth_failure("svn: E155010 node not found"));
+    }
+
+    #[test]
+    fn credential_args_use_prompt_credentials_and_remember_semantics() {
+        let cred = Credentials {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            remember: false,
+        };
+        assert_eq!(
+            credential_args("svn://example.com/repo", Some(&cred)),
+            vec![
+                "--username",
+                "alice",
+                "--password",
+                "secret",
+                "--no-auth-cache"
+            ]
+        );
+        let remember = Credentials {
+            remember: true,
+            ..cred
+        };
+        assert_eq!(
+            credential_args("svn://example.com/repo", Some(&remember)),
+            vec![
+                "--username",
+                "alice",
+                "--password",
+                "secret",
+                "--config-option",
+                "servers:global:store-plaintext-passwords=yes"
+            ]
+        );
     }
 
     #[test]

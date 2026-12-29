@@ -114,9 +114,22 @@ pub fn fetch_collection_index(
     trust_cert: bool,
     auth_dir: &Path,
 ) -> Result<Vec<RepoIndexEntry>, CollectionError> {
-    let (mut code, mut body, _) = curl_get(url, trust_cert, None)?;
+    fetch_collection_index_with_credentials(url, trust_cert, auth_dir, None)
+}
+
+/// 同 [`fetch_collection_index`]，但优先使用调用方提供的凭据（如登录弹窗输入），
+/// 其次才回退到 `svn.simple` 明文缓存。
+pub fn fetch_collection_index_with_credentials(
+    url: &str,
+    trust_cert: bool,
+    auth_dir: &Path,
+    credentials: Option<(&str, &str)>,
+) -> Result<Vec<RepoIndexEntry>, CollectionError> {
+    let (mut code, mut body, _) = curl_get(url, trust_cert, credentials)?;
     if code == 401 || code == 403 {
-        if let Some(cred) = cached_credentials(url, auth_dir) {
+        if credentials.is_none()
+            && let Some(cred) = cached_credentials(url, auth_dir)
+        {
             let (retry_code, retry_body, _) =
                 curl_get(url, trust_cert, Some((&cred.username, &cred.password)))?;
             code = retry_code;
