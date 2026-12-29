@@ -15,7 +15,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 - GitHub Releases：https://github.com/JustForH/SVNWorkBench-Rust/releases
 - Gitee 镜像（国内下载快）：https://gitee.com/JustFor_H/SVNWorkBench-Rust
 
-以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）；macOS 需安装 `svn`（如 `brew install subversion`）。
+以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）；macOS 需安装 `svn`（如 `brew install subversion`）。macOS 包未经作者真机验证（作者没有 macOS 设备），已有用户反馈可正常运行，欢迎实测反馈。Windows 代码已支持（默认程序打开、配置路径、控制台处理均已平台化），暂无官方安装包，可源码构建，需系统装有 `svn.exe` 并加入 PATH。
 
 ## 为什么做这个
 
@@ -23,9 +23,10 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 ## 主要功能
 
-- **工作副本**：改动列表按状态分组显示，勾选后批量添加/提交/还原/删除/更新，提交说明与已勾选计数整合在底部输入条
-- **仓库浏览**：懒加载目录树 + 条目列表，搜索、排序、检出/导出、稀疏检出（按深度勾选）
-- **差异对比**：内置只读双栏 diff，红绿高亮、修改点跳转、跨行选中复制，不依赖外部 meld
+- **工作副本**：改动列表按状态分组显示，勾选后批量添加/提交/还原/删除/更新，提交说明与已勾选计数整合在底部输入条；支持提交说明历史、工作副本快速切换与别名、文件锁定/解锁
+- **仓库浏览**：懒加载目录树 + 条目列表，搜索、排序、检出/导出、稀疏检出（按深度勾选）；认证失败时弹身份验证窗口重试
+- **差异对比**：独立非模态窗口的只读双栏 diff，逐字/逐词行内高亮、修改点跳转、跨行选中复制，不依赖外部 meld
+- **SVN 终端**：底部终端直接输入 svn 子命令，快速补全、命令历史、可放大占满右侧区域，图形界面没覆盖的冷门命令不用再切出去
 - **提交历史**：版本列表、改动文件、整版本/单文件对比、反向合并撤销某个版本
 - **TortoiseSVN 风格工作流**：更新到版本、清理、冲突解决（五种策略）、切换/重定位、创建分支/标签
 - **右键菜单**：UOS/deepin 文件管理器、麒麟 Caja、麒麟 SP1 Peony 三套集成
@@ -117,13 +118,15 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 |---|---|---|
 | ![晴昼工作副本](docs/images/workspace-light.png) | ![仓库浏览](docs/images/repository-browser.png) | ![夜航](docs/images/workspace-dark.png) |
 
+![SVN 终端](docs/images/terminal.png)
+
 ![快速勾选](docs/images/quick-check.png)
 
 ![命令面板（Ctrl+K）](docs/images/command-palette.png)
 
 ![提交历史弹窗](docs/images/history-dialog.png)
 
-| 查看内容弹窗 | 差异对比弹窗 | 检出内容树 |
+| 查看内容窗口 | 差异对比独立窗口（逐字高亮） | 检出内容树 |
 |---|---|---|
 | ![查看内容](docs/images/cat-dialog.png) | ![差异对比](docs/images/diff-dialog.png) | ![检出内容](docs/images/checkout-dialog.png) |
 
