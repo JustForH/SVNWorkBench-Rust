@@ -1,5 +1,5 @@
 #!/bin/sh
-# 构建 macOS 应用包：dist/SVNWorkBench.app 与 dist/SVNWorkBench-<version>-<arch>.zip
+# 构建 macOS 应用包：dist/SVNWorkBench.app 与 dist/SVNWorkBench-<version>-macos-<arch>.zip
 # 仅在 macOS 上运行；产物使用 ad-hoc 签名，未做 Developer ID 签名与公证。
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -89,7 +89,7 @@ if command -v codesign >/dev/null 2>&1; then
     codesign --verify --deep --strict "$APP"
 fi
 
-OUT="$ROOT/dist/SVNWorkBench-${VERSION}-${MAC_ARCH}.zip"
+OUT="$ROOT/dist/SVNWorkBench-${VERSION}-macos-${MAC_ARCH}.zip"
 rm -f "$OUT"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT"
 echo "built $OUT"
