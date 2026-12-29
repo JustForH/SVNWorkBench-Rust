@@ -161,9 +161,68 @@ jobs:
           path: dist/SVNWorkBench-*-macos-${{ matrix.arch }}.zip
           if-no-files-found: error
 
+  build-windows:
+    name: build Windows package
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:RELEASE_TAG -ne "v$version") {
+            throw "tag $env:RELEASE_TAG does not match Cargo.toml version v$version"
+          }
+
+      - name: Build Windows package
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+
+      - name: Inspect Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $archive = "dist/SVNWorkBench-${version}-windows-x86_64.zip"
+          if (-not (Test-Path $archive)) { throw "missing archive: $archive" }
+          $extract = "dist/windows-inspect"
+          Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -Path $archive -DestinationPath $extract -Force
+          $exe = Join-Path $extract 'svnworkbench.exe'
+          if (-not (Test-Path $exe)) { throw "missing executable in archive" }
+          if (-not (Test-Path (Join-Path $extract 'LICENSE'))) { throw "missing LICENSE in archive" }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "not a PE executable" }
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($bytes[$pe] -ne 0x50 -or $bytes[$pe + 1] -ne 0x45 -or $bytes[$pe + 2] -ne 0 -or $bytes[$pe + 3] -ne 0) {
+            throw "invalid PE signature"
+          }
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0x8664) { throw ("unexpected PE machine 0x{0:X4}" -f $machine) }
+          $proc = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "svnworkbench.exe --version exited with $($proc.ExitCode)" }
+          Write-Host "verified PE x86_64 and --version exit code 0"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows-x86_64
+          path: dist/SVNWorkBench-*-windows-x86_64.zip
+          if-no-files-found: error
+
   release:
     name: publish GitHub Release
-    needs: [build, build-macos]
+    needs: [build, build-macos, build-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

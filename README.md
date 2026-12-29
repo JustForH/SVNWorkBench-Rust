@@ -10,12 +10,12 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 ## 下载
 
-最新版 **v0.11.0**，x86_64 / ARM64 都有 `.deb` 和 AppImage，macOS 提供 aarch64 / x86_64 的 `.app` zip：
+最新版 **v0.11.0**，Linux x86_64 / ARM64 都有 `.deb` 和 AppImage，macOS 提供 aarch64 / x86_64 的 `.app` zip，Windows 提供 x86_64 zip：
 
 - GitHub Releases：https://github.com/JustForH/SVNWorkBench-Rust/releases
 - Gitee 镜像（国内下载快）：https://gitee.com/JustFor_H/SVNWorkBench-Rust
 
-以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）；macOS 需安装 `svn`（如 `brew install subversion`）。macOS 包未经作者真机验证（作者没有 macOS 设备），已有用户反馈可正常运行，欢迎实测反馈。Windows 代码已支持（默认程序打开、配置路径、控制台处理均已平台化），暂无官方安装包，可源码构建，需系统装有 `svn.exe` 并加入 PATH。
+以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）；macOS 需安装 `svn`（如 `brew install subversion`），macOS 包未经作者真机验证（作者没有 macOS 设备），已有用户反馈可正常运行，欢迎实测反馈。Windows 提供 x86_64 zip 安装包，需安装 TortoiseSVN（勾选命令行工具）或 SlikSVN，并确保 `svn.exe` 在 `PATH` 中。
 
 ## 为什么做这个
 
@@ -132,7 +132,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 ## 运行
 
-环境要求：Linux x86_64 或 ARM64（amd64 / arm64）、glibc ≥ 2.23、X11 或 Wayland、Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行，仓库集合根网页索引需要 `curl`，`zenity` / `kdialog` 为可选的目录选择对话框（测试还需 `svnadmin`）。
+环境要求：Linux x86_64 或 ARM64（amd64 / arm64）、glibc ≥ 2.23、X11 或 Wayland，或 Windows 10/11 x86_64、macOS x86_64 / Apple Silicon；Rust 1.100.1（`rust-toolchain.toml` 已固定；MSRV 1.89）；运行 SVN 功能需要系统 `svn` 命令行，仓库集合根网页索引需要 `curl`，`zenity` / `kdialog` 为可选的目录选择对话框（测试还需 `svnadmin`）。
 
 > 首次运行前请确认系统已安装 `svn` 与 `curl`（Debian/Ubuntu 可执行 `sudo apt install subversion curl`）。使用 AppImage 时还需系统提供 X11/Wayland 相关图形库（如 `libxkbcommon-x11`）；缺少这些依赖时，SVN 功能不可用，应用也可能无法打开窗口。
 
@@ -156,6 +156,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 ./scripts/build-deb.sh        # → dist/svnworkbench-linux_<version>-1_<arch>.deb
 ./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-linux-<arch>.AppImage
 ./scripts/build-macos.sh      # → dist/SVNWorkBench.app、dist/SVNWorkBench-<version>-macos-<arch>.zip（需 macOS）
+./scripts/build-windows.ps1   # → dist/SVNWorkBench-<version>-windows-x86_64.zip（需 Windows）
 ```
 
 - `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
@@ -163,7 +164,8 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc 或 Subversion，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-linux-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
 - 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench-linux_0.11.0-1_amd64.deb`、`dist/SVNWorkBench-0.11.0-linux-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench-linux_0.11.0-1_arm64.deb`、`dist/SVNWorkBench-0.11.0-linux-aarch64.AppImage`。
 - macOS 包为 `SVNWorkBench.app`（内含可执行文件、`Info.plist`、`svnworkbench.icns` 图标与许可文档），并打包为 `dist/SVNWorkBench-<version>-macos-<arch>.zip`；使用 ad-hoc 签名，未做 Developer ID 签名与公证，首次从网络下载后需在「系统设置 → 隐私与安全性」中放行。运行仍需系统提供 `svn`（例如 `brew install subversion`）与 `curl`。脚本可用 `SVNWB_MACOS_ARCH=aarch64|x86_64` 指定目标架构，与宿主架构不同时自动交叉编译（例如在 Intel macOS 上构建 Apple Silicon 包）。
-- CI 的 `package` 与 `package-macos` job 分别在 Linux（x64 / arm64，`.deb` + AppImage）和 macOS（aarch64 / x86_64，`.app` zip）构建产物并作为 artifact 上传；macOS job 统一在 `macos-15-intel` 上运行，其中 `aarch64` 产物通过交叉编译生成，避开 macOS arm64 runner 排队/容量限制。
+- Windows 包为 `dist/SVNWorkBench-<version>-windows-x86_64.zip`（含 `svnworkbench.exe`、`LICENSE` 与 `NOTICE`），在 `windows-latest` 原生构建；运行需系统提供 `svn.exe`（TortoiseSVN 命令行工具或 SlikSVN），`curl.exe` 由 Windows 10/11 自带。
+- CI 的 `package`、`package-macos` 与 `package-windows` job 分别在 Linux（x64 / arm64，`.deb` + AppImage）、macOS（aarch64 / x86_64，`.app` zip）与 Windows（x86_64，`.exe` zip）构建产物并作为 artifact 上传；macOS job 统一在 `macos-15-intel` 上运行，其中 `aarch64` 产物通过交叉编译生成，避开 macOS arm64 runner 排队/容量限制。
 
 ### GitHub Release 自动构建
 
@@ -172,8 +174,9 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 1. 校验 tag 与 `Cargo.toml` 的 workspace 版本一致（`v<version>`）。
 2. 在 `ubuntu-24.04`（amd64）与 `ubuntu-24.04-arm`（arm64）runner 上，用原生架构的 `ubuntu:16.04` 容器调用 `scripts/release-baseline-build.sh`，以 glibc 2.23 为基线构建 `.deb` 与 AppImage；旧版 Ubuntu 16.04 根证书过期时使用 runner 提供的最新 CA 证书。
 3. 在 `macos-15-intel` runner 上调用 `scripts/build-macos.sh` 构建 `x86_64` 与交叉编译的 `aarch64` 两套 `SVNWorkBench.app` 并打包为 zip，校验 `Info.plist`、ad-hoc 签名、产物架构，并在本机架构上校验 `--version`。
-4. 自动校验：二进制最高 GLIBC 符号版本 ≤ 2.23、`--version` 输出、`.deb` 内三套右键菜单、`desktop-file-validate`、`dpkg -i` 安装与命令检查，以及 AppImage 解包运行 `--version` 与 Xvfb 无头首帧冒烟。
-5. 汇总 `amd64` / `arm64` / macOS 产物，生成 `svnworkbench-right-menu-<version>-linux.tar.gz` 与 `SHA256SUMS`，创建或更新 GitHub Release。
+4. 在 `windows-latest` runner 上调用 `scripts/build-windows.ps1` 构建 `SVNWorkBench-<version>-windows-x86_64.zip`，校验 PE x86_64 与 `--version`。
+5. 自动校验：二进制最高 GLIBC 符号版本 ≤ 2.23、`--version` 输出、`.deb` 内三套右键菜单、`desktop-file-validate`、`dpkg -i` 安装与命令检查，以及 AppImage 解包运行 `--version` 与 Xvfb 无头首帧冒烟。
+6. 汇总 `amd64` / `arm64` / macOS / Windows 产物，生成 `svnworkbench-right-menu-<version>-linux.tar.gz` 与 `SHA256SUMS`，创建或更新 GitHub Release。
 
 Release 资产：
 
@@ -183,6 +186,7 @@ Release 资产：
 - `SVNWorkBench-<version>-linux-aarch64.AppImage`
 - `SVNWorkBench-<version>-macos-aarch64.zip`（macOS Apple Silicon）
 - `SVNWorkBench-<version>-macos-x86_64.zip`（macOS Intel）
+- `SVNWorkBench-<version>-windows-x86_64.zip`（Windows x86_64）
 - `svnworkbench-right-menu-<version>-linux.tar.gz`（完整 `right-menu/` 脚本树）
 - `SHA256SUMS`
 
