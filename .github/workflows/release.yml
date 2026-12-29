@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to publish (for example v0.10.0)'
+        description: 'Existing tag to publish (for example v0.11.0)'
         required: true
         type: string
 
@@ -98,9 +98,64 @@ jobs:
             dist/*.AppImage
           if-no-files-found: error
 
+  build-macos:
+    name: build macOS package (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-latest
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+
+      - name: Check tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::tag $RELEASE_TAG does not match Cargo.toml version v$version"
+            exit 1
+          fi
+
+      - name: Build macOS app bundle
+        env:
+          SVNWB_MACOS_ARCH: ${{ matrix.arch }}
+        run: ./scripts/build-macos.sh
+
+      - name: Inspect macOS packages
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          app="dist/SVNWorkBench.app"
+          archive="dist/SVNWorkBench-${version}-${{ matrix.arch }}.zip"
+          test -f "$archive"
+          unzip -l "$archive"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --deep --strict "$app"
+          test "$("$app/Contents/MacOS/svnworkbench" --version)" = "svnworkbench ${version}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos-${{ matrix.arch }}
+          path: dist/SVNWorkBench-*-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
   release:
     name: publish GitHub Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -121,7 +176,7 @@ jobs:
           cd release-assets
           tar -czf "svnworkbench-right-menu-${version}.tar.gz" \
             -C "$GITHUB_WORKSPACE/scripts" right-menu
-          sha256sum ./*.deb ./*.AppImage ./*.tar.gz > SHA256SUMS
+          sha256sum ./*.deb ./*.AppImage ./*.zip ./*.tar.gz > SHA256SUMS
           ls -lh
           cat SHA256SUMS
 

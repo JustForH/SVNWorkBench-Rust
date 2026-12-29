@@ -4589,6 +4589,7 @@ impl WorkbenchApp {
         let mut action = None;
         let mut toggle_trust = false;
         let mut more_action: Option<&'static str> = None;
+        let maximized = ui.window_maximized();
         ui.row()
             .w_fill()
             .h(48.0)
@@ -4596,6 +4597,7 @@ impl WorkbenchApp {
             .gap(theme.spacing - 2.0)
             .items_center()
             .bg(color(palette.frame_bg))
+            .drag_window()
             .children(|ui| {
                 // 品牌标识：圆角小块 + 分支图标
                 let p_brand = palette.clone();
@@ -4615,12 +4617,9 @@ impl WorkbenchApp {
                     .font_bold()
                     .text_size(16.0)
                     .text_color(color(palette.text));
-                ui.text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .text_size(13.0)
-                    .text_color(color(palette.dim));
                 ui.spacer();
 
-                // 当前仓库/工作副本摘要 pill
+                // 当前仓库/工作副本摘要 pill：限制最大宽度，超长自动省略，悬停查看完整内容。
                 let summary = if !self.svn_url.trim().is_empty() {
                     short_url(&self.svn_url)
                 } else if !self.wc_path.trim().is_empty() {
@@ -4633,42 +4632,28 @@ impl WorkbenchApp {
                 };
                 if !summary.is_empty() {
                     let pill_palette = palette.clone();
-                    ui.row()
+                    let full_summary = summary.clone();
+                    let (_, pill_response) = ui
+                        .row()
+                        .max_w(230.0)
                         .h(theme.control_height_sm)
                         .px(theme.spacing + 2.0)
                         .gap(theme.spacing - 2.0)
                         .items_center()
                         .bg(color(palette.head_bg))
                         .rounded(7.0)
-                        .children(|ui| {
+                        .children_with_response(|ui| {
                             ui.icon(IconName::FolderOpen)
                                 .size(13.0)
                                 .text_color(color(pill_palette.muted));
                             ui.text(summary.as_str())
                                 .text_size(13.5)
-                                .text_color(color(pill_palette.muted));
+                                .text_color(color(pill_palette.muted))
+                                .truncate();
                         });
+                    ui.tooltip(&pill_response, full_summary);
                 }
 
-                if ui
-                    .button("刷新")
-                    .icon(IconName::Refresh)
-                    .ghost()
-                    .icon_only()
-                    .tooltip(if self.browser_open {
-                        "刷新当前仓库目录"
-                    } else {
-                        "刷新工作副本（svn info + status）"
-                    })
-                    .clicked()
-                {
-                    if self.browser_open && !self.browser_url.trim().is_empty() {
-                        let url = self.browser_url.clone();
-                        self.browser_refresh_url(&url);
-                    } else {
-                        self.on_refresh_clicked();
-                    }
-                }
                 if ui
                     .button("命令面板")
                     .icon(IconName::Search)
@@ -4678,64 +4663,6 @@ impl WorkbenchApp {
                     .clicked()
                 {
                     self.open_command_palette();
-                }
-
-                let theme_button = ui
-                    .button(format!("主题 · {}", self.theme_name))
-                    .icon(theme_icon(palette.dark))
-                    .ghost()
-                    .icon_only()
-                    .tooltip("切换主题")
-                    .response();
-                let _ = ui
-                    .dropdown_menu(&theme_button)
-                    .align(Align::End)
-                    .children(|ui| {
-                        let infos = self.registry.infos();
-                        for info in infos {
-                            let label = if info.custom {
-                                format!("{}（自定义）", info.name)
-                            } else {
-                                info.name.clone()
-                            };
-                            let item = ui.menu_item(label).icon(if self.theme_name == info.name {
-                                IconName::Check
-                            } else {
-                                theme_icon(info.dark)
-                            });
-                            if item.clicked() {
-                                action = Some(ThemeAction::Select(info.name.clone()));
-                            }
-                        }
-                        ui.menu_separator();
-                        if ui
-                            .menu_item("重新加载自定义主题")
-                            .icon(IconName::RotateCcw)
-                            .clicked()
-                        {
-                            action = Some(ThemeAction::ReloadCustom);
-                        }
-                        let errors = self.registry.errors().len();
-                        if errors > 0 {
-                            ui.menu_item(format!("{errors} 个自定义主题加载失败"))
-                                .disabled(true);
-                        }
-                        ui.menu_item(format!(
-                            "自定义主题目录：{}",
-                            svnwb_core::paths::themes_dir().display()
-                        ))
-                        .disabled(true);
-                    });
-
-                if ui
-                    .button("账号管理")
-                    .icon(IconName::User)
-                    .ghost()
-                    .icon_only()
-                    .tooltip("SVN 登录凭据管理")
-                    .clicked()
-                {
-                    self.open_credentials();
                 }
 
                 let more_btn = ui
@@ -4750,6 +4677,52 @@ impl WorkbenchApp {
                     .dropdown_menu(&more_btn)
                     .align(Align::End)
                     .children(|ui| {
+                        if ui.menu_item("刷新").icon(IconName::Refresh).clicked() {
+                            more_action = Some("refresh");
+                        }
+                        ui.submenu("主题")
+                            .icon(theme_icon(palette.dark))
+                            .children(|ui| {
+                                let infos = self.registry.infos();
+                                for info in infos {
+                                    let label = if info.custom {
+                                        format!("{}（自定义）", info.name)
+                                    } else {
+                                        info.name.clone()
+                                    };
+                                    let item =
+                                        ui.menu_item(label).icon(if self.theme_name == info.name {
+                                            IconName::Check
+                                        } else {
+                                            theme_icon(info.dark)
+                                        });
+                                    if item.clicked() {
+                                        action = Some(ThemeAction::Select(info.name.clone()));
+                                    }
+                                }
+                                ui.menu_separator();
+                                if ui
+                                    .menu_item("重新加载自定义主题")
+                                    .icon(IconName::RotateCcw)
+                                    .clicked()
+                                {
+                                    action = Some(ThemeAction::ReloadCustom);
+                                }
+                                let errors = self.registry.errors().len();
+                                if errors > 0 {
+                                    ui.menu_item(format!("{errors} 个自定义主题加载失败"))
+                                        .disabled(true);
+                                }
+                                ui.menu_item(format!(
+                                    "自定义主题目录：{}",
+                                    svnwb_core::paths::themes_dir().display()
+                                ))
+                                .disabled(true);
+                            });
+                        if ui.menu_item("账号管理…").icon(IconName::User).clicked() {
+                            more_action = Some("credentials");
+                        }
+                        ui.menu_separator();
                         if ui
                             .menu_item("更新到版本…")
                             .icon(IconName::DownloadLine)
@@ -4817,7 +4790,63 @@ impl WorkbenchApp {
                         {
                             more_action = Some("toggle_log");
                         }
+                        ui.menu_separator();
+                        ui.menu_item(format!("{} v{}", WINDOW_TITLE, env!("CARGO_PKG_VERSION")))
+                            .icon(IconName::Info)
+                            .disabled(true);
                     });
+
+                // 业务操作与窗口按钮之间的分隔线。
+                ui.row()
+                    .w(1.0)
+                    .h(20.0)
+                    .mx(2.0)
+                    .bg(color(palette.border))
+                    .children(|_| {});
+
+                // 自绘窗口按钮：主窗口无系统边框，按钮成组融入顶栏右侧。
+                ui.row().gap(2.0).items_center().children(|ui| {
+                    if ui
+                        .button("最小化")
+                        .icon(IconName::Minus)
+                        .ghost()
+                        .icon_only()
+                        .tab_stop(false)
+                        .tooltip("最小化")
+                        .clicked()
+                    {
+                        ui.minimize_window();
+                    }
+                    let maximize_label = if maximized { "还原" } else { "最大化" };
+                    let maximize_icon = if maximized {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    };
+                    if ui
+                        .button(maximize_label)
+                        .icon(maximize_icon)
+                        .ghost()
+                        .icon_only()
+                        .tab_stop(false)
+                        .maximize_button()
+                        .tooltip(maximize_label)
+                        .clicked()
+                    {
+                        ui.set_window_maximized(!maximized);
+                    }
+                    if ui
+                        .button("关闭")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .icon_only()
+                        .tab_stop(false)
+                        .tooltip("关闭")
+                        .clicked()
+                    {
+                        ui.request_close();
+                    }
+                });
             });
         if toggle_trust {
             self.trust_cert = !self.trust_cert;
@@ -4825,6 +4854,15 @@ impl WorkbenchApp {
             self.persist_trust();
         }
         match more_action {
+            Some("refresh") => {
+                if self.browser_open && !self.browser_url.trim().is_empty() {
+                    let url = self.browser_url.clone();
+                    self.browser_refresh_url(&url);
+                } else {
+                    self.on_refresh_clicked();
+                }
+            }
+            Some("credentials") => self.open_credentials(),
             Some("update_rev") => self.open_update_to_revision_dialog(None),
             Some("switch") => self.open_wc_change_dialog(),
             Some("branch") => self.open_branch_tag_dialog(),
@@ -4940,8 +4978,12 @@ impl WorkbenchApp {
         let palette = palette.clone();
         let title = title.to_owned();
         let path = path.to_owned();
-        let description = format!("切换工作副本 · {path}");
-        ui.canvas(Sizing::FILL, 48.0)
+        let description = if path.is_empty() {
+            "切换或选择工作副本".to_owned()
+        } else {
+            format!("切换工作副本 · {path}")
+        };
+        ui.canvas(Sizing::FILL, 58.0)
             .aria_role(Role::Button)
             .aria_label(title.as_str())
             .aria_description(description)
@@ -4958,45 +5000,54 @@ impl WorkbenchApp {
                 } else {
                     palette.popup_bg
                 };
-                p.rounded(Rect::new(0.0, 0.0, w, h), 8.0, color(border));
+                p.rounded(Rect::new(0.0, 0.0, w, h), 9.0, color(border));
                 p.rounded(
                     Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0)),
-                    7.0,
+                    8.0,
                     color(bg),
                 );
                 p.icon(
                     IconName::FolderOpen,
-                    Rect::new(9.0, (h - 15.0) / 2.0, 15.0, 15.0),
+                    Rect::new(10.0, (h - 22.0) / 2.0, 22.0, 22.0),
                     color(palette.accent),
                 );
-                let text_x = 31.0;
-                let reserve_right = if pinned { 40.0 } else { 26.0 };
+                let text_x = 42.0;
+                let reserve_right = if pinned { 44.0 } else { 28.0 };
                 let max_w = (w - text_x - reserve_right).max(0.0);
-                let title_font = Font::ui(13.5).weight(FontWeight::MEDIUM);
+                let title_font = Font::ui(14.5).weight(FontWeight::MEDIUM);
                 let title_text = fit_painted_text(p, title_font, &title, max_w);
-                p.text(title_font, (text_x, 6.0), &title_text, color(palette.text));
+                p.text(title_font, (text_x, 9.0), &title_text, color(palette.text));
                 let path_font = Font::ui(11.5);
-                let path_text = fit_painted_text(p, path_font, &path, max_w);
-                p.text(path_font, (text_x, 25.0), &path_text, color(palette.muted));
+                let path_text = fit_painted_text(
+                    p,
+                    path_font,
+                    if path.is_empty() {
+                        "点击选择本地目录"
+                    } else {
+                        &path
+                    },
+                    max_w,
+                );
+                p.text(path_font, (text_x, 31.0), &path_text, color(palette.muted));
                 if pinned {
                     p.icon(
                         IconName::Pin,
-                        Rect::new((w - 40.0).max(0.0), 8.0, 11.0, 11.0),
+                        Rect::new((w - 42.0).max(0.0), 10.0, 12.0, 12.0),
                         color(palette.accent),
                     );
                 }
                 if loading {
                     Self::paint_spinner(
                         p,
-                        ((w - 15.0).max(8.0), h / 2.0),
-                        16.0,
+                        ((w - 16.0).max(8.0), h / 2.0),
+                        18.0,
                         loading_phase,
                         color(palette.accent),
                     );
                 } else {
                     p.icon(
                         IconName::ChevronDown,
-                        Rect::new((w - 22.0).max(0.0), (h - 14.0) / 2.0, 14.0, 14.0),
+                        Rect::new((w - 23.0).max(0.0), (h - 14.0) / 2.0, 14.0, 14.0),
                         color(palette.muted),
                     );
                 }
@@ -5015,16 +5066,12 @@ impl WorkbenchApp {
                 .map(WcEntry::display_name)
                 .unwrap_or_else(|| wc_display_name_from_path(self.wc_path.trim()))
         };
-        let repo_title = if self.svn_url.trim().is_empty() {
-            "未读取 SVN 地址".to_owned()
-        } else {
-            short_url(&self.svn_url)
-        };
         let change_count = self.changes.len();
         let browser_open = self.browser_open;
         let mut open_log = false;
         let mut toggle_trust = false;
         let mut open_settings = false;
+        let mut pick_wc_folder = false;
         let mut switch_wc: Option<String> = None;
         let mut edit_alias: Option<String> = None;
         let mut toggle_pin: Option<(String, bool)> = None;
@@ -5057,46 +5104,7 @@ impl WorkbenchApp {
             .p(spacing + 2.0)
             .gap(3.0)
             .children(|ui| {
-                // 仓库标识与当前工作副本下拉框合并展示
-                ui.row()
-                    .w_fill()
-                    .gap(spacing)
-                    .items_center()
-                    .pb(4.0)
-                    .children(|ui| {
-                        let p_icon = palette.clone();
-                        ui.canvas(34.0, 34.0).paint(move |p| {
-                            p.rounded(
-                                Rect::new(0.0, 0.0, 34.0, 34.0),
-                                9.0,
-                                color(p_icon.accent_fill),
-                            );
-                            p.icon(
-                                IconName::FolderOpen,
-                                Rect::new(8.0, 8.0, 18.0, 18.0),
-                                color(p_icon.on_accent),
-                            );
-                        });
-                        ui.column().w_fill().gap(1.0).children(|ui| {
-                            ui.text(repo_title.as_str())
-                                .font_bold()
-                                .text_size(15.0)
-                                .text_color(color(palette.text))
-                                .truncate();
-                        });
-                        if ui
-                            .button("工作副本设置")
-                            .icon(IconName::Edit)
-                            .ghost()
-                            .small()
-                            .icon_only()
-                            .tooltip("更改工作副本或 SVN 地址")
-                            .clicked()
-                        {
-                            open_settings = true;
-                        }
-                    });
-                // 左上角直接展示当前工作副本并作为下拉选择器，不再重复显示工作副本名称。
+                // 左上角唯一入口：展示当前工作副本，并在下拉菜单中快速切换、选择新目录或打开设置。
                 let selector_resp = Self::sidebar_wc_selector(
                     ui,
                     palette,
@@ -5127,6 +5135,23 @@ impl WorkbenchApp {
                                 switch_wc = Some(entry.path.clone());
                             }
                         }
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item("选择其他本地目录…")
+                        .icon(IconName::FolderOpen)
+                        .clicked()
+                    {
+                        pick_wc_folder = true;
+                    }
+                    if ui
+                        .menu_item("工作副本与仓库设置…")
+                        .icon(IconName::Wrench)
+                        .clicked()
+                    {
+                        open_settings = true;
+                    }
+                    if !wc_entries.is_empty() {
                         ui.menu_separator();
                         ui.submenu("管理工作副本")
                             .icon(IconName::Edit)
@@ -5175,14 +5200,6 @@ impl WorkbenchApp {
                             clear_recent_wc = true;
                         }
                     }
-                    ui.menu_separator();
-                    if ui
-                        .menu_item("工作副本设置…")
-                        .icon(IconName::Wrench)
-                        .clicked()
-                    {
-                        open_settings = true;
-                    }
                 });
                 let _ = ui.context_menu(&selector_resp).children(|ui| {
                     if let Some(entry) = current_entry.as_ref() {
@@ -5209,7 +5226,14 @@ impl WorkbenchApp {
                         ui.menu_separator();
                     }
                     if ui
-                        .menu_item("工作副本设置…")
+                        .menu_item("选择其他本地目录…")
+                        .icon(IconName::FolderOpen)
+                        .clicked()
+                    {
+                        pick_wc_folder = true;
+                    }
+                    if ui
+                        .menu_item("工作副本与仓库设置…")
                         .icon(IconName::Wrench)
                         .clicked()
                     {
@@ -5299,6 +5323,13 @@ impl WorkbenchApp {
             } else {
                 self.open_log_for_wc();
             }
+        }
+        if pick_wc_folder {
+            ui.show_file_dialog(
+                "wc_folder",
+                FileDialog::open_folder().title("选择工作副本目录"),
+            );
+            ui.request_repaint();
         }
         if open_settings {
             self.open_workspace_dialog();
@@ -11516,6 +11547,7 @@ pub fn options(theme: Theme) -> Options {
     Options::new(WINDOW_TITLE)
         .size(WINDOW_WIDTH, WINDOW_HEIGHT)
         .min_size(780.0, 560.0)
+        .decorations(false)
         .app_id(APP_ID)
         .icon(app_icon())
         .locale(Locale::zh_cn())

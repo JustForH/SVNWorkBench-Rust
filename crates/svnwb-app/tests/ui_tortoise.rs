@@ -136,6 +136,16 @@ fn wait_find(harness: &mut Harness<WorkbenchApp>, role: Role, name: &str, what: 
     }
 }
 
+fn open_workspace_settings(harness: &mut Harness<WorkbenchApp>, selector: &str) {
+    harness.click(Role::Button, selector);
+    harness.advance(Duration::from_millis(140));
+    assert!(
+        harness.find(Role::MenuItem, "选择其他本地目录…").is_some(),
+        "合并后的工作副本下拉菜单应提供目录选择入口"
+    );
+    harness.click(Role::MenuItem, "工作副本与仓库设置…");
+}
+
 fn open_overflow(harness: &mut Harness<WorkbenchApp>, item: &str) {
     harness.click(Role::Button, "更多操作");
     harness.advance(Duration::from_millis(160));
@@ -418,8 +428,8 @@ fn changing_working_copy_refreshes_sidebar_topbar_and_open_repository_browser() 
             && app.browser_item_names() == vec![("a.txt".to_owned(), false)]
     });
 
-    // 在仓库浏览页打开工作副本设置，只改工作副本路径（不改预填的 SVN 地址）
-    h.click(Role::Button, "工作副本设置");
+    // 在仓库浏览页通过合并后的左上角下拉入口打开工作副本设置，只改工作副本路径（不改预填的 SVN 地址）
+    open_workspace_settings(&mut h, "wc");
     wait_find(&mut h, Role::Dialog, "工作副本与仓库", "workspace dialog");
     replace_input(&mut h, "工作副本", &wc2.display().to_string());
     h.click(Role::Button, "保存并刷新");
@@ -474,7 +484,7 @@ fn changing_working_copy_refreshes_sidebar_topbar_and_open_repository_browser() 
     assert_eq!(h.app.recent_wc_paths()[0], wc1_str);
 
     // 设置弹窗内“最近使用”按钮：选中后填充路径并清空旧地址，保存后切换。
-    h.click(Role::Button, "工作副本设置");
+    open_workspace_settings(&mut h, "wc");
     wait_find(
         &mut h,
         Role::Dialog,
@@ -534,7 +544,7 @@ fn switching_to_non_svn_directory_clears_stale_change_list() {
             && app.status_text().contains("1 项本地改动")
     });
 
-    h.click(Role::Button, "工作副本设置");
+    open_workspace_settings(&mut h, "wc");
     wait_find(&mut h, Role::Dialog, "工作副本与仓库", "workspace dialog");
     replace_input(&mut h, "工作副本", &plain.display().to_string());
     h.click(Role::Button, "保存并刷新");
@@ -563,7 +573,7 @@ fn switching_to_non_svn_directory_clears_stale_change_list() {
     );
 
     // 切回有效工作副本后列表恢复正常。
-    h.click(Role::Button, "工作副本设置");
+    open_workspace_settings(&mut h, "plain-dir");
     wait_find(
         &mut h,
         Role::Dialog,
@@ -655,7 +665,7 @@ fn working_copy_aliases_pinning_dropdown_and_restart() {
     assert_eq!(entry.alias, "主项目-trunk");
 
     // 通过工作副本设置切换到 wc2，状态列表刷新；再给 wc2 设置别名。
-    h.click(Role::Button, "工作副本设置");
+    open_workspace_settings(&mut h, "主项目-trunk");
     wait_find(&mut h, Role::Dialog, "工作副本与仓库", "workspace dialog");
     replace_input(&mut h, "工作副本", &wc2_str);
     h.click(Role::Button, "保存并刷新");

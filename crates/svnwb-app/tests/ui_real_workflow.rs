@@ -92,6 +92,12 @@ fn make_harness(app: WorkbenchApp) -> Harness<WorkbenchApp> {
     Harness::with_size_theme(1120.0, 780.0, app.initial_theme(), app)
 }
 
+fn click_more_menu_item(harness: &mut Harness<WorkbenchApp>, item: &str) {
+    harness.click(Role::Button, "更多操作");
+    harness.advance(Duration::from_millis(160));
+    harness.click(Role::MenuItem, item);
+}
+
 /// 统计查看内容弹窗只读文本框内接近某个 token 语义色的像素数。
 fn syntax_pixels_in_textarea(
     harness: &Harness<WorkbenchApp>,
@@ -232,7 +238,7 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
     fs::write(wc.join("notes.txt"), "notes\n").unwrap();
     fs::write(wc.join("libfoo.so"), [0u8, 1, 2, 3]).unwrap();
-    harness.click(Role::Button, "刷新");
+    click_more_menu_item(&mut harness, "刷新");
     pump_until(&mut harness, "manual refresh", |app| {
         app.change_list().len() == 3 && app.svn_url() == url
     });
@@ -327,7 +333,7 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
 
     // 修改 a.txt → 刷新 → 勾选 → 还原（确认框）→ 恢复原内容
     fs::write(wc.join("a.txt"), "line1\nline2\nchanged\n").unwrap();
-    harness.click(Role::Button, "刷新");
+    click_more_menu_item(&mut harness, "刷新");
     pump_until(&mut harness, "refresh after edit", |app| {
         app.change_list().len() == 2
     });
@@ -2649,7 +2655,7 @@ fn log_panel_auto_expands_during_svn_and_collapses_after_unless_manual() {
     harness.click_at(log_button.center());
     harness.frame();
     assert!(harness.app.log_panel_expanded());
-    harness.click(Role::Button, "刷新");
+    click_more_menu_item(&mut harness, "刷新");
     assert!(harness.app.log_panel_expanded());
     pump_until(&mut harness, "manual-open refresh", |app| {
         app.svn_url().starts_with("file://") && !app.hub_busy()
@@ -3119,7 +3125,7 @@ fn real_workflow_lock_and_unlock_clean_and_modified_files() {
 
     // 修改文件后勾选，通过侧栏“锁定”锁定已修改文件（带锁但仍保留改动状态）。
     fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
-    h.click(Role::Button, "刷新");
+    click_more_menu_item(&mut h, "刷新");
     pump_until(&mut h, "refresh modified", |app| {
         app.change_list().len() == 1
             && app.change_list().items()[0].status == svnwb_core::status::ItemStatus::Modified

@@ -8,3 +8,5 @@
 /dist/SVNWorkBench.AppDir/
 /dist/deb/
 /dist/right-menu/
+/dist/SVNWorkBench.app/
+/dist/*.zip

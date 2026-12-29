@@ -56,16 +56,34 @@ fn shell_exposes_sidebar_icons_and_theme_tokens() {
         "添加",
         "还原",
         "删除",
-        "刷新",
         "命令面板",
-        "主题 · 晴昼",
-        "账号管理",
         "更多操作",
-        "工作副本设置",
+        "尚未设置工作副本",
     ] {
         assert!(
             h.find(Role::Button, name).is_some(),
             "缺少侧栏/顶栏入口: {name}"
+        );
+    }
+    for name in ["刷新", "账号管理", "主题 · 晴昼"] {
+        assert!(
+            h.find(Role::Button, name).is_none(),
+            "顶栏不应常驻低频率入口: {name}"
+        );
+    }
+    assert!(
+        h.find(Role::Button, "工作副本设置").is_none(),
+        "左上角不再保留独立的工作副本设置小图标"
+    );
+    // 主窗口无系统边框：顶栏自带拖拽区域以及最小化、最大化/还原、关闭按钮。
+    assert!(
+        !svnwb_app::app::options(h.app.initial_theme()).decorations,
+        "主窗口应关闭系统标题栏和边框"
+    );
+    for name in ["最小化", "最大化", "关闭"] {
+        assert!(
+            h.find(Role::Button, name).is_some(),
+            "缺少自绘窗口按钮: {name}"
         );
     }
     assert!(h.find(Role::CheckBox, "信任自签名证书").is_some());
@@ -147,6 +165,9 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
     h.click(Role::Button, "更多操作");
     settle_ms(&mut h, 160);
     for item in [
+        "刷新",
+        "主题",
+        "账号管理…",
         "更新到版本…",
         "切换 / 重定位…",
         "创建分支 / 标签…",
@@ -218,8 +239,10 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
 fn dark_theme_switches_tokens() {
     let mut h = harness(preview_app(None));
     h.frame();
-    h.click(Role::Button, "主题 · 晴昼");
+    h.click(Role::Button, "更多操作");
     settle_ms(&mut h, 160);
+    h.click(Role::MenuItem, "主题");
+    settle_ms(&mut h, 140);
     h.click(Role::MenuItem, "夜航");
     h.settle();
     assert_eq!(h.app.theme_name(), "夜航");
@@ -385,6 +408,8 @@ fn old_recent_wc_paths_config_migrates_into_sidebar_with_alias_management() {
     assert!(h.find(Role::Button, "尚未设置工作副本").is_some());
     h.click(Role::Button, "尚未设置工作副本");
     settle_ms(&mut h, 140);
+    assert!(h.find(Role::MenuItem, "选择其他本地目录…").is_some());
+    assert!(h.find(Role::MenuItem, "工作副本与仓库设置…").is_some());
     assert!(h.find(Role::MenuItem, "wc-main").is_some());
     assert!(h.find(Role::MenuItem, "wc-test").is_some());
 

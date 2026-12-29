@@ -48,6 +48,14 @@ fn names(harness: &Harness<WorkbenchApp>) -> Vec<String> {
         .collect()
 }
 
+fn click_theme(harness: &mut Harness<WorkbenchApp>, item: &str) {
+    harness.click(Role::Button, "更多操作");
+    harness.advance(Duration::from_millis(140));
+    harness.click(Role::MenuItem, "主题");
+    harness.advance(Duration::from_millis(140));
+    harness.click(Role::MenuItem, item);
+}
+
 fn click_row_body(harness: &mut Harness<WorkbenchApp>, name: &str) {
     let center = harness.get(Role::ListItem, name).center();
     harness.click_at(center);
@@ -192,7 +200,10 @@ fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() 
     assert_eq!(harness.app.commit_message(), "修复主题切换");
 
     // 打开主题菜单并选择“夜航”。菜单项是单选命令，选完应关闭菜单。
-    harness.click(Role::Button, "主题 · 晴昼");
+    harness.click(Role::Button, "更多操作");
+    harness.advance(Duration::from_millis(140));
+    harness.click(Role::MenuItem, "主题");
+    harness.advance(Duration::from_millis(140));
     assert!(harness.find(Role::MenuItem, "夜航").is_some());
     harness.click(Role::MenuItem, "夜航");
     harness.frame();
@@ -226,9 +237,7 @@ fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() 
     assert!(harness.app.status_text().contains("夜航"));
 
     // 再切回浅色皮肤“宣纸”，验证可以连续多次切换。
-    harness.click(Role::Button, "主题 · 夜航");
-    harness.advance(Duration::from_millis(120));
-    harness.click(Role::MenuItem, "宣纸");
+    click_theme(&mut harness, "宣纸");
     harness.frame();
     harness.advance(Duration::from_millis(160));
     assert_eq!(harness.app.theme_name(), "宣纸");
@@ -254,8 +263,7 @@ fn custom_json_theme_loads_and_switches_without_losing_state() {
     let mut harness = harness(app);
 
     click_row_checkbox(&mut harness, LOGO);
-    harness.click(Role::Button, "主题 · 晴昼");
-    harness.click(Role::MenuItem, "樱雾（自定义）");
+    click_theme(&mut harness, "樱雾（自定义）");
     harness.frame();
     harness.settle();
 
@@ -656,8 +664,7 @@ fn theme_and_trust_persist_in_config_and_reload_on_restart() {
     assert_eq!(harness.app.toast_text(), None);
 
     // 切换主题并信任证书。
-    harness.click(Role::Button, "主题 · 晴昼");
-    harness.click(Role::MenuItem, "宣纸");
+    click_theme(&mut harness, "宣纸");
     harness.frame();
     harness.settle();
     assert_eq!(harness.app.theme_name(), "宣纸");

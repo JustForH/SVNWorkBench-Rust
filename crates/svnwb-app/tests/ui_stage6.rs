@@ -36,7 +36,9 @@ fn credentials_dialog_lists_confirms_and_deletes_cached_credentials() {
     harness.frame();
     assert_eq!(list_credentials(&auth_dir).len(), 2);
 
-    harness.click(Role::Button, "账号管理");
+    harness.click(Role::Button, "更多操作");
+    harness.frame();
+    harness.click(Role::MenuItem, "账号管理…");
     harness.frame();
     assert!(harness.app.credentials_open());
     assert_eq!(harness.app.credential_files(), vec!["aaaa", "bbbb"]);

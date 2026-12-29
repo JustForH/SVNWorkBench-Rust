@@ -10,12 +10,12 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 ## 下载
 
-最新版 **v0.10.0**，x86_64 / ARM64 都有 `.deb` 和 AppImage：
+最新版 **v0.11.0**，x86_64 / ARM64 都有 `.deb` 和 AppImage，macOS 提供 aarch64 / x86_64 的 `.app` zip：
 
 - GitHub Releases：https://github.com/JustForH/SVNWorkBench-Rust/releases
 - Gitee 镜像（国内下载快）：https://gitee.com/JustFor_H/SVNWorkBench-Rust
 
-以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）。
+以 glibc 2.23 为基线构建，麒麟 V10、UOS 20 可直接用。运行需要系统装有 `svn` 和 `curl`（`sudo apt install subversion curl`）；macOS 需安装 `svn`（如 `brew install subversion`）。
 
 ## 为什么做这个
 
@@ -29,7 +29,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 - **提交历史**：版本列表、改动文件、整版本/单文件对比、反向合并撤销某个版本
 - **TortoiseSVN 风格工作流**：更新到版本、清理、冲突解决（五种策略）、切换/重定位、创建分支/标签
 - **右键菜单**：UOS/deepin 文件管理器、麒麟 Caja、麒麟 SP1 Peony 三套集成
-- **界面**：四套内置明暗主题 + 自定义 JSON 主题，Ctrl+K 命令面板，X11 与 Wayland 都支持
+- **界面**：四套内置明暗主题 + 自定义 JSON 主题，Ctrl+K 命令面板，X11 与 Wayland 都支持；主窗口使用无边框自绘标题栏，顶栏空白处可拖动、双击最大化、右键打开窗口菜单，最小化 / 最大化（还原）/ 关闭按钮融入顶栏右侧
 
 ![仓库浏览](docs/images/repository-browser.png)
 
@@ -41,7 +41,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 - 启动后自动通过 `svn info` 反查工作副本地址，并以 `svn status --xml --no-ignore` 刷新本地改动；失效的工作副本配置会自动清理回写，也支持命令行直接传入工作副本目录。启动、刷新或切换工作副本期间，状态栏、左上角下拉框与工作副本页都会显示明确的动画加载提示（旋转指示器、不确定进度条与「正在读取工作副本…」「正在切换到「xxx」并刷新状态…」等文案），完成后给出「工作副本已就绪」「已切换到「xxx」」反馈，避免界面看起来像卡住。
 - 切换工作副本路径时立即清空旧改动列表、勾选/选区与右键菜单状态；若新路径不是 SVN 工作副本，`svn info` 探测失败后显示「当前路径不是 SVN 工作副本」提示与错误详情，不再残留上一个工作副本的改动；切回有效工作副本后自动恢复刷新。
-- 工作副本快速切换与别名：成功探测工作副本或检出完成后自动记录到 `wc_entries`（路径 + 别名 + 置顶，与旧 `recent_wc_paths` 同步并自动迁移旧配置）；侧栏顶部为工作副本下拉选择器（显示当前别名，未设置别名时显示文件夹名，小字附完整路径，带下拉箭头/置顶标记/加载图标），点击展开下拉菜单列出全部工作副本（名称 + 完整路径），选择即切换并重新探测地址、刷新改动列表；右键选择器或展开下拉菜单的「管理工作副本」子菜单可修改别名、置顶/取消置顶、移除，置顶项始终排最前且不会被最近上限挤掉。工作副本页头「最近」按钮和设置弹窗「最近使用」按钮同样提供下拉切换，当前路径带勾选标记，菜单内可清除最近记录（保留置顶项）；设置弹窗内选中后自动填入路径并清空旧 SVN 地址，保存后执行探测与刷新。
+- 工作副本快速切换与别名：成功探测工作副本或检出完成后自动记录到 `wc_entries`（路径 + 别名 + 置顶，与旧 `recent_wc_paths` 同步并自动迁移旧配置）；侧栏左上角合并为唯一工作副本下拉选择器（显示当前别名，未设置别名时显示文件夹名，小字附完整路径，带下拉箭头/置顶标记/加载图标），不再保留独立设置小图标；点击展开下拉菜单列出全部工作副本（名称 + 完整路径），选择即切换并重新探测地址、刷新改动列表，同时提供「选择其他本地目录…」直接调起目录选择并切换、「工作副本与仓库设置…」手动填写路径/SVN 地址；右键选择器或展开下拉菜单的「管理工作副本」子菜单可修改别名、置顶/取消置顶、移除，置顶项始终排最前且不会被最近上限挤掉。工作副本页头「最近」按钮和设置弹窗「最近使用」按钮同样提供下拉切换，当前路径带勾选标记，菜单内可清除最近记录（保留置顶项）；设置弹窗内选中后自动填入路径并清空旧 SVN 地址，保存后执行探测与刷新。
 - 改动列表按状态图标 + 标签显示修改、新增、删除、替换、冲突、缺失、未版本控制、忽略等状态，并按文件类型显示图标；勾选与高亮选区完全独立，支持 Ctrl/Shift 多选、空格勾选、键盘导航与右键菜单。
 - 页头「快速勾选」下拉菜单：全部勾选、全部取消、反选，以及按当前列表实际存在的状态动态勾选（例如「勾选修改（1 项）」「勾选未版本控制（1 项）」）。
 - 提交输入条整合提交说明与已勾选计数；添加、提交、还原、删除、更新仅操作已勾选条目，并提供可滚动确认框、危险操作确认、空勾选/空说明拦截与提交成功结果常驻；提交成功后自动记录最近提交说明（去重、最新在前、最多 20 条并持久化到 `commit_message_history`），聚焦提交说明输入框时直接显示历史列表并随输入内容实时过滤，点击可一键填入并继续编辑，支持删除单条与清空历史，失败或取消的提交不记录。
@@ -93,9 +93,9 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 ### 界面、主题与终端
 
-- 应用图标：蓝色渐变圆角底 + 白色分支工作流节点图形；内嵌 128px PNG 作为窗口/任务栏图标，`assets/svnworkbench.svg` 用于 hicolor 图标主题与 `.deb`/AppImage 打包，桌面标识统一为 `svnworkbench`。
+- 应用图标：蓝色渐变圆角底 + 白色分支工作流节点图形；内嵌 128px PNG 作为窗口/任务栏图标，`assets/svnworkbench.svg` 用于 hicolor 图标主题与 `.deb`/AppImage 打包，`assets/svnworkbench.icns` 用于 macOS 应用包，桌面标识统一为 `svnworkbench`。
 - 四套内置主题：**晴昼**（默认浅色）、**宣纸**（暖色浅色）、**夜航**（默认暗色）、**远山**（柔和暗色）；支持 `~/.config/SVNWorkBench/themes/*.json` 自定义主题，运行时即时切换且不丢失输入、选区与勾选状态。
-- 顶栏（品牌标识、仓库摘要 pill、刷新、命令面板、主题、账号管理、更多操作）＋左侧圆角侧栏卡片（仓库信息、导航、快速操作、证书信任）＋主内容圆角卡片；提交说明与提交按钮整合为底部输入条。
+- 顶栏（品牌标识、限宽仓库摘要 pill、命令面板、更多操作、分组竖线与最小化/最大化/关闭窗口按钮；刷新、主题、账号管理以及完整工作流入口收进「更多操作」菜单，版本号也移入其中）＋左侧圆角侧栏卡片（工作副本选择与导航、快速操作、证书信任）＋主内容圆角卡片；提交说明与提交按钮整合为底部输入条。
 - 线性图标体系统一覆盖文件类型、SVN 状态、主题明暗与操作按钮；`Ctrl+K` 命令面板可筛选并执行页面导航、刷新/更新、历史、工作流、凭据管理与主题切换等命令。
 - 弹窗按内容分级加宽（差异对比默认 1080 并可放大至窗口可用区域、查看内容默认 880 并可放大至窗口可用区域、提交历史 880、检出/凭据 780 等），正文 15px / 小号 13px / 标题 18px，控件与列表行高同步放大，支持四套主题与窗口宽度自适应。
 - 底部抽屉式终端（替代原运行日志面板，输出与错误统一进入终端，不写入任何日志文件）：
@@ -152,22 +152,25 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 ```bash
 ./scripts/build-deb.sh        # → dist/svnworkbench_<version>-1_<arch>.deb
 ./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-<arch>.AppImage
+./scripts/build-macos.sh      # → dist/SVNWorkBench.app、dist/SVNWorkBench-<version>-<arch>.zip（需 macOS）
 ```
 
 - `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
 - 打包脚本同时把右键菜单脚本复制到 `dist/right-menu/`（与 `.deb` / AppImage 同目录）；AppImage 用户可把 AppImage 路径作为脚本第一个参数传入。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc 或 Subversion，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench_0.10.0-1_amd64.deb`、`dist/SVNWorkBench-0.10.0-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench_0.10.0-1_arm64.deb`、`dist/SVNWorkBench-0.10.0-aarch64.AppImage`。
-- CI 的 `package` job 在 x64 与 arm64 上分别构建 `.deb` 与 AppImage 并作为 artifact 上传。
+- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench_0.11.0-1_amd64.deb`、`dist/SVNWorkBench-0.11.0-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench_0.11.0-1_arm64.deb`、`dist/SVNWorkBench-0.11.0-aarch64.AppImage`。
+- macOS 包为 `SVNWorkBench.app`（内含可执行文件、`Info.plist`、`svnworkbench.icns` 图标与许可文档），并打包为 `dist/SVNWorkBench-<version>-<arch>.zip`；使用 ad-hoc 签名，未做 Developer ID 签名与公证，首次从网络下载后需在「系统设置 → 隐私与安全性」中放行。运行仍需系统提供 `svn`（例如 `brew install subversion`）与 `curl`。
+- CI 的 `package` 与 `package-macos` job 分别在 Linux（x64 / arm64，`.deb` + AppImage）和 macOS（aarch64 / x86_64，`.app` zip）构建产物并作为 artifact 上传。
 
 ### GitHub Release 自动构建
 
-`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.10.0`）时运行：
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.11.0`）时运行：
 
 1. 校验 tag 与 `Cargo.toml` 的 workspace 版本一致（`v<version>`）。
 2. 在 `ubuntu-24.04`（amd64）与 `ubuntu-24.04-arm`（arm64）runner 上，用原生架构的 `ubuntu:16.04` 容器调用 `scripts/release-baseline-build.sh`，以 glibc 2.23 为基线构建 `.deb` 与 AppImage；旧版 Ubuntu 16.04 根证书过期时使用 runner 提供的最新 CA 证书。
-3. 自动校验：二进制最高 GLIBC 符号版本 ≤ 2.23、`--version` 输出、`.deb` 内三套右键菜单、`desktop-file-validate`、`dpkg -i` 安装与命令检查，以及 AppImage 解包运行 `--version` 与 Xvfb 无头首帧冒烟。
-4. 汇总 `amd64` / `arm64` 产物，生成 `svnworkbench-right-menu-<version>.tar.gz` 与 `SHA256SUMS`，创建或更新 GitHub Release。
+3. 同时在 `macos-latest`（aarch64）与 `macos-15-intel`（x86_64）runner 上调用 `scripts/build-macos.sh`，构建 `SVNWorkBench.app` 并打包为 zip，校验 `Info.plist`、ad-hoc 签名与 `--version`。
+4. 自动校验：二进制最高 GLIBC 符号版本 ≤ 2.23、`--version` 输出、`.deb` 内三套右键菜单、`desktop-file-validate`、`dpkg -i` 安装与命令检查，以及 AppImage 解包运行 `--version` 与 Xvfb 无头首帧冒烟。
+5. 汇总 `amd64` / `arm64` / macOS 产物，生成 `svnworkbench-right-menu-<version>.tar.gz` 与 `SHA256SUMS`，创建或更新 GitHub Release。
 
 Release 资产：
 
@@ -175,6 +178,8 @@ Release 资产：
 - `svnworkbench_<version>-1_arm64.deb`
 - `SVNWorkBench-<version>-x86_64.AppImage`
 - `SVNWorkBench-<version>-aarch64.AppImage`
+- `SVNWorkBench-<version>-aarch64.zip`（macOS Apple Silicon）
+- `SVNWorkBench-<version>-x86_64.zip`（macOS Intel）
 - `svnworkbench-right-menu-<version>.tar.gz`（完整 `right-menu/` 脚本树）
 - `SHA256SUMS`
 
