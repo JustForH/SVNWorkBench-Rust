@@ -127,6 +127,7 @@ fn preflight_gui_libs() -> Result<(), String> {
 /// 本地实测两种形态都会在加载 `libxkbcommon-x11.so` 时 panic：
 /// 该库整体不存在，或它存在但依赖 `libxcb-xkb` 缺失。因此 X11 下
 /// 三个库缺一不可，提前报出来比崩溃堆栈友好。
+#[cfg(target_os = "linux")]
 fn missing_gui_libs(wayland_only: bool, available: impl Fn(&str) -> bool) -> Vec<&'static str> {
     let required: &[&'static str] = if wayland_only {
         &["libxkbcommon.so.0"]
@@ -149,6 +150,7 @@ fn preflight_gui_libs() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn missing_libs_message(missing: &[&str]) -> String {
     format!(
         "SVNWorkBench 无法启动：缺少图形库 {}。\n\
@@ -159,6 +161,7 @@ fn missing_libs_message(missing: &[&str]) -> String {
 }
 
 /// 动态库是否可用：在 ld.so 缓存中出现，或在搜索目录中存在同名文件。
+#[cfg(target_os = "linux")]
 fn soname_available(name: &str, ld_cache: &[u8], search_dirs: &[std::path::PathBuf]) -> bool {
     if !ld_cache.is_empty()
         && ld_cache
@@ -170,6 +173,7 @@ fn soname_available(name: &str, ld_cache: &[u8], search_dirs: &[std::path::PathB
     search_dirs.iter().any(|dir| dir.join(name).exists())
 }
 
+#[cfg(target_os = "linux")]
 fn library_search_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("LD_LIBRARY_PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
@@ -224,6 +228,7 @@ fn command_candidates(name: &str, windows: bool, path_ext: Option<&str>) -> Vec<
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn soname_found_in_ld_cache() {
         let cache = b"....libxkbcommon-x11.so.0....libxcb-xkb.so.1....";
@@ -232,6 +237,7 @@ mod tests {
         assert!(!soname_available("libxkbcommon.so.0", cache, &[]));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn soname_found_in_search_dir() {
         let dir = std::env::temp_dir().join("svnwb-preflight-test");
@@ -245,12 +251,14 @@ mod tests {
         assert!(!soname_available("libxcb-xkb.so.1", &[], &[dir]));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn x11_lib_present_but_dependency_missing_is_reported() {
         let missing = missing_gui_libs(false, |name| name != "libxcb-xkb.so.1");
         assert_eq!(missing, vec!["libxcb-xkb.so.1"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn x11_lib_absent_entirely_is_reported() {
         // 本地实测：libxkbcommon-x11 整体不存在同样会 panic。
@@ -258,12 +266,14 @@ mod tests {
         assert_eq!(missing, vec!["libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn wayland_requires_libxkbcommon() {
         assert_eq!(missing_gui_libs(true, |_| false), vec!["libxkbcommon.so.0"]);
         assert!(missing_gui_libs(true, |_| true).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn missing_message_names_libs_and_install_command() {
         let message = missing_libs_message(&["libxkbcommon-x11.so.0", "libxcb-xkb.so.1"]);
