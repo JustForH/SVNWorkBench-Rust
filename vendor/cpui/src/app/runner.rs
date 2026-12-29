@@ -406,6 +406,7 @@ impl<A: App> Runner<A> {
         view.sync_insets();
         view.sync_position();
         view.sync_maximized();
+        view.sync_fullscreen();
         let focused = view.visible && view.window().is_some_and(|window| window.has_focus());
         view.ctx.set_window_focused(focused);
         if !view.visible {

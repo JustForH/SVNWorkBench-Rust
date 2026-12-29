@@ -581,7 +581,12 @@ impl SvnOp {
                 args
             }
             Self::Diff { path, .. } => {
-                let mut args = s(&["diff", "--internal-diff"]);
+                let mut args = s(&[
+                    "diff",
+                    "--internal-diff",
+                    "-x",
+                    &format!("--context={}", svnwb_core::encoding::CAT_MAX_LINES),
+                ]);
                 if let Some(path) = path.as_ref().filter(|p| !p.trim().is_empty()) {
                     args.push(path.clone());
                 }
@@ -706,14 +711,28 @@ mod tests {
             wc: wc.clone(),
             path: None,
         };
-        assert_eq!(diff_all.base_args(), vec!["diff", "--internal-diff"]);
+        assert_eq!(
+            diff_all.base_args(),
+            vec![
+                "diff",
+                "--internal-diff",
+                "-x",
+                &format!("--context={}", svnwb_core::encoding::CAT_MAX_LINES)
+            ]
+        );
         let diff_one = SvnOp::Diff {
             wc,
             path: Some("src/a.c".into()),
         };
         assert_eq!(
             diff_one.base_args(),
-            vec!["diff", "--internal-diff", "src/a.c"]
+            vec![
+                "diff",
+                "--internal-diff",
+                "-x",
+                &format!("--context={}", svnwb_core::encoding::CAT_MAX_LINES),
+                "src/a.c"
+            ]
         );
     }
 

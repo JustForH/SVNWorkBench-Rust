@@ -218,6 +218,64 @@ impl From<std::io::Error> for ConfigError {
     }
 }
 
+/// 差异对比独立窗口的默认内容尺寸（逻辑像素）。
+pub const DIFF_WINDOW_DEFAULT_WIDTH: i32 = 1120;
+/// 差异对比独立窗口的默认内容高度（逻辑像素）。
+pub const DIFF_WINDOW_DEFAULT_HEIGHT: i32 = 640;
+/// 差异对比独立窗口允许的最小内容宽度（逻辑像素）。
+pub const DIFF_WINDOW_MIN_WIDTH: i32 = 640;
+/// 差异对比独立窗口允许的最小内容高度（逻辑像素）。
+pub const DIFF_WINDOW_MIN_HEIGHT: i32 = 480;
+/// 差异对比独立窗口允许的最大内容宽度（逻辑像素）。
+pub const DIFF_WINDOW_MAX_WIDTH: i32 = 3840;
+/// 差异对比独立窗口允许的最大内容高度（逻辑像素）。
+pub const DIFF_WINDOW_MAX_HEIGHT: i32 = 2160;
+const DIFF_WINDOW_POSITION_LIMIT: i32 = 32768;
+
+/// 仓库浏览预览独立窗口的默认内容尺寸（逻辑像素）。
+pub const CAT_WINDOW_DEFAULT_WIDTH: i32 = 960;
+/// 仓库浏览预览独立窗口的默认内容高度（逻辑像素）。
+pub const CAT_WINDOW_DEFAULT_HEIGHT: i32 = 640;
+/// 仓库浏览预览独立窗口允许的最小内容宽度（逻辑像素）。
+pub const CAT_WINDOW_MIN_WIDTH: i32 = 640;
+/// 仓库浏览预览独立窗口允许的最小内容高度（逻辑像素）。
+pub const CAT_WINDOW_MIN_HEIGHT: i32 = 480;
+/// 仓库浏览预览独立窗口允许的最大内容宽度（逻辑像素）。
+pub const CAT_WINDOW_MAX_WIDTH: i32 = 3840;
+/// 仓库浏览预览独立窗口允许的最大内容高度（逻辑像素）。
+pub const CAT_WINDOW_MAX_HEIGHT: i32 = 2160;
+const CAT_WINDOW_POSITION_LIMIT: i32 = 32768;
+
+fn clamp_diff_window_width(width: i32) -> i32 {
+    width.clamp(DIFF_WINDOW_MIN_WIDTH, DIFF_WINDOW_MAX_WIDTH)
+}
+
+fn clamp_diff_window_height(height: i32) -> i32 {
+    height.clamp(DIFF_WINDOW_MIN_HEIGHT, DIFF_WINDOW_MAX_HEIGHT)
+}
+
+fn clamp_diff_window_position((x, y): (i32, i32)) -> (i32, i32) {
+    (
+        x.clamp(-DIFF_WINDOW_POSITION_LIMIT, DIFF_WINDOW_POSITION_LIMIT),
+        y.clamp(-DIFF_WINDOW_POSITION_LIMIT, DIFF_WINDOW_POSITION_LIMIT),
+    )
+}
+
+fn clamp_cat_window_width(width: i32) -> i32 {
+    width.clamp(CAT_WINDOW_MIN_WIDTH, CAT_WINDOW_MAX_WIDTH)
+}
+
+fn clamp_cat_window_height(height: i32) -> i32 {
+    height.clamp(CAT_WINDOW_MIN_HEIGHT, CAT_WINDOW_MAX_HEIGHT)
+}
+
+fn clamp_cat_window_position((x, y): (i32, i32)) -> (i32, i32) {
+    (
+        x.clamp(-CAT_WINDOW_POSITION_LIMIT, CAT_WINDOW_POSITION_LIMIT),
+        y.clamp(-CAT_WINDOW_POSITION_LIMIT, CAT_WINDOW_POSITION_LIMIT),
+    )
+}
+
 /// 配置内容（与 Python 版 `_settings.json` 字段一致）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -227,6 +285,26 @@ pub struct Settings {
     pub excludes: Vec<String>,
     pub trust_server_cert: bool,
     pub theme: String,
+    /// 差异对比独立窗口上次关闭/调整后的内容宽度。
+    pub diff_window_width: i32,
+    /// 差异对比独立窗口上次关闭/调整后的内容高度。
+    pub diff_window_height: i32,
+    /// 差异对比独立窗口上次在屏幕上的左上角位置。
+    pub diff_window_position: Option<(i32, i32)>,
+    /// 差异对比独立窗口上次是否处于最大化状态。
+    pub diff_window_maximized: bool,
+    /// 差异对比独立窗口上次是否处于全屏状态。
+    pub diff_window_fullscreen: bool,
+    /// 仓库浏览预览独立窗口上次关闭/调整后的内容宽度。
+    pub cat_window_width: i32,
+    /// 仓库浏览预览独立窗口上次关闭/调整后的内容高度。
+    pub cat_window_height: i32,
+    /// 仓库浏览预览独立窗口上次在屏幕上的左上角位置。
+    pub cat_window_position: Option<(i32, i32)>,
+    /// 仓库浏览预览独立窗口上次是否处于最大化状态。
+    pub cat_window_maximized: bool,
+    /// 仓库浏览预览独立窗口上次是否处于全屏状态。
+    pub cat_window_fullscreen: bool,
     pub recent_repo_urls: Vec<String>,
     pub recent_wc_paths: Vec<String>,
     /// 工作副本条目（路径 + 别名 + 置顶），与 `recent_wc_paths` 保持同步。
@@ -243,6 +321,16 @@ impl Default for Settings {
             excludes: Vec::new(),
             trust_server_cert: false,
             theme: THEME_DEFAULT.to_owned(),
+            diff_window_width: DIFF_WINDOW_DEFAULT_WIDTH,
+            diff_window_height: DIFF_WINDOW_DEFAULT_HEIGHT,
+            diff_window_position: None,
+            diff_window_maximized: false,
+            diff_window_fullscreen: false,
+            cat_window_width: CAT_WINDOW_DEFAULT_WIDTH,
+            cat_window_height: CAT_WINDOW_DEFAULT_HEIGHT,
+            cat_window_position: None,
+            cat_window_maximized: false,
+            cat_window_fullscreen: false,
             recent_repo_urls: Vec::new(),
             recent_wc_paths: Vec::new(),
             wc_entries: Vec::new(),
@@ -270,6 +358,12 @@ impl Settings {
         self.dst = self.dst.trim().to_owned();
         self.excludes = clean_excludes(&self.excludes);
         self.theme = normalize_theme_setting(&self.theme);
+        self.diff_window_width = clamp_diff_window_width(self.diff_window_width);
+        self.diff_window_height = clamp_diff_window_height(self.diff_window_height);
+        self.diff_window_position = self.diff_window_position.map(clamp_diff_window_position);
+        self.cat_window_width = clamp_cat_window_width(self.cat_window_width);
+        self.cat_window_height = clamp_cat_window_height(self.cat_window_height);
+        self.cat_window_position = self.cat_window_position.map(clamp_cat_window_position);
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
         // 旧配置只保存 recent_wc_paths：平滑迁移为条目，不丢历史记录。
         let mut entries = self.wc_entries.clone();
@@ -356,6 +450,59 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(v) = value.get("theme").and_then(|v| v.as_str()) {
         settings.theme = v.to_owned();
+    }
+    if let Some(v) = value.get("diff_window_width").and_then(|v| v.as_i64()) {
+        settings.diff_window_width =
+            v.clamp(DIFF_WINDOW_MIN_WIDTH as i64, DIFF_WINDOW_MAX_WIDTH as i64) as i32;
+    }
+    if let Some(v) = value.get("diff_window_height").and_then(|v| v.as_i64()) {
+        settings.diff_window_height =
+            v.clamp(DIFF_WINDOW_MIN_HEIGHT as i64, DIFF_WINDOW_MAX_HEIGHT as i64) as i32;
+    }
+    if let Some(items) = value.get("diff_window_position").and_then(|v| v.as_array())
+        && items.len() == 2
+        && let (Some(x), Some(y)) = (
+            items.first().and_then(|v| v.as_i64()),
+            items.get(1).and_then(|v| v.as_i64()),
+        )
+    {
+        let limit = i64::from(DIFF_WINDOW_POSITION_LIMIT);
+        settings.diff_window_position =
+            Some((x.clamp(-limit, limit) as i32, y.clamp(-limit, limit) as i32));
+    }
+    if let Some(v) = value.get("diff_window_maximized").and_then(|v| v.as_bool()) {
+        settings.diff_window_maximized = v;
+    }
+    if let Some(v) = value
+        .get("diff_window_fullscreen")
+        .and_then(|v| v.as_bool())
+    {
+        settings.diff_window_fullscreen = v;
+    }
+    if let Some(v) = value.get("cat_window_width").and_then(|v| v.as_i64()) {
+        settings.cat_window_width =
+            v.clamp(CAT_WINDOW_MIN_WIDTH as i64, CAT_WINDOW_MAX_WIDTH as i64) as i32;
+    }
+    if let Some(v) = value.get("cat_window_height").and_then(|v| v.as_i64()) {
+        settings.cat_window_height =
+            v.clamp(CAT_WINDOW_MIN_HEIGHT as i64, CAT_WINDOW_MAX_HEIGHT as i64) as i32;
+    }
+    if let Some(items) = value.get("cat_window_position").and_then(|v| v.as_array())
+        && items.len() == 2
+        && let (Some(x), Some(y)) = (
+            items.first().and_then(|v| v.as_i64()),
+            items.get(1).and_then(|v| v.as_i64()),
+        )
+    {
+        let limit = i64::from(CAT_WINDOW_POSITION_LIMIT);
+        settings.cat_window_position =
+            Some((x.clamp(-limit, limit) as i32, y.clamp(-limit, limit) as i32));
+    }
+    if let Some(v) = value.get("cat_window_maximized").and_then(|v| v.as_bool()) {
+        settings.cat_window_maximized = v;
+    }
+    if let Some(v) = value.get("cat_window_fullscreen").and_then(|v| v.as_bool()) {
+        settings.cat_window_fullscreen = v;
     }
     if let Some(items) = value.get("recent_repo_urls").and_then(|v| v.as_array()) {
         settings.recent_repo_urls = items
@@ -553,6 +700,66 @@ impl ConfigStore {
     /// 设置主题名并落盘。
     pub fn set_theme(&mut self, theme: &str) -> Result<(), ConfigError> {
         self.settings.theme = normalize_theme_setting(theme);
+        self.save()
+    }
+
+    /// 保存差异对比独立窗口的尺寸与位置（自动收敛到合法范围）并落盘。
+    pub fn set_diff_window_geometry(
+        &mut self,
+        width: i32,
+        height: i32,
+        position: Option<(i32, i32)>,
+    ) -> Result<(), ConfigError> {
+        self.settings.diff_window_width = clamp_diff_window_width(width);
+        self.settings.diff_window_height = clamp_diff_window_height(height);
+        self.settings.diff_window_position = position.map(clamp_diff_window_position);
+        self.save()
+    }
+
+    /// 保存差异对比独立窗口的尺寸、位置以及最大化/全屏状态并落盘。
+    pub fn set_diff_window_state(
+        &mut self,
+        width: i32,
+        height: i32,
+        position: Option<(i32, i32)>,
+        maximized: bool,
+        fullscreen: bool,
+    ) -> Result<(), ConfigError> {
+        self.settings.diff_window_width = clamp_diff_window_width(width);
+        self.settings.diff_window_height = clamp_diff_window_height(height);
+        self.settings.diff_window_position = position.map(clamp_diff_window_position);
+        self.settings.diff_window_fullscreen = fullscreen;
+        self.settings.diff_window_maximized = maximized && !fullscreen;
+        self.save()
+    }
+
+    /// 保存仓库浏览预览独立窗口的尺寸与位置（自动收敛到合法范围）并落盘。
+    pub fn set_cat_window_geometry(
+        &mut self,
+        width: i32,
+        height: i32,
+        position: Option<(i32, i32)>,
+    ) -> Result<(), ConfigError> {
+        self.settings.cat_window_width = clamp_cat_window_width(width);
+        self.settings.cat_window_height = clamp_cat_window_height(height);
+        self.settings.cat_window_position = position.map(clamp_cat_window_position);
+        self.save()
+    }
+
+    /// 保存仓库浏览预览独立窗口的尺寸、位置以及最大化/全屏状态并落盘。
+    pub fn set_cat_window_state(
+        &mut self,
+        width: i32,
+        height: i32,
+        position: Option<(i32, i32)>,
+        maximized: bool,
+        fullscreen: bool,
+    ) -> Result<(), ConfigError> {
+        self.settings.cat_window_width = clamp_cat_window_width(width);
+        self.settings.cat_window_height = clamp_cat_window_height(height);
+        self.settings.cat_window_position = position.map(clamp_cat_window_position);
+        self.settings.cat_window_fullscreen = fullscreen;
+        self.settings.cat_window_maximized = maximized && !fullscreen;
         self.save()
     }
 
@@ -780,6 +987,18 @@ mod tests {
                 "https://example.com/svn/other/".to_owned(),
             ])
             .unwrap();
+        store
+            .set_diff_window_geometry(1366, 768, Some((120, 80)))
+            .unwrap();
+        store
+            .set_cat_window_geometry(1000, 700, Some((60, 50)))
+            .unwrap();
+        store
+            .set_diff_window_state(1366, 768, Some((120, 80)), false, true)
+            .unwrap();
+        store
+            .set_cat_window_state(1000, 700, Some((60, 50)), true, false)
+            .unwrap();
 
         let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
         let s = loaded.settings();
@@ -788,6 +1007,16 @@ mod tests {
         assert_eq!(s.excludes, vec!["lib/Win"]);
         assert_eq!(s.theme, "夜航");
         assert!(s.trust_server_cert);
+        assert_eq!(s.diff_window_width, 1366);
+        assert_eq!(s.diff_window_height, 768);
+        assert_eq!(s.diff_window_position, Some((120, 80)));
+        assert_eq!(s.cat_window_width, 1000);
+        assert_eq!(s.cat_window_height, 700);
+        assert_eq!(s.cat_window_position, Some((60, 50)));
+        assert!(s.diff_window_fullscreen);
+        assert!(!s.diff_window_maximized);
+        assert!(s.cat_window_maximized);
+        assert!(!s.cat_window_fullscreen);
         assert_eq!(
             s.recent_repo_urls,
             vec![
@@ -807,6 +1036,16 @@ mod tests {
             excludes: vec![" a//b/ ".into(), "a/b".into()],
             trust_server_cert: false,
             theme: "   ".into(),
+            diff_window_width: 10,
+            diff_window_height: 99999,
+            diff_window_position: Some((99999, -99999)),
+            diff_window_maximized: true,
+            diff_window_fullscreen: true,
+            cat_window_width: 10,
+            cat_window_height: 99999,
+            cat_window_position: Some((99999, -99999)),
+            cat_window_maximized: true,
+            cat_window_fullscreen: true,
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
             recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
             wc_entries: Vec::new(),
@@ -823,11 +1062,166 @@ mod tests {
         assert_eq!(settings.dst, "/w");
         assert_eq!(settings.excludes, vec!["a/b"]);
         assert_eq!(settings.theme, "晴昼");
+        assert_eq!(
+            settings.diff_window_width, DIFF_WINDOW_MIN_WIDTH,
+            "过小的差异窗口宽度应收敛"
+        );
+        assert_eq!(
+            settings.diff_window_height, DIFF_WINDOW_MAX_HEIGHT,
+            "过大的差异窗口高度应收敛"
+        );
+        assert_eq!(
+            settings.diff_window_position,
+            Some((DIFF_WINDOW_POSITION_LIMIT, -DIFF_WINDOW_POSITION_LIMIT))
+        );
+        assert_eq!(
+            settings.cat_window_width, CAT_WINDOW_MIN_WIDTH,
+            "过小的预览窗口宽度应收敛"
+        );
+        assert_eq!(
+            settings.cat_window_height, CAT_WINDOW_MAX_HEIGHT,
+            "过大的预览窗口高度应收敛"
+        );
+        assert_eq!(
+            settings.cat_window_position,
+            Some((CAT_WINDOW_POSITION_LIMIT, -CAT_WINDOW_POSITION_LIMIT))
+        );
         assert_eq!(settings.recent_repo_urls.len(), 10);
         assert_eq!(settings.recent_repo_urls[0], "https://x/0");
         assert_eq!(settings.recent_wc_paths.len(), 10);
         assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
         assert_eq!(settings.commit_message_history, vec!["新说明", "旧说明"]);
+    }
+
+    #[test]
+    fn diff_window_geometry_roundtrip_and_lenient_load() {
+        let dir = temp_dir("diff-window");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(
+            store.settings().diff_window_width,
+            DIFF_WINDOW_DEFAULT_WIDTH
+        );
+        assert_eq!(
+            store.settings().diff_window_height,
+            DIFF_WINDOW_DEFAULT_HEIGHT
+        );
+        assert_eq!(store.settings().diff_window_position, None);
+        store
+            .set_diff_window_geometry(1280, 720, Some((40, 60)))
+            .unwrap();
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(loaded.settings().diff_window_width, 1280);
+        assert_eq!(loaded.settings().diff_window_height, 720);
+        assert_eq!(loaded.settings().diff_window_position, Some((40, 60)));
+
+        // 越界或损坏字段：越界值收敛，类型错误字段回退默认。
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"diff_window_width":100,"diff_window_height":5000,"diff_window_position":[99999,-99999],"migrated":true}"#,
+        )
+        .unwrap();
+        let lenient = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(lenient.settings().diff_window_width, DIFF_WINDOW_MIN_WIDTH);
+        assert_eq!(
+            lenient.settings().diff_window_height,
+            DIFF_WINDOW_MAX_HEIGHT
+        );
+        assert_eq!(
+            lenient.settings().diff_window_position,
+            Some((DIFF_WINDOW_POSITION_LIMIT, -DIFF_WINDOW_POSITION_LIMIT))
+        );
+        // 超出 i32 范围的损坏数值也不能回绕成看似合法的值。
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            format!(
+                "{{\"diff_window_width\":{}, \"diff_window_height\":{}, \"diff_window_position\":[{},{}], \"migrated\":true}}",
+                i64::MAX,
+                i64::MIN,
+                i64::MAX,
+                i64::MIN
+            ),
+        )
+        .unwrap();
+        let huge = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(huge.settings().diff_window_width, DIFF_WINDOW_MAX_WIDTH);
+        assert_eq!(huge.settings().diff_window_height, DIFF_WINDOW_MIN_HEIGHT);
+        assert_eq!(
+            huge.settings().diff_window_position,
+            Some((DIFF_WINDOW_POSITION_LIMIT, -DIFF_WINDOW_POSITION_LIMIT))
+        );
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"diff_window_width":"wide","diff_window_position":"left","migrated":true}"#,
+        )
+        .unwrap();
+        let broken = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(
+            broken.settings().diff_window_width,
+            DIFF_WINDOW_DEFAULT_WIDTH
+        );
+        assert_eq!(
+            broken.settings().diff_window_height,
+            DIFF_WINDOW_DEFAULT_HEIGHT
+        );
+        assert_eq!(broken.settings().diff_window_position, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cat_window_geometry_roundtrip_and_lenient_load() {
+        let dir = temp_dir("cat-window");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(store.settings().cat_window_width, CAT_WINDOW_DEFAULT_WIDTH);
+        assert_eq!(
+            store.settings().cat_window_height,
+            CAT_WINDOW_DEFAULT_HEIGHT
+        );
+        assert_eq!(store.settings().cat_window_position, None);
+        store
+            .set_cat_window_geometry(1100, 720, Some((30, 70)))
+            .unwrap();
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(loaded.settings().cat_window_width, 1100);
+        assert_eq!(loaded.settings().cat_window_height, 720);
+        assert_eq!(loaded.settings().cat_window_position, Some((30, 70)));
+
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"cat_window_width":100,"cat_window_height":5000,"cat_window_position":[99999,-99999],"migrated":true}"#,
+        )
+        .unwrap();
+        let lenient = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(lenient.settings().cat_window_width, CAT_WINDOW_MIN_WIDTH);
+        assert_eq!(lenient.settings().cat_window_height, CAT_WINDOW_MAX_HEIGHT);
+        assert_eq!(
+            lenient.settings().cat_window_position,
+            Some((CAT_WINDOW_POSITION_LIMIT, -CAT_WINDOW_POSITION_LIMIT))
+        );
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"cat_window_maximized":true,"cat_window_fullscreen":true,"diff_window_fullscreen":true,"migrated":true}"#,
+        )
+        .unwrap();
+        let states = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert!(states.settings().cat_window_fullscreen);
+        assert!(states.settings().cat_window_maximized);
+        assert!(states.settings().diff_window_fullscreen);
+        assert!(!states.settings().diff_window_maximized);
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"cat_window_width":"wide","cat_window_position":"left","migrated":true}"#,
+        )
+        .unwrap();
+        let broken = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(broken.settings().cat_window_width, CAT_WINDOW_DEFAULT_WIDTH);
+        assert_eq!(
+            broken.settings().cat_window_height,
+            CAT_WINDOW_DEFAULT_HEIGHT
+        );
+        assert_eq!(broken.settings().cat_window_position, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

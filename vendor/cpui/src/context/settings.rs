@@ -390,6 +390,13 @@ impl Context {
         self.window_maximized = maximized;
     }
 
+    /// Sets whether the window is full screen, which
+    /// [`Ui::window_fullscreen`](crate::Ui::window_fullscreen) returns; `false` until set. A host
+    /// sets it when the window opens and whenever its full screen state changes.
+    pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
+        self.window_fullscreen = fullscreen;
+    }
+
     /// Sets whether the window has the keyboard, which
     /// [`Ui::window_focused`](crate::Ui::window_focused) returns; `true` until set. A host sets
     /// it when the window opens and whenever it gains or loses focus.

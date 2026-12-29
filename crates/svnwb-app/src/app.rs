@@ -13,12 +13,16 @@ use std::time::{Duration, Instant};
 
 use cpui::{
     Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
-    Locale, Options, Painter, Place, Rect, Response, Shortcut, Sizing, Style, Theme, Ui,
+    Locale, Options, Painter, Place, Rect, Response, Shortcut, Sizing, Style, Theme, Ui, Window,
     accesskit::Role,
 };
 use svnwb_config::{
-    COMMIT_HISTORY_LIMIT, ConfigStore, RECENT_WC_LIMIT, WcEntry, normalize_wc_alias,
-    normalize_wc_entries, normalize_wc_path, push_commit_message_history, push_recent_wc_entry,
+    CAT_WINDOW_DEFAULT_HEIGHT, CAT_WINDOW_DEFAULT_WIDTH, CAT_WINDOW_MAX_HEIGHT,
+    CAT_WINDOW_MAX_WIDTH, CAT_WINDOW_MIN_HEIGHT, CAT_WINDOW_MIN_WIDTH, COMMIT_HISTORY_LIMIT,
+    ConfigStore, DIFF_WINDOW_DEFAULT_HEIGHT, DIFF_WINDOW_DEFAULT_WIDTH, DIFF_WINDOW_MAX_HEIGHT,
+    DIFF_WINDOW_MAX_WIDTH, DIFF_WINDOW_MIN_HEIGHT, DIFF_WINDOW_MIN_WIDTH, RECENT_WC_LIMIT, WcEntry,
+    normalize_wc_alias, normalize_wc_entries, normalize_wc_path, push_commit_message_history,
+    push_recent_wc_entry,
 };
 use svnwb_core::auth::{Credential, default_auth_dir, delete_credential, list_credentials};
 use svnwb_core::change_list::{ChangeListState, Modifiers};
@@ -63,6 +67,45 @@ const WINDOW_HEIGHT: f32 = 780.0;
 const WINDOW_TITLE: &str = "SVNWorkBench";
 /// 桌面/任务栏应用标识（与 svnworkbench.desktop 文件名一致，配置目录仍用 APP_NAME）。
 const APP_ID: &str = "svnworkbench";
+/// 差异对比独立窗口的标识（同一应用内固定唯一，重复打开只聚焦）。
+const DIFF_WINDOW_KEY: &str = "diff_view";
+/// 仓库浏览预览独立窗口的标识。
+const CAT_WINDOW_KEY: &str = "cat_view";
+/// 与配置层一致的窗口位置收敛范围。
+const DIFF_WINDOW_POSITION_LIMIT: i32 = 32768;
+const CAT_WINDOW_POSITION_LIMIT: i32 = 32768;
+
+fn diff_window() -> Window {
+    Window::named(DIFF_WINDOW_KEY)
+}
+
+fn cat_window() -> Window {
+    Window::named(CAT_WINDOW_KEY)
+}
+
+/// 本地修改侧（工作副本）在差异窗口中的列标题。
+const DIFF_WORKSPACE_LABEL: &str = "工作区";
+
+/// 把修订号统一写成 `rN`；缺失时用 `r?`。
+fn diff_revision_label(rev: &str) -> String {
+    let rev = rev.trim();
+    if rev.is_empty() || rev == "-" {
+        "r?".to_owned()
+    } else if rev.starts_with('r') {
+        rev.to_owned()
+    } else {
+        format!("r{rev}")
+    }
+}
+
+/// 提交版本对比的左右列标题：旧版 `r{N-1}`、新版 `rN`。
+fn log_diff_revision_labels(rev: &str) -> (String, String) {
+    let previous = rev
+        .parse::<u64>()
+        .map(|n| n.saturating_sub(1).to_string())
+        .unwrap_or_else(|_| "0".to_owned());
+    (diff_revision_label(&previous), diff_revision_label(rev))
+}
 
 /// 结果提示的语义类型（对应状态栏右下角常驻结果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,12 +374,13 @@ struct DiffViewState {
     title: String,
     lines: Vec<String>,
     stats: DiffStats,
+    left_label: String,
+    right_label: String,
     document: Rc<DiffDocument>,
     selected_change: Option<usize>,
     pending_jump: Option<usize>,
     pulse: Option<DiffJumpPulse>,
     search: SearchState,
-    expanded: bool,
     selection: DiffSelection,
 }
 
@@ -497,6 +541,8 @@ enum PendingKind {
     Export,
     Diff {
         title: String,
+        left_label: String,
+        right_label: String,
     },
     Log {
         target: LogRequestTarget,
@@ -505,6 +551,8 @@ enum PendingKind {
     },
     LogDiff {
         title: String,
+        left_label: String,
+        right_label: String,
     },
     UpdateToRevision {
         rev: String,
@@ -663,7 +711,6 @@ struct CatState {
     loading: bool,
     search: SearchState,
     syntax: Option<CatSyntax>,
-    expanded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -807,6 +854,10 @@ pub struct WorkbenchApp {
     log_view: Option<LogViewState>,
     log_ctx_path: Option<usize>,
     diff_view: Option<DiffViewState>,
+    /// 主窗口产生的新差异打开请求：只在需要打开/聚焦独立窗口时处理，不能每帧调用。
+    diff_open_request: bool,
+    /// 主窗口产生的仓库预览打开请求：同差异窗口，只在需要打开/聚焦时处理。
+    cat_open_request: bool,
     log_limit: String,
     credentials: Option<CredentialsState>,
     auth_dir: PathBuf,
@@ -1003,6 +1054,8 @@ impl WorkbenchApp {
             log_view: None,
             log_ctx_path: None,
             diff_view: None,
+            diff_open_request: false,
+            cat_open_request: false,
             log_limit: "50".into(),
             credentials: None,
             auth_dir: default_auth_dir(),
@@ -1253,6 +1306,11 @@ impl WorkbenchApp {
     /// 内置差异窗口是否打开。
     pub fn diff_view_open(&self) -> bool {
         self.diff_view.is_some()
+    }
+
+    /// 仓库浏览预览窗口是否打开。
+    pub fn cat_view_open(&self) -> bool {
+        self.cat.is_some()
     }
 
     /// 内置差异窗口标题。
@@ -2189,9 +2247,16 @@ impl WorkbenchApp {
                 self.commit_message.clear();
                 self.start_status(true);
             }
-            (Some(PendingKind::Diff { title }), TaskResult::Diff { lines, stats }) => {
+            (
+                Some(PendingKind::Diff {
+                    title,
+                    left_label,
+                    right_label,
+                }),
+                TaskResult::Diff { lines, stats },
+            ) => {
                 self.status_text = format!("就绪 · 差异对比：{title}");
-                self.open_diff_view(title, lines, stats);
+                self.open_diff_view(title, lines, stats, left_label, right_label);
             }
             (
                 Some(PendingKind::Log {
@@ -2220,9 +2285,16 @@ impl WorkbenchApp {
                 self.log_limit = limit.to_string();
                 self.status_text = format!("就绪 · 已读取 {count} 条提交历史");
             }
-            (Some(PendingKind::LogDiff { title }), TaskResult::Diff { lines, stats }) => {
+            (
+                Some(PendingKind::LogDiff {
+                    title,
+                    left_label,
+                    right_label,
+                }),
+                TaskResult::Diff { lines, stats },
+            ) => {
                 self.status_text = format!("就绪 · 差异对比：{title}");
-                self.open_diff_view(title, lines, stats);
+                self.open_diff_view(title, lines, stats, left_label, right_label);
             }
             (
                 Some(PendingKind::Download { dst, url, excludes }),
@@ -2832,10 +2904,11 @@ impl WorkbenchApp {
             loading: true,
             search: SearchState::default(),
             syntax: None,
-            expanded: false,
         });
         self.browser_pending += 1;
         self.browser.cat(&url, self.trust_cert);
+        // 由主窗口帧统一发出 open_window：首次创建窗口，已打开时抬升聚焦。
+        self.cat_open_request = true;
     }
 
     fn default_checkout_dst(&self, url: &str) -> String {
@@ -3416,7 +3489,14 @@ impl WorkbenchApp {
         });
     }
 
-    fn open_diff_view(&mut self, title: String, lines: Vec<String>, stats: DiffStats) {
+    fn open_diff_view(
+        &mut self,
+        title: String,
+        lines: Vec<String>,
+        stats: DiffStats,
+        left_label: String,
+        right_label: String,
+    ) {
         let (shown, _) = truncate_lines(&lines, 20_000);
         let document = DiffDocument::parse(shown);
         let selected_change = document.initial_change();
@@ -3425,14 +3505,228 @@ impl WorkbenchApp {
             title,
             lines,
             stats,
+            left_label,
+            right_label,
             document: Rc::new(document),
             selected_change,
             pending_jump,
             pulse: None,
             search: SearchState::default(),
-            expanded: false,
             selection: DiffSelection::default(),
         });
+        // 不在这里直接开窗（此方法也可能在后台任务结果到达时调用）；由主窗口帧统一
+        // 发出一次 open_window 请求，既能首次打开，也能在新内容到达时抬升已打开窗口。
+        self.diff_open_request = true;
+    }
+
+    /// 独立差异窗口的创建选项：策略上仅首次创建生效，之后再次打开只用于聚焦。
+    fn diff_window_options(&self, title: &str) -> Options {
+        let (width, height, position, maximized, fullscreen) = self
+            .config
+            .as_ref()
+            .map(|store| {
+                let settings = store.settings();
+                (
+                    settings.diff_window_width,
+                    settings.diff_window_height,
+                    settings.diff_window_position,
+                    settings.diff_window_maximized,
+                    settings.diff_window_fullscreen,
+                )
+            })
+            .unwrap_or((
+                DIFF_WINDOW_DEFAULT_WIDTH,
+                DIFF_WINDOW_DEFAULT_HEIGHT,
+                None,
+                false,
+                false,
+            ));
+        let options = Options::new(format!("差异对比 · {title}"))
+            .size(width, height)
+            .min_size(DIFF_WINDOW_MIN_WIDTH, DIFF_WINDOW_MIN_HEIGHT)
+            .max_size(DIFF_WINDOW_MAX_WIDTH, DIFF_WINDOW_MAX_HEIGHT)
+            .maximized(maximized && !fullscreen)
+            .fullscreen(fullscreen)
+            .app_id(APP_ID)
+            .icon(app_icon());
+        match position {
+            Some((x, y)) => options.position(x, y),
+            None => options.centered(),
+        }
+    }
+
+    /// 持久化独立差异窗口的普通尺寸/位置以及最大化、全屏状态；无变化时不写盘。
+    ///
+    /// 最大化/全屏期间宿主报告的尺寸是屏幕尺寸，此时不覆盖此前记录的普通几何，只记录状态，
+    /// 以便下次打开按上次状态最大化或全屏，同时保留还原后的普通尺寸与位置。
+    fn persist_diff_window_geometry(
+        &mut self,
+        width: f32,
+        height: f32,
+        position: Option<(f32, f32)>,
+        maximized: bool,
+        fullscreen: bool,
+    ) {
+        let maximized = maximized && !fullscreen;
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        let settings = config.settings();
+        let (width, height, position) = if maximized || fullscreen {
+            (
+                settings.diff_window_width,
+                settings.diff_window_height,
+                settings.diff_window_position,
+            )
+        } else {
+            if !width.is_finite() || !height.is_finite() {
+                return;
+            }
+            let width = width.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            let height = height.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            let width = width.clamp(DIFF_WINDOW_MIN_WIDTH, DIFF_WINDOW_MAX_WIDTH);
+            let height = height.clamp(DIFF_WINDOW_MIN_HEIGHT, DIFF_WINDOW_MAX_HEIGHT);
+            let position = match position {
+                Some((x, y)) if x.is_finite() && y.is_finite() => {
+                    let clamp = |value: f32| {
+                        value.round().clamp(
+                            -DIFF_WINDOW_POSITION_LIMIT as f32,
+                            DIFF_WINDOW_POSITION_LIMIT as f32,
+                        ) as i32
+                    };
+                    Some((clamp(x), clamp(y)))
+                }
+                // 宿主不提供位置（如 Wayland）时保留上次保存的位置，避免清空。
+                _ => settings.diff_window_position,
+            };
+            (width, height, position)
+        };
+        if settings.diff_window_width == width
+            && settings.diff_window_height == height
+            && settings.diff_window_position == position
+            && settings.diff_window_maximized == maximized
+            && settings.diff_window_fullscreen == fullscreen
+        {
+            return;
+        }
+        let result = config.set_diff_window_state(width, height, position, maximized, fullscreen);
+        if let Err(err) = result {
+            self.append_log(
+                LogKind::Warn,
+                format!("保存差异对比窗口尺寸/位置失败: {err}"),
+            );
+        }
+    }
+
+    /// 独立预览窗口的创建选项：策略上仅首次创建生效，之后再次打开只用于聚焦。
+    fn cat_window_options(&self, tail: &str) -> Options {
+        let (width, height, position, maximized, fullscreen) = self
+            .config
+            .as_ref()
+            .map(|store| {
+                let settings = store.settings();
+                (
+                    settings.cat_window_width,
+                    settings.cat_window_height,
+                    settings.cat_window_position,
+                    settings.cat_window_maximized,
+                    settings.cat_window_fullscreen,
+                )
+            })
+            .unwrap_or((
+                CAT_WINDOW_DEFAULT_WIDTH,
+                CAT_WINDOW_DEFAULT_HEIGHT,
+                None,
+                false,
+                false,
+            ));
+        let options = Options::new(format!("查看内容 · {tail}"))
+            .size(width, height)
+            .min_size(CAT_WINDOW_MIN_WIDTH, CAT_WINDOW_MIN_HEIGHT)
+            .max_size(CAT_WINDOW_MAX_WIDTH, CAT_WINDOW_MAX_HEIGHT)
+            .maximized(maximized && !fullscreen)
+            .fullscreen(fullscreen)
+            .app_id(APP_ID)
+            .icon(app_icon());
+        match position {
+            Some((x, y)) => options.position(x, y),
+            None => options.centered(),
+        }
+    }
+
+    /// 持久化独立预览窗口的普通尺寸/位置以及最大化、全屏状态；无变化时不写盘。
+    ///
+    /// 最大化/全屏期间不覆盖此前记录的普通几何，只记录状态，下次打开按上次状态还原。
+    fn persist_cat_window_geometry(
+        &mut self,
+        width: f32,
+        height: f32,
+        position: Option<(f32, f32)>,
+        maximized: bool,
+        fullscreen: bool,
+    ) {
+        let maximized = maximized && !fullscreen;
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        let settings = config.settings();
+        let (width, height, position) = if maximized || fullscreen {
+            (
+                settings.cat_window_width,
+                settings.cat_window_height,
+                settings.cat_window_position,
+            )
+        } else {
+            if !width.is_finite() || !height.is_finite() {
+                return;
+            }
+            let width = width.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            let height = height.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+            let width = width.clamp(CAT_WINDOW_MIN_WIDTH, CAT_WINDOW_MAX_WIDTH);
+            let height = height.clamp(CAT_WINDOW_MIN_HEIGHT, CAT_WINDOW_MAX_HEIGHT);
+            let position = match position {
+                Some((x, y)) if x.is_finite() && y.is_finite() => {
+                    let clamp = |value: f32| {
+                        value.round().clamp(
+                            -CAT_WINDOW_POSITION_LIMIT as f32,
+                            CAT_WINDOW_POSITION_LIMIT as f32,
+                        ) as i32
+                    };
+                    Some((clamp(x), clamp(y)))
+                }
+                _ => settings.cat_window_position,
+            };
+            (width, height, position)
+        };
+        if settings.cat_window_width == width
+            && settings.cat_window_height == height
+            && settings.cat_window_position == position
+            && settings.cat_window_maximized == maximized
+            && settings.cat_window_fullscreen == fullscreen
+        {
+            return;
+        }
+        let result = config.set_cat_window_state(width, height, position, maximized, fullscreen);
+        if let Err(err) = result {
+            self.append_log(LogKind::Warn, format!("保存预览窗口尺寸/位置失败: {err}"));
+        }
+    }
+
+    /// 后台任务运行期间定期唤醒当前窗口收取事件（空闲时不重绘）。
+    fn schedule_background_repaint(&self, ui: &mut Ui<'_>) {
+        if !self.preview_data
+            && (self.hub.is_busy()
+                || self.pending.is_some()
+                || self.ask.is_some()
+                || self.browser_pending > 0
+                || self.browser.is_busy())
+        {
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.external_open_pending > 0 {
+            // 等待外部打开结果，以便及时更新状态栏和提示。
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     fn open_new_file_diff(&mut self, path: &str) {
@@ -3447,6 +3741,8 @@ impl WorkbenchApp {
                 format!("{path}（新增文件）"),
                 vec!["（二进制文件，不显示差异）".to_owned()],
                 DiffStats::default(),
+                "r0".to_owned(),
+                DIFF_WORKSPACE_LABEL.to_owned(),
             );
             return;
         }
@@ -3464,7 +3760,13 @@ impl WorkbenchApp {
         ];
         lines.extend(body.iter().map(|line| format!("+{line}")));
         let stats = diff_stats(&lines);
-        self.open_diff_view(format!("{path}（新增文件）"), lines, stats);
+        self.open_diff_view(
+            format!("{path}（新增文件）"),
+            lines,
+            stats,
+            "r0".to_owned(),
+            DIFF_WORKSPACE_LABEL.to_owned(),
+        );
     }
 
     fn external_open_path_for_row(&self, row: usize) -> Option<PathBuf> {
@@ -3561,12 +3863,17 @@ impl WorkbenchApp {
             return;
         };
         let path = entry.path.clone();
+        let left_label = diff_revision_label(&entry.revision);
         let _ = self.start_op(
             SvnOp::Diff {
                 wc,
                 path: Some(path.clone()),
             },
-            PendingKind::Diff { title: path },
+            PendingKind::Diff {
+                title: path,
+                left_label,
+                right_label: DIFF_WORKSPACE_LABEL.to_owned(),
+            },
         );
     }
 
@@ -3643,6 +3950,7 @@ impl WorkbenchApp {
             .map(|n| n.saturating_sub(1).to_string())
             .unwrap_or_else(|_| "0".into());
         let title = format!("r{rev} 相比上一版本 r{prev}");
+        let (left_label, right_label) = log_diff_revision_labels(&rev);
         let target = match &log.target {
             LogRequestTarget::Url(url) => LogDiffTarget::Whole {
                 url: Some(url.clone()),
@@ -3660,6 +3968,8 @@ impl WorkbenchApp {
             SvnOp::LogDiff { rev, target },
             PendingKind::LogDiff {
                 title: title.clone(),
+                left_label,
+                right_label,
             },
         );
     }
@@ -3668,12 +3978,17 @@ impl WorkbenchApp {
         if self.busy_block() {
             return;
         }
+        let (left_label, right_label) = log_diff_revision_labels(&rev);
         let _ = self.start_op(
             SvnOp::LogDiff {
                 rev,
                 target: LogDiffTarget::File(file_url),
             },
-            PendingKind::LogDiff { title },
+            PendingKind::LogDiff {
+                title,
+                left_label,
+                right_label,
+            },
         );
     }
 
@@ -6637,14 +6952,12 @@ impl WorkbenchApp {
         self.checkout = Some(state);
     }
 
-    fn draw_cat_dialog(&mut self, ui: &mut Ui<'_>) {
+    fn draw_cat_window(&mut self, ui: &mut Ui<'_>) {
         let Some(mut cat) = self.cat.take() else {
+            // 数据已清空但窗口仍存在（例如读取失败或主窗口收尾），直接关掉独立窗口。
+            ui.close_window();
             return;
         };
-        let key = "cat_view";
-        if !ui.is_dialog_open(key) {
-            ui.open_dialog(key);
-        }
         let palette = self.current_palette();
         let (text, _enc, note, binary) = cat_display(&cat.raw, cat.encoding);
         let loading = cat.loading;
@@ -6679,191 +6992,164 @@ impl WorkbenchApp {
         let mut jump_to: Option<std::ops::Range<usize>> = None;
         let tail = short_url(&cat.url);
         let title = format!("查看内容 · {tail}");
+        ui.set_title(title.as_str());
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
         let (window_width, window_height) = ui.window_size();
-        let expanded = cat.expanded;
-        let dialog_width = if expanded {
-            (window_width - 32.0).max(0.0)
-        } else {
-            880.0
-        };
-        let area_height = if expanded {
-            // 预留标题、地址、搜索框、底部按钮与面板内边距，避免底栏被裁切。
-            (window_height - 280.0).max(160.0)
-        } else {
-            0.0
-        };
-        let _ = ui.dialog(key).w(dialog_width).title(title).children(|ui| {
-            ui.text(decode_svn_url(&cat.url))
-                .mono()
-                .text_size(14.0)
-                .text_color(color(palette.muted))
-                .truncate();
-            let mut matches = Vec::new();
-            if searchable {
-                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                    let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
-                    let input = ui
-                        .text_input(&mut cat.search.query)
-                        .w_fill()
-                        .small()
-                        .aria_label("搜索内容")
-                        .placeholder("搜索内容（Enter 下一个，Shift+Enter 上一个）")
-                        .icon(IconName::Search)
-                        .clearable()
-                        .response();
-                    if focus_search {
-                        ui.focus(&input);
-                    }
-                    let query_changed = input.changed();
-                    matches = find_matches(&shown, &cat.search.query);
-                    let total = matches.len();
-                    cat.search.normalize(total, query_changed);
-                    if query_changed && !matches.is_empty() {
-                        jump_to = matches.first().cloned();
-                    }
-                    let mut step = None;
-                    if input.submitted() {
-                        step = Some(!ui.input().shift);
-                    }
-                    if !cat.search.query.is_empty() {
-                        let label =
-                            match_counter_label(&cat.search.query, total, cat.search.current);
-                        ui.text(label.as_str())
-                            .text_sm()
-                            .text_color(color(if total == 0 {
-                                palette.error
-                            } else {
-                                palette.muted
-                            }));
-                    }
-                    if ui
-                        .button("上一个")
-                        .icon(IconName::ArrowUp)
-                        .outline()
-                        .small()
-                        .disabled(total == 0)
-                        .clicked()
-                    {
-                        step = Some(false);
-                    }
-                    if ui
-                        .button("下一个")
-                        .icon(IconName::ArrowDown)
-                        .outline()
-                        .small()
-                        .disabled(total == 0)
-                        .clicked()
-                    {
-                        step = Some(true);
-                    }
-                    if let Some(forward) = step
-                        && let Some(next) = step_match(total, cat.search.current, forward)
-                    {
-                        cat.search.current = next;
-                        jump_to = matches.get(next).cloned();
-                    }
-                    if query_changed || step.is_some() {
-                        search_dirty = true;
-                    }
-                });
-            }
-            let area = {
-                let mut textarea = ui
-                    .textarea(&mut shown)
-                    .read_only()
+        let maximized = ui.window_maximized();
+        let fullscreen = ui.window_fullscreen();
+        ui.column()
+            .fill()
+            .bg(color(palette.frame_bg))
+            .p(20.0)
+            .gap(16.0)
+            .children(|ui| {
+                ui.text(decode_svn_url(&cat.url))
                     .mono()
-                    .no_wrap()
-                    .w_fill();
-                if expanded {
-                    textarea = textarea.h(area_height);
-                } else {
-                    textarea = textarea.multiline(20);
-                }
-                let mut builder = Some(textarea);
-                if searchable {
-                    for_each_visible_token(&syntax_cache.tokens, &matches, |range, kind| {
-                        let input = builder.take().expect("textarea builder");
-                        builder =
-                            Some(input.text_color_range(range, syntax_palette.for_token(kind)));
-                    });
-                    for (index, range) in matches.iter().enumerate() {
-                        let highlight = if index == cat.search.current {
-                            current_bg
-                        } else {
-                            match_bg
-                        };
-                        let input = builder.take().expect("textarea builder");
-                        builder = Some(input.highlight(range.clone(), highlight));
-                    }
-                }
-                builder.take().expect("textarea builder").response()
-            };
-            if let Some(range) = jump_to.take() {
-                ui.select_text(&area, range);
-            }
-            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                ui.text(note.as_str())
-                    .text_sm()
+                    .text_size(14.0)
                     .text_color(color(palette.muted))
                     .truncate();
-                let enc_btn = ui.button("编码").outline().small().w(84.0).response();
-                let current = cat.encoding;
-                let _ = ui.dropdown_menu(&enc_btn).align(Align::End).children(|ui| {
-                    let auto = ui.menu_item("自动识别");
-                    let auto = if current.is_none() {
-                        auto.icon(IconName::Check)
-                    } else {
-                        auto
-                    };
-                    if auto.clicked() {
-                        encoding_choice = Some(None);
-                    }
-                    for (enc_key, label) in CAT_ENCODING_CHOICES {
-                        let item = ui.menu_item(label);
-                        let item = if current == Some(enc_key) {
-                            item.icon(IconName::Check)
-                        } else {
-                            item
-                        };
-                        if item.clicked() {
-                            encoding_choice = Some(Some(enc_key));
+                let mut matches = Vec::new();
+                if searchable {
+                    ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                        let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
+                        let input = ui
+                            .text_input(&mut cat.search.query)
+                            .w_fill()
+                            .small()
+                            .aria_label("搜索内容")
+                            .placeholder("搜索内容（Enter 下一个，Shift+Enter 上一个）")
+                            .icon(IconName::Search)
+                            .clearable()
+                            .response();
+                        if focus_search {
+                            ui.focus(&input);
+                        }
+                        let query_changed = input.changed();
+                        matches = find_matches(&shown, &cat.search.query);
+                        let total = matches.len();
+                        cat.search.normalize(total, query_changed);
+                        if query_changed && !matches.is_empty() {
+                            jump_to = matches.first().cloned();
+                        }
+                        let mut step = None;
+                        if input.submitted() {
+                            step = Some(!ui.input().shift);
+                        }
+                        if !cat.search.query.is_empty() {
+                            let label =
+                                match_counter_label(&cat.search.query, total, cat.search.current);
+                            ui.text(label.as_str())
+                                .text_sm()
+                                .text_color(color(if total == 0 {
+                                    palette.error
+                                } else {
+                                    palette.muted
+                                }));
+                        }
+                        if ui
+                            .button("上一个")
+                            .icon(IconName::ArrowUp)
+                            .outline()
+                            .small()
+                            .disabled(total == 0)
+                            .clicked()
+                        {
+                            step = Some(false);
+                        }
+                        if ui
+                            .button("下一个")
+                            .icon(IconName::ArrowDown)
+                            .outline()
+                            .small()
+                            .disabled(total == 0)
+                            .clicked()
+                        {
+                            step = Some(true);
+                        }
+                        if let Some(forward) = step
+                            && let Some(next) = step_match(total, cat.search.current, forward)
+                        {
+                            cat.search.current = next;
+                            jump_to = matches.get(next).cloned();
+                        }
+                        if query_changed || step.is_some() {
+                            search_dirty = true;
+                        }
+                    });
+                }
+                let area = {
+                    let mut builder = Some(
+                        ui.textarea(&mut shown)
+                            .read_only()
+                            .mono()
+                            .no_wrap()
+                            .w_fill()
+                            .h_fill(),
+                    );
+                    if searchable {
+                        for_each_visible_token(&syntax_cache.tokens, &matches, |range, kind| {
+                            let input = builder.take().expect("textarea builder");
+                            builder =
+                                Some(input.text_color_range(range, syntax_palette.for_token(kind)));
+                        });
+                        for (index, range) in matches.iter().enumerate() {
+                            let highlight = if index == cat.search.current {
+                                current_bg
+                            } else {
+                                match_bg
+                            };
+                            let input = builder.take().expect("textarea builder");
+                            builder = Some(input.highlight(range.clone(), highlight));
                         }
                     }
-                });
-                let (expand_label, expand_icon) = if expanded {
-                    ("还原", IconName::WindowRestore)
-                } else {
-                    ("放大", IconName::ZoomIn)
+                    builder.take().expect("textarea builder").response()
                 };
-                if ui
-                    .button(expand_label)
-                    .icon(expand_icon)
-                    .outline()
-                    .small()
-                    .w(84.0)
-                    .clicked()
-                {
-                    cat.expanded = !cat.expanded;
+                if let Some(range) = jump_to.take() {
+                    ui.select_text(&area, range);
                 }
-                if ui
-                    .button("关闭")
-                    .icon(IconName::Close)
-                    .primary()
-                    .small()
-                    .w(84.0)
-                    .clicked()
-                {
-                    close = true;
-                }
+                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                    ui.text(note.as_str())
+                        .text_sm()
+                        .text_color(color(palette.muted))
+                        .truncate();
+                    ui.spacer();
+                    ui.text("只读预览 · Ctrl+F 搜索")
+                        .text_size(13.0)
+                        .text_color(color(palette.dim));
+                    let enc_btn = ui.button("编码").outline().small().w(84.0).response();
+                    let current = cat.encoding;
+                    let _ = ui.dropdown_menu(&enc_btn).align(Align::End).children(|ui| {
+                        let auto = ui.menu_item("自动识别");
+                        let auto = if current.is_none() {
+                            auto.icon(IconName::Check)
+                        } else {
+                            auto
+                        };
+                        if auto.clicked() {
+                            encoding_choice = Some(None);
+                        }
+                        for (enc_key, label) in CAT_ENCODING_CHOICES {
+                            let item = ui.menu_item(label);
+                            let item = if current == Some(enc_key) {
+                                item.icon(IconName::Check)
+                            } else {
+                                item
+                            };
+                            if item.clicked() {
+                                encoding_choice = Some(Some(enc_key));
+                            }
+                        }
+                    });
+                });
             });
-        });
-        let dismissed = ui.dialog_dismissed(key);
-        if close || dismissed {
-            ui.close_dialog(key);
+        if !close && ui.key_pressed(Key::Escape) {
+            close = true;
+        }
+        if close {
             self.cat = None;
-            ui.request_repaint();
+            self.cat_open_request = false;
+            ui.close_window();
             return;
         }
         if search_dirty {
@@ -6878,16 +7164,19 @@ impl WorkbenchApp {
             cat.syntax = Some(syntax_cache);
         }
         self.cat = Some(cat);
+        // 与差异窗口一致：记录普通尺寸/位置和最大化/全屏状态；最大化/全屏期间
+        // 不覆盖已保存的普通几何，下次打开按上次状态还原。
+        let (width, height) = (window_width, window_height);
+        let position = ui.window_position();
+        self.persist_cat_window_geometry(width, height, position, maximized, fullscreen);
     }
 
-    fn draw_diff_dialog(&mut self, ui: &mut Ui<'_>) {
+    fn draw_diff_window(&mut self, ui: &mut Ui<'_>) {
         let Some(mut diff) = self.diff_view.take() else {
+            // 数据已清空但窗口仍存在（例如关闭主窗口后的收尾），直接关掉独立窗口。
+            ui.close_window();
             return;
         };
-        let key = "diff_view";
-        if !ui.is_dialog_open(key) {
-            ui.open_dialog(key);
-        }
         let palette = self.current_palette();
         let row_height = ui.theme().row_height;
         let total = diff.lines.len();
@@ -6899,362 +7188,348 @@ impl WorkbenchApp {
         let mut jump_line = diff.pending_jump.take();
         let mut jump_pulse_row: Option<usize> = None;
         let title = format!("差异对比 · {}", diff.title);
+        ui.set_title(title.as_str());
         let match_bg = color(palette.warning).alpha(0.30);
         let current_bg = color(palette.accent).alpha(0.55);
         let (window_width, window_height) = ui.window_size();
-        let expanded = diff.expanded;
-        let dialog_width = if expanded {
-            (window_width - 32.0).max(0.0)
-        } else {
-            1080.0
-        };
-        let list_height = if expanded {
-            // 预留标题、工具栏、搜索框、表头、底部按钮与面板内边距，避免底栏被裁切。
-            let reserved = if truncated { 308.0 } else { 280.0 };
-            (window_height - reserved).max(240.0)
-        } else {
-            440.0
-        };
-        let _ = ui.dialog(key).w(dialog_width).title(title).children(|ui| {
-            let change_count = document.change_count();
-            let selected_change = diff.selected_change;
-            let change_label = if change_count == 0 {
-                "无修改点".to_owned()
-            } else {
-                format!(
-                    "修改点 {}/{}",
-                    selected_change.map_or(0, |index| index + 1),
-                    change_count
-                )
-            };
-            let can_prev = selected_change.is_some_and(|index| index > 0);
-            let can_next =
-                change_count > 0 && selected_change.is_none_or(|index| index + 1 < change_count);
-            let mut change_step: Option<bool> = None;
-            ui.row().w_fill().gap(10.0).items_center().children(|ui| {
-                ui.row()
-                    .h(22.0)
-                    .px(7.0)
-                    .gap(4.0)
-                    .items_center()
-                    .bg(color(palette.diff.added_bg))
-                    .rounded(5.0)
-                    .children(|ui| {
-                        ui.icon(IconName::Plus)
-                            .size(12.0)
-                            .text_color(color(palette.diff.added_fg));
-                        ui.text(format!("+{}", diff.stats.added))
-                            .mono()
-                            .text_size(13.5)
-                            .text_color(color(palette.diff.added_fg));
-                    });
-                ui.row()
-                    .h(22.0)
-                    .px(7.0)
-                    .gap(4.0)
-                    .items_center()
-                    .bg(color(palette.diff.deleted_bg))
-                    .rounded(5.0)
-                    .children(|ui| {
-                        ui.icon(IconName::Minus)
-                            .size(12.0)
-                            .text_color(color(palette.diff.deleted_fg));
-                        ui.text(format!("-{}", diff.stats.removed))
-                            .mono()
-                            .text_size(13.5)
-                            .text_color(color(palette.diff.deleted_fg));
-                    });
-                ui.text(format!("{} 个变更块", diff.stats.hunks))
-                    .text_size(13.5)
-                    .text_color(color(palette.muted));
-                ui.spacer();
-                ui.text(change_label.as_str())
-                    .text_size(13.0)
-                    .text_color(color(palette.muted));
-                if ui
-                    .button("上一个修改点")
-                    .icon(IconName::ArrowUp)
-                    .outline()
-                    .small()
-                    .disabled(!can_prev)
-                    .clicked()
-                {
-                    change_step = Some(false);
-                }
-                if ui
-                    .button("下一个修改点")
-                    .icon(IconName::ArrowDown)
-                    .outline()
-                    .small()
-                    .disabled(!can_next)
-                    .clicked()
-                {
-                    change_step = Some(true);
-                }
-                ui.text(format!("共 {total} 行"))
-                    .text_size(13.0)
-                    .text_color(color(palette.dim));
-            });
-            let mut matches = DiffMatches::default();
-            if !document.rows.is_empty() {
-                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                    let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
-                    let input = ui
-                        .text_input(&mut diff.search.query)
-                        .w_fill()
-                        .small()
-                        .aria_label("搜索差异")
-                        .placeholder("搜索差异内容（Enter 下一个，Shift+Enter 上一个）")
-                        .icon(IconName::Search)
-                        .clearable()
-                        .response();
-                    if focus_search {
-                        ui.focus(&input);
-                    }
-                    let query_changed = input.changed();
-                    matches = DiffMatches::new(&document, &diff.search.query);
-                    let total_matches = matches.len();
-                    diff.search.normalize(total_matches, query_changed);
-                    if query_changed && let Some(first) = matches.get(0) {
-                        jump_line = Some(first.row);
-                        jump_pulse_row = Some(first.row);
-                    }
-                    let mut step = None;
-                    if input.submitted() {
-                        step = Some(!ui.input().shift);
-                    }
-                    if !diff.search.query.is_empty() {
-                        let label = match_counter_label(
-                            &diff.search.query,
-                            total_matches,
-                            diff.search.current,
-                        );
-                        ui.text(label.as_str()).text_sm().text_color(color(
-                            if total_matches == 0 {
-                                palette.error
-                            } else {
-                                palette.muted
-                            },
-                        ));
-                    }
+        let maximized = ui.window_maximized();
+        let fullscreen = ui.window_fullscreen();
+        ui.column()
+            .fill()
+            .bg(color(palette.frame_bg))
+            .p(20.0)
+            .gap(16.0)
+            .children(|ui| {
+                let change_count = document.change_count();
+                let selected_change = diff.selected_change;
+                let change_label = if change_count == 0 {
+                    "无修改点".to_owned()
+                } else {
+                    format!(
+                        "修改点 {}/{}",
+                        selected_change.map_or(0, |index| index + 1),
+                        change_count
+                    )
+                };
+                let can_prev = selected_change.is_some_and(|index| index > 0);
+                let can_next = change_count > 0
+                    && selected_change.is_none_or(|index| index + 1 < change_count);
+                let mut change_step: Option<bool> = None;
+                ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+                    ui.row()
+                        .h(22.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .items_center()
+                        .bg(color(palette.diff.added_bg))
+                        .rounded(5.0)
+                        .children(|ui| {
+                            ui.icon(IconName::Plus)
+                                .size(12.0)
+                                .text_color(color(palette.diff.added_fg));
+                            ui.text(format!("+{}", diff.stats.added))
+                                .mono()
+                                .text_size(13.5)
+                                .text_color(color(palette.diff.added_fg));
+                        });
+                    ui.row()
+                        .h(22.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .items_center()
+                        .bg(color(palette.diff.deleted_bg))
+                        .rounded(5.0)
+                        .children(|ui| {
+                            ui.icon(IconName::Minus)
+                                .size(12.0)
+                                .text_color(color(palette.diff.deleted_fg));
+                            ui.text(format!("-{}", diff.stats.removed))
+                                .mono()
+                                .text_size(13.5)
+                                .text_color(color(palette.diff.deleted_fg));
+                        });
+                    ui.text(format!("{} 个变更块", diff.stats.hunks))
+                        .text_size(13.5)
+                        .text_color(color(palette.muted));
+                    ui.spacer();
+                    ui.text(change_label.as_str())
+                        .text_size(13.0)
+                        .text_color(color(palette.muted));
                     if ui
-                        .button("上一个")
+                        .button("上一个修改点")
                         .icon(IconName::ArrowUp)
                         .outline()
                         .small()
-                        .disabled(total_matches == 0)
+                        .disabled(!can_prev)
                         .clicked()
                     {
-                        step = Some(false);
+                        change_step = Some(false);
                     }
                     if ui
-                        .button("下一个")
+                        .button("下一个修改点")
                         .icon(IconName::ArrowDown)
                         .outline()
                         .small()
-                        .disabled(total_matches == 0)
+                        .disabled(!can_next)
                         .clicked()
                     {
-                        step = Some(true);
+                        change_step = Some(true);
                     }
-                    if let Some(forward) = step
-                        && let Some(next) = step_match(total_matches, diff.search.current, forward)
-                    {
-                        diff.search.current = next;
-                        if let Some(m) = matches.get(next) {
-                            jump_line = Some(m.row);
-                            jump_pulse_row = Some(m.row);
+                    ui.text(format!("共 {total} 行"))
+                        .text_size(13.0)
+                        .text_color(color(palette.dim));
+                });
+                let mut matches = DiffMatches::default();
+                if !document.rows.is_empty() {
+                    ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                        let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
+                        let input = ui
+                            .text_input(&mut diff.search.query)
+                            .w_fill()
+                            .small()
+                            .aria_label("搜索差异")
+                            .placeholder("搜索差异内容（Enter 下一个，Shift+Enter 上一个）")
+                            .icon(IconName::Search)
+                            .clearable()
+                            .response();
+                        if focus_search {
+                            ui.focus(&input);
                         }
-                    }
-                    if query_changed || step.is_some() {
-                        search_dirty = true;
-                    }
-                });
-            }
-            if ui.shortcut_pressed(Shortcut::new(Key::Up).alt()) {
-                change_step = Some(false);
-            }
-            if ui.shortcut_pressed(Shortcut::new(Key::Down).alt()) {
-                change_step = Some(true);
-            }
-            if let Some(forward) = change_step
-                && let Some(next) = document.step_change(diff.selected_change, forward)
-            {
-                diff.selected_change = Some(next);
-                if let Some(row) = document.change_row(next) {
-                    jump_line = Some(row);
-                    jump_pulse_row = Some(row);
-                }
-                change_dirty = true;
-            }
-            if let Some(row) = jump_pulse_row {
-                let row = row.min(document.rows.len().saturating_sub(1));
-                let (change, start_row, end_row) =
-                    match document.rows.get(row).and_then(|row| row.change) {
-                        Some(change) => {
-                            let (start, end) =
-                                diff_change_block_bounds(&document, change).unwrap_or((row, row));
-                            (Some(change), start, end)
+                        let query_changed = input.changed();
+                        matches = DiffMatches::new(&document, &diff.search.query);
+                        let total_matches = matches.len();
+                        diff.search.normalize(total_matches, query_changed);
+                        if query_changed && let Some(first) = matches.get(0) {
+                            jump_line = Some(first.row);
+                            jump_pulse_row = Some(first.row);
                         }
-                        None => (None, row, row),
-                    };
-                diff.pulse = Some(DiffJumpPulse {
-                    change,
-                    start_row,
-                    end_row,
-                    started: ui.elapsed(),
-                });
-            }
-            let pulse_view = if let Some(pulse) = diff.pulse {
-                let elapsed = ui.elapsed().saturating_sub(pulse.started);
-                if elapsed >= DIFF_CHANGE_PULSE {
-                    diff.pulse = None;
-                    None
-                } else {
-                    let t =
-                        (elapsed.as_secs_f32() / DIFF_CHANGE_PULSE.as_secs_f32()).clamp(0.0, 1.0);
-                    // 两次柔和的呼吸式闪烁，结束后回到普通修改点样式。
-                    let phase = (t * 2.0) % 1.0;
-                    let intensity = (std::f32::consts::PI * phase).sin().max(0.0);
-                    ui.request_repaint_after(Duration::from_millis(16));
-                    Some(DiffPulseView {
-                        change: pulse.change,
-                        start_row: pulse.start_row,
-                        end_row: pulse.end_row,
-                        intensity,
-                    })
-                }
-            } else {
-                None
-            };
-            let mut cell_hits: Vec<DiffCellHit> = Vec::new();
-            if document.rows.is_empty() {
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .h(240.0)
-                        .items_center()
-                        .justify_center(),
-                )
-                .children(|ui| {
-                    ui.icon(IconName::Check)
-                        .size(28.0)
-                        .text_color(color(palette.success));
-                    ui.text("（没有差异）")
-                        .text_size(14.5)
-                        .text_color(color(palette.muted));
-                });
-            } else {
-                let rows_for = Rc::clone(&document);
-                let matches_for = matches;
-                let palette_rows = palette.clone();
-                let current_index = diff.search.current;
-                let pulse_for_rows = pulse_view;
-                let selection_for_rows = diff.selection.clone();
-                let list_resp = ui
-                    .column()
-                    .w_fill()
-                    .bg(color(palette.card_bg))
-                    .border(1.0, color(palette.border))
-                    .rounded(8.0)
-                    .children(|ui| {
-                        draw_diff_column_header(ui, &palette_rows);
-                        let hits_ref = &mut cell_hits;
-                        let selection_rows = &selection_for_rows;
-                        ui.list(rows_for.rows.len())
-                            .row_height(row_height - 10.0)
-                            .h(list_height)
-                            .show(move |ui, row_index| {
-                                let row = &rows_for.rows[row_index];
-                                draw_diff_row(
-                                    ui,
-                                    row_index,
-                                    row,
-                                    &matches_for,
-                                    current_index,
-                                    pulse_for_rows,
-                                    &palette_rows,
-                                    match_bg,
-                                    current_bg,
-                                    selection_rows,
-                                    hits_ref,
-                                );
-                            })
+                        let mut step = None;
+                        if input.submitted() {
+                            step = Some(!ui.input().shift);
+                        }
+                        if !diff.search.query.is_empty() {
+                            let label = match_counter_label(
+                                &diff.search.query,
+                                total_matches,
+                                diff.search.current,
+                            );
+                            ui.text(label.as_str()).text_sm().text_color(color(
+                                if total_matches == 0 {
+                                    palette.error
+                                } else {
+                                    palette.muted
+                                },
+                            ));
+                        }
+                        if ui
+                            .button("上一个")
+                            .icon(IconName::ArrowUp)
+                            .outline()
+                            .small()
+                            .disabled(total_matches == 0)
+                            .clicked()
+                        {
+                            step = Some(false);
+                        }
+                        if ui
+                            .button("下一个")
+                            .icon(IconName::ArrowDown)
+                            .outline()
+                            .small()
+                            .disabled(total_matches == 0)
+                            .clicked()
+                        {
+                            step = Some(true);
+                        }
+                        if let Some(forward) = step
+                            && let Some(next) =
+                                step_match(total_matches, diff.search.current, forward)
+                        {
+                            diff.search.current = next;
+                            if let Some(m) = matches.get(next) {
+                                jump_line = Some(m.row);
+                                jump_pulse_row = Some(m.row);
+                            }
+                        }
+                        if query_changed || step.is_some() {
+                            search_dirty = true;
+                        }
                     });
-                if let Some(row) = jump_line.take() {
+                }
+                if ui.shortcut_pressed(Shortcut::new(Key::Up).alt()) {
+                    change_step = Some(false);
+                }
+                if ui.shortcut_pressed(Shortcut::new(Key::Down).alt()) {
+                    change_step = Some(true);
+                }
+                if let Some(forward) = change_step
+                    && let Some(next) = document.step_change(diff.selected_change, forward)
+                {
+                    diff.selected_change = Some(next);
+                    if let Some(row) = document.change_row(next) {
+                        jump_line = Some(row);
+                        jump_pulse_row = Some(row);
+                    }
+                    change_dirty = true;
+                }
+                if let Some(row) = jump_pulse_row {
                     let row = row.min(document.rows.len().saturating_sub(1));
-                    let (start, end) = document
-                        .rows
-                        .get(row)
-                        .and_then(|row| row.change)
-                        .and_then(|change| diff_change_block_bounds(&document, change))
-                        .unwrap_or((row, row));
-                    let visible_rows = (list_height / 24.0).floor().max(1.0) as usize;
-                    let block_rows = end.saturating_sub(start) + 1;
-                    let target_top = if block_rows + 2 >= visible_rows {
-                        start.saturating_sub(1)
+                    let (change, start_row, end_row) =
+                        match document.rows.get(row).and_then(|row| row.change) {
+                            Some(change) => {
+                                let (start, end) = diff_change_block_bounds(&document, change)
+                                    .unwrap_or((row, row));
+                                (Some(change), start, end)
+                            }
+                            None => (None, row, row),
+                        };
+                    diff.pulse = Some(DiffJumpPulse {
+                        change,
+                        start_row,
+                        end_row,
+                        started: ui.elapsed(),
+                    });
+                }
+                let pulse_view = if let Some(pulse) = diff.pulse {
+                    let elapsed = ui.elapsed().saturating_sub(pulse.started);
+                    if elapsed >= DIFF_CHANGE_PULSE {
+                        diff.pulse = None;
+                        None
                     } else {
-                        let center = (start + end) / 2;
-                        center.saturating_sub(visible_rows / 2)
-                    };
-                    ui.set_top_row(&list_resp, target_top, 0.0);
-                }
-            }
-            handle_diff_selection_input(ui, &document, &mut diff.selection, &cell_hits);
-            if truncated {
-                ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
-                    .text_size(13.5)
-                    .text_color(color(palette.tree.conflicted));
-            }
-            ui.row().w_fill().items_center().gap(8.0).children(|ui| {
-                ui.text("只读双栏对比 · Alt+↑ / Alt+↓ 切换修改点")
-                    .text_size(13.0)
-                    .text_color(color(palette.dim));
-                ui.spacer();
-                let (expand_label, expand_icon) = if expanded {
-                    ("还原", IconName::WindowRestore)
+                        let t = (elapsed.as_secs_f32() / DIFF_CHANGE_PULSE.as_secs_f32())
+                            .clamp(0.0, 1.0);
+                        // 两次柔和的呼吸式闪烁，结束后回到普通修改点样式。
+                        let phase = (t * 2.0) % 1.0;
+                        let intensity = (std::f32::consts::PI * phase).sin().max(0.0);
+                        ui.request_repaint_after(Duration::from_millis(16));
+                        Some(DiffPulseView {
+                            change: pulse.change,
+                            start_row: pulse.start_row,
+                            end_row: pulse.end_row,
+                            intensity,
+                        })
+                    }
                 } else {
-                    ("放大", IconName::ZoomIn)
+                    None
                 };
-                if ui
-                    .button(expand_label)
-                    .icon(expand_icon)
-                    .outline()
-                    .w(96.0)
-                    .clicked()
-                {
-                    diff.expanded = !diff.expanded;
+                let mut cell_hits: Vec<DiffCellHit> = Vec::new();
+                if document.rows.is_empty() {
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .h_fill()
+                            .items_center()
+                            .justify_center(),
+                    )
+                    .children(|ui| {
+                        ui.icon(IconName::Check)
+                            .size(28.0)
+                            .text_color(color(palette.success));
+                        ui.text("（没有差异）")
+                            .text_size(14.5)
+                            .text_color(color(palette.muted));
+                    });
+                } else {
+                    let rows_for = Rc::clone(&document);
+                    let matches_for = matches;
+                    let palette_rows = palette.clone();
+                    let current_index = diff.search.current;
+                    let pulse_for_rows = pulse_view;
+                    let selection_for_rows = diff.selection.clone();
+                    let list_resp = ui
+                        .column()
+                        .w_fill()
+                        .h_fill()
+                        .bg(color(palette.card_bg))
+                        .border(1.0, color(palette.border))
+                        .rounded(8.0)
+                        .children(|ui| {
+                            draw_diff_column_header(
+                                ui,
+                                &palette_rows,
+                                &diff.left_label,
+                                &diff.right_label,
+                            );
+                            let hits_ref = &mut cell_hits;
+                            let selection_rows = &selection_for_rows;
+                            ui.list(rows_for.rows.len())
+                                .row_height(row_height - 10.0)
+                                .fill()
+                                .show(move |ui, row_index| {
+                                    let row = &rows_for.rows[row_index];
+                                    draw_diff_row(
+                                        ui,
+                                        row_index,
+                                        row,
+                                        &matches_for,
+                                        current_index,
+                                        pulse_for_rows,
+                                        &palette_rows,
+                                        match_bg,
+                                        current_bg,
+                                        selection_rows,
+                                        hits_ref,
+                                    );
+                                })
+                        });
+                    if let Some(row) = jump_line.take() {
+                        let row = row.min(document.rows.len().saturating_sub(1));
+                        let (start, end) = document
+                            .rows
+                            .get(row)
+                            .and_then(|row| row.change)
+                            .and_then(|change| diff_change_block_bounds(&document, change))
+                            .unwrap_or((row, row));
+                        let list_height = list_resp.rect().h;
+                        let visible_rows = (list_height / 24.0).floor().max(1.0) as usize;
+                        let block_rows = end.saturating_sub(start) + 1;
+                        let target_top = if block_rows + 2 >= visible_rows {
+                            start.saturating_sub(1)
+                        } else {
+                            let center = (start + end) / 2;
+                            center.saturating_sub(visible_rows / 2)
+                        };
+                        ui.set_top_row(&list_resp, target_top, 0.0);
+                    }
                 }
-                if ui
-                    .button("关闭")
-                    .icon(IconName::Close)
-                    .primary()
-                    .w(96.0)
-                    .clicked()
-                {
-                    close = true;
+                handle_diff_selection_input(ui, &document, &mut diff.selection, &cell_hits);
+                if truncated {
+                    ui.text(format!("差异过大，仅显示前 20000 行（共 {total} 行）"))
+                        .text_size(13.5)
+                        .text_color(color(palette.tree.conflicted));
                 }
+                ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                    ui.text("只读双栏对比 · Alt+↑ / Alt+↓ 切换修改点")
+                        .text_size(13.0)
+                        .text_color(color(palette.dim));
+                });
             });
-        });
-        let dismissed = ui.dialog_dismissed(key);
-        if close || dismissed {
-            ui.close_dialog(key);
-            self.diff_view = None;
-            ui.request_repaint();
-        } else {
-            self.diff_view = Some(diff);
-            if search_dirty || change_dirty {
-                ui.request_repaint();
-            }
+        if !close && ui.key_pressed(Key::Escape) {
+            close = true;
         }
+        if close {
+            self.diff_view = None;
+            self.diff_open_request = false;
+            ui.close_window();
+            return;
+        }
+        self.diff_view = Some(diff);
+        if search_dirty || change_dirty {
+            ui.request_repaint();
+        }
+        // 记录普通尺寸/位置以及最大化/全屏状态；最大化/全屏期间不覆盖用户此前调整的
+        // 普通窗口几何，下次打开按上次状态还原。
+        let (width, height) = (window_width, window_height);
+        let position = ui.window_position();
+        self.persist_diff_window_geometry(width, height, position, maximized, fullscreen);
     }
 
     fn draw_log_dialog(&mut self, ui: &mut Ui<'_>) {
         let row_height = ui.theme().row_height;
-        // 从提交历史打开对比时保留历史弹窗状态；对比窗口/请求等待期间暂不绘制，
-        // 关闭对比窗口后历史弹窗自动恢复，并保留原选中项。
+        // 从提交历史打开对比时保留历史弹窗状态；独立差异窗口不遮挡主窗口中的历史弹窗，
+        // 仅对比请求等待期间暂不绘制，避免重复触发。
         let log_compare_pending = matches!(self.pending, Some(PendingKind::LogDiff { .. }));
-        if self.diff_view.is_some() || log_compare_pending {
+        if log_compare_pending {
             return;
         }
         let Some(mut log) = self.log_view.take() else {
@@ -9022,9 +9297,7 @@ impl WorkbenchApp {
             || self.confirm.is_some()
             || self.ask.is_some()
             || self.checkout.is_some()
-            || self.cat.is_some()
             || self.log_view.is_some()
-            || self.diff_view.is_some()
             || self.credentials.is_some()
             || self.update_to_rev.is_some()
             || self.lock_dialog.is_some()
@@ -9802,7 +10075,12 @@ fn handle_diff_selection_input(
     }
 }
 
-fn draw_diff_column_header(ui: &mut Ui<'_>, palette: &Palette) {
+fn draw_diff_column_header(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    left_label: &str,
+    right_label: &str,
+) {
     ui.row()
         .w_fill()
         .h(24.0)
@@ -9810,8 +10088,8 @@ fn draw_diff_column_header(ui: &mut Ui<'_>, palette: &Palette) {
         .bg(color(palette.head_bg))
         .children(|ui| {
             ui.container(Style::row().w(4.0).h(24.0)).children(|_| {});
-            for label in ["旧版（左侧）", "新版（右侧）"] {
-                if label.starts_with('新') {
+            for (index, label) in [left_label, right_label].into_iter().enumerate() {
+                if index == 1 {
                     ui.container(Style::row().w(1.0).h(24.0).bg(color(palette.border)))
                         .children(|_| {});
                 }
@@ -9849,10 +10127,23 @@ impl App for WorkbenchApp {
                 );
             }
         }
-        // 与默认实现一致：最后一个窗口关闭后退出。
-        if app.windows().is_empty() {
+        // 主窗口关闭即退出应用（独立差异窗口不单独保活），没有任何窗口时同样退出。
+        if !app.windows().contains(&Window::MAIN) || app.windows().is_empty() {
             app.quit();
         }
+    }
+
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == diff_window() {
+            // 系统标题栏关闭只关闭差异窗口，清理状态后主窗口继续可用。
+            self.diff_view = None;
+            self.diff_open_request = false;
+        } else if window == cat_window() {
+            // 预览窗口同理：关闭只清理预览状态，不退出应用也不影响仓库浏览。
+            self.cat = None;
+            self.cat_open_request = false;
+        }
+        true
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -9870,6 +10161,42 @@ impl App for WorkbenchApp {
         self.drain_hub_events();
         self.drain_browser_events();
         self.drain_external_open_results();
+
+        // 独立差异窗口只绘制差异内容；主窗口仍是唯一的操作入口且不被差异窗口模态阻塞。
+        if ui.window() == diff_window() {
+            // 已经处于差异窗口，无需再向宿主请求打开/聚焦自己。
+            self.diff_open_request = false;
+            if self.diff_view.is_none() {
+                ui.close_window();
+                return;
+            }
+            self.draw_diff_window(ui);
+            if self.diff_view.is_some() {
+                self.schedule_background_repaint(ui);
+                if self.bench_quit {
+                    ui.quit();
+                }
+            }
+            return;
+        }
+
+        // 独立仓库预览窗口只绘制文件内容；关闭后主窗口仍停留在仓库浏览列表。
+        if ui.window() == cat_window() {
+            self.cat_open_request = false;
+            if self.cat.is_none() {
+                ui.close_window();
+                return;
+            }
+            self.draw_cat_window(ui);
+            if self.cat.is_some() {
+                self.schedule_background_repaint(ui);
+                if self.bench_quit {
+                    ui.quit();
+                }
+            }
+            return;
+        }
+
         self.handle_file_dialogs(ui);
         if let Some(action) = self.pending_theme.take() {
             self.commit_theme_action(ui, action);
@@ -9882,7 +10209,6 @@ impl App for WorkbenchApp {
             || self.checkout.is_some()
             || self.cat.is_some()
             || self.log_view.is_some()
-            || self.diff_view.is_some()
             || self.credentials.is_some()
             || self.update_to_rev.is_some()
             || self.lock_dialog.is_some()
@@ -9938,9 +10264,7 @@ impl App for WorkbenchApp {
                     });
                 self.draw_ask_dialog(ui);
                 self.draw_checkout_dialog(ui, &palette);
-                self.draw_cat_dialog(ui);
                 self.draw_log_dialog(ui);
-                self.draw_diff_dialog(ui);
                 self.draw_credentials_dialog(ui, &palette);
                 self.draw_update_to_revision_dialog(ui, &palette);
                 self.draw_lock_dialog(ui, &palette);
@@ -9957,25 +10281,32 @@ impl App for WorkbenchApp {
                 self.draw_status_bar(ui, &palette);
             });
 
+        // 主窗口产生的新差异内容：向宿主请求打开独立窗口；若窗口已打开，宿主会将其抬升聚焦。
+        if self.diff_open_request && self.diff_view.is_some() {
+            self.diff_open_request = false;
+            let title = self
+                .diff_view
+                .as_ref()
+                .map(|view| view.title.clone())
+                .unwrap_or_default();
+            ui.open_window(diff_window(), self.diff_window_options(&title));
+        }
+        if self.cat_open_request && self.cat.is_some() {
+            self.cat_open_request = false;
+            let tail = self
+                .cat
+                .as_ref()
+                .map(|cat| short_url(&cat.url))
+                .unwrap_or_default();
+            ui.open_window(cat_window(), self.cat_window_options(&tail));
+        }
+
         // 启动后的首次反查放在首帧绘制之后，不拖慢冷启动。
         if self.startup_pending {
             self.startup_pending = false;
             self.startup_refresh();
         }
-        if !self.preview_data
-            && (self.hub.is_busy()
-                || self.pending.is_some()
-                || self.ask.is_some()
-                || self.browser_pending > 0
-                || self.browser.is_busy())
-        {
-            // 后台任务运行期间每 50ms 唤醒一次界面收取事件（空闲时不重绘）。
-            ui.request_repaint_after(Duration::from_millis(50));
-        }
-        if self.external_open_pending > 0 {
-            // 等待外部打开结果，以便及时更新状态栏和提示。
-            ui.request_repaint_after(Duration::from_millis(50));
-        }
+        self.schedule_background_repaint(ui);
 
         if self.bench_quit {
             ui.quit();

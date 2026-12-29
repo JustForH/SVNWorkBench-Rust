@@ -884,36 +884,30 @@ impl Runner {
                 Ok(TaskResult::List(items))
             }
             SvnOp::LogDiff { rev, target } => {
-                let (mut args, cwd) = match target {
-                    LogDiffTarget::File(url) => (
-                        vec![
-                            "diff".to_owned(),
-                            "--internal-diff".to_owned(),
-                            "-c".to_owned(),
-                            rev.clone(),
-                            url.clone(),
-                        ],
-                        None,
-                    ),
-                    LogDiffTarget::Whole { url: Some(url), .. } => (
-                        vec![
-                            "diff".to_owned(),
-                            "--internal-diff".to_owned(),
-                            "-c".to_owned(),
-                            rev.clone(),
-                            url.clone(),
-                        ],
-                        None,
-                    ),
-                    LogDiffTarget::Whole { wc: Some(wc), .. } => (
-                        vec![
-                            "diff".to_owned(),
-                            "--internal-diff".to_owned(),
-                            "-c".to_owned(),
-                            rev.clone(),
-                        ],
-                        Some(wc.as_path()),
-                    ),
+                // 全量上下文：保留文件里所有未修改行，让双栏对比展示完整内容。
+                let context = format!("--context={}", svnwb_core::encoding::CAT_MAX_LINES);
+                let base = || {
+                    vec![
+                        "diff".to_owned(),
+                        "--internal-diff".to_owned(),
+                        "-x".to_owned(),
+                        context.clone(),
+                        "-c".to_owned(),
+                        rev.clone(),
+                    ]
+                };
+                let (args, cwd) = match target {
+                    LogDiffTarget::File(url) => {
+                        let mut args = base();
+                        args.push(url.clone());
+                        (args, None)
+                    }
+                    LogDiffTarget::Whole { url: Some(url), .. } => {
+                        let mut args = base();
+                        args.push(url.clone());
+                        (args, None)
+                    }
+                    LogDiffTarget::Whole { wc: Some(wc), .. } => (base(), Some(wc.as_path())),
                     LogDiffTarget::Whole { .. } => {
                         return Err(TaskError::invalid("请先指定 SVN 地址或工作副本路径"));
                     }
@@ -922,7 +916,6 @@ impl Runner {
                     .last()
                     .cloned()
                     .unwrap_or_else(|| "工作副本".to_owned());
-                let _ = &mut args;
                 self.log(
                     LogKind::Phase,
                     format!("生成版本差异: r{rev}（本次提交与上一版本）-> {target_label}"),

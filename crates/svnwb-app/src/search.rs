@@ -443,25 +443,27 @@ mod tests {
         let matches = DiffMatches::new(&doc, "LINE");
         // 上下文 line1 合并计 1；修改行左右各 1；新增行 1；tail 无匹配。
         assert_eq!(matches.len(), 4);
-        // 行 0 Index 命中全宽行；行 3 上下文 line1；行 4 修改行；行 5 新增行。
-        let context_left = matches.cell_entries(3, DiffMatchCell::Left);
-        let context_right = matches.cell_entries(3, DiffMatchCell::Right);
+        // 文件头与 hunk 头已隐藏：行 0 上下文 line1；行 1 修改行；行 2 新增行；行 3 tail。
+        let context_left = matches.cell_entries(0, DiffMatchCell::Left);
+        let context_right = matches.cell_entries(0, DiffMatchCell::Right);
         assert_eq!(context_left.len(), 1);
         assert_eq!(context_left, context_right, "上下文左右栏共用同一匹配");
-        assert!(matches.cell_entries(3, DiffMatchCell::Full).is_empty());
+        assert!(matches.cell_entries(0, DiffMatchCell::Full).is_empty());
 
-        let modified_left = matches.cell_entries(4, DiffMatchCell::Left);
-        let modified_right = matches.cell_entries(4, DiffMatchCell::Right);
+        let modified_left = matches.cell_entries(1, DiffMatchCell::Left);
+        let modified_right = matches.cell_entries(1, DiffMatchCell::Right);
         assert_eq!(modified_left.len(), 1);
         assert_eq!(modified_right.len(), 1);
         assert_ne!(modified_left[0].0, modified_right[0].0);
         assert_eq!(&"line2"[modified_left[0].1.clone()], "line");
         assert_eq!(&"changed line2"[modified_right[0].1.clone()], "line");
 
-        let full_matches = DiffMatches::new(&doc, "Index");
+        // 全宽提示行（如二进制提示）同样可搜索，且不会匹配左右栏。
+        let note_doc = DiffDocument::parse(&["（二进制文件，不显示差异）".to_owned()]);
+        let full_matches = DiffMatches::new(&note_doc, "二进制");
         let full = full_matches.cell_entries(0, DiffMatchCell::Full);
         assert_eq!(full.len(), 1);
-        assert_eq!(&"Index: a.txt"[full[0].1.clone()], "Index");
+        assert_eq!(&"（二进制文件，不显示差异）"[full[0].1.clone()], "二进制");
         assert!(full_matches.cell_entries(0, DiffMatchCell::Left).is_empty());
         assert!(DiffMatches::new(&doc, "").is_empty());
     }

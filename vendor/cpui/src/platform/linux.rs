@@ -30,6 +30,58 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
+/// Whether `window` is full screen according to the X11 window manager (`_NET_WM_STATE`),
+/// including when the user made it so or stopped it through the window manager rather than the
+/// app. `None` when the window is not an X11 one or the state cannot be read.
+pub(crate) fn is_fullscreen(window: &winit::window::Window) -> Option<bool> {
+    use std::cell::RefCell;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    struct State {
+        conn: RustConnection,
+        state: Atom,
+        fullscreen: Atom,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    let handle = window.window_handle().ok()?;
+    let id = match handle.as_raw() {
+        RawWindowHandle::Xlib(handle) => Some(u32::try_from(handle.window).ok()?),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
+    }?;
+    STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let (conn, _) = RustConnection::connect(None).ok()?;
+            let atom = |name: &[u8]| -> Option<Atom> {
+                Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom)
+            };
+            let state = atom(b"_NET_WM_STATE")?;
+            let fullscreen = atom(b"_NET_WM_STATE_FULLSCREEN")?;
+            *slot = Some(State {
+                conn,
+                state,
+                fullscreen,
+            });
+        }
+        let state = slot.as_ref()?;
+        let cookie = state
+            .conn
+            .get_property(false, id, state.state, AtomEnum::ATOM, 0, 1024)
+            .ok()?;
+        let reply = cookie.reply().ok()?;
+        Some(
+            reply
+                .value32()
+                .is_some_and(|mut atoms| atoms.any(|atom| atom == state.fullscreen)),
+        )
+    })
+}
+
 /// Whether `window` is a Wayland window rather than an X11 one.
 pub(crate) fn is_wayland(window: &winit::window::Window) -> bool {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

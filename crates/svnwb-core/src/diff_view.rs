@@ -5,8 +5,14 @@
 
 use std::ops::Range;
 
-/// 行内字符级 LCS 的规模上限（旧/新待比较字符数乘积）。
+/// 行内比较允许的单行最大字符数；超过时不做行内高亮，退回整行着色。
+pub const INLINE_MAX_LINE_CHARS: usize = 1024;
+
+/// 单行行内词级 LCS 的规模上限（旧/新待比较词数乘积）。
 pub const INLINE_LCS_MAX_CELLS: usize = 16_384;
+
+/// 单个差异文档行内比较累计可用的 LCS 单元上限；超出后其余修改行退回整行着色。
+pub const INLINE_TOTAL_LCS_BUDGET: usize = 2_000_000;
 
 /// 差异行的展示类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,22 +109,41 @@ pub struct DiffDocument {
 impl DiffDocument {
     /// 解析统一 diff 文本行。
     pub fn parse(lines: &[String]) -> Self {
+        Self::parse_with_budget(lines, INLINE_TOTAL_LCS_BUDGET)
+    }
+
+    fn parse_with_budget(lines: &[String], mut inline_budget: usize) -> Self {
         let mut doc = Self::default();
+        let multi_file = lines
+            .iter()
+            .filter(|line| line.starts_with("Index: "))
+            .count()
+            > 1;
         let mut index = 0;
         while let Some(line) = lines.get(index) {
             if let Some(header) = parse_hunk_header(line) {
-                doc.rows
-                    .push(DiffRow::full(DiffRowKind::HunkHeader, line.clone()));
                 index += 1;
-                parse_hunk_body(lines, &mut index, header, &mut doc);
+                parse_hunk_body(lines, &mut index, header, &mut doc, &mut inline_budget);
                 continue;
             }
-            let kind = if is_file_header(line) {
-                DiffRowKind::FileHeader
-            } else {
-                DiffRowKind::Note
-            };
-            doc.rows.push(DiffRow::full(kind, line.clone()));
+            if let Some(path) = line.strip_prefix("Index: ") {
+                // 多文件差异（如整版本对比）保留文件名作为分隔，避免不同文件内容混在一起；
+                // 单文件差异的文件名已在标题中，不再显示文件头信息。
+                if multi_file && !path.trim().is_empty() {
+                    doc.rows
+                        .push(DiffRow::full(DiffRowKind::Note, path.trim().to_owned()));
+                }
+                index += 1;
+                continue;
+            }
+            if is_file_header(line) {
+                // 文件头（`===`/`---`/`+++` 等）与 hunk 头不进入双栏正文，
+                // 版本信息由列标题展示，hunk 头在全量内容下没有额外意义。
+                index += 1;
+                continue;
+            }
+            doc.rows
+                .push(DiffRow::full(DiffRowKind::Note, line.clone()));
             index += 1;
         }
         doc
@@ -200,6 +225,7 @@ fn parse_hunk_body(
     index: &mut usize,
     header: HunkHeader,
     doc: &mut DiffDocument,
+    inline_budget: &mut usize,
 ) {
     let mut old_remaining = header.old_count;
     let mut new_remaining = header.new_count;
@@ -226,7 +252,7 @@ fn parse_hunk_body(
                 if old_remaining == 0 || new_remaining == 0 {
                     break;
                 }
-                flush_change(doc, &mut deleted, &mut added, &mut notes);
+                flush_change(doc, &mut deleted, &mut added, &mut notes, inline_budget);
                 let text = line[1..].to_owned();
                 doc.rows.push(DiffRow {
                     kind: DiffRowKind::Context,
@@ -268,7 +294,7 @@ fn parse_hunk_body(
             _ => break,
         }
     }
-    flush_change(doc, &mut deleted, &mut added, &mut notes);
+    flush_change(doc, &mut deleted, &mut added, &mut notes, inline_budget);
 }
 
 fn flush_change(
@@ -276,6 +302,7 @@ fn flush_change(
     deleted: &mut Vec<BodyLine>,
     added: &mut Vec<BodyLine>,
     notes: &mut Vec<String>,
+    inline_budget: &mut usize,
 ) {
     if !deleted.is_empty() || !added.is_empty() {
         let change_index = doc.change_rows.len();
@@ -284,7 +311,8 @@ fn flush_change(
         for index in 0..paired {
             match (deleted.get(index), added.get(index)) {
                 (Some(left), Some(right)) => {
-                    let (left_inline, right_inline) = inline_diff_ranges(&left.text, &right.text);
+                    let (left_inline, right_inline) =
+                        inline_diff_ranges_with_budget(&left.text, &right.text, inline_budget);
                     doc.rows.push(DiffRow {
                         kind: DiffRowKind::Modified,
                         left: Some(DiffCell::new(left.line_no, left.text.clone(), left_inline)),
@@ -333,75 +361,75 @@ fn flush_change(
 fn is_file_header(line: &str) -> bool {
     line.starts_with("Index:")
         || line.starts_with("===")
+        || line.starts_with("___")
         || line.starts_with("---")
         || line.starts_with("+++")
         || line.starts_with("Property changes on:")
 }
 
-/// 计算左右两行（已裁剪公共前后缀）的行内差异字节范围。
+/// 计算左右两行的行内差异字节范围。
 ///
-/// 公共前后缀不参与高亮；剩余中段规模不超过 [`INLINE_LCS_MAX_CELLS`] 时使用字符级
-/// LCS 找出匹配字符，只标出各侧真正不同的连续段；超限时回退为高亮整个中段。
+/// 中文按字、英文按词切分，先裁掉两侧相同的词，剩余词数乘积不超过
+/// [`INLINE_LCS_MAX_CELLS`] 时用词级 LCS 找出匹配词，只标出各侧真正不同的连续片段。
+/// 单行过长、规模超限或文档总计算预算耗尽时返回空范围，由调用方退回整行着色。
 pub fn inline_diff_ranges(left: &str, right: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    let left_chars: Vec<char> = left.chars().collect();
-    let right_chars: Vec<char> = right.chars().collect();
+    let mut budget = INLINE_LCS_MAX_CELLS;
+    inline_diff_ranges_with_budget(left, right, &mut budget)
+}
+
+fn inline_diff_ranges_with_budget(
+    left: &str,
+    right: &str,
+    budget: &mut usize,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if exceeds_inline_line_limit(left) || exceeds_inline_line_limit(right) {
+        return (Vec::new(), Vec::new());
+    }
+    let left_tokens = inline_tokens(left);
+    let right_tokens = inline_tokens(right);
 
     let mut prefix = 0;
-    while prefix < left_chars.len()
-        && prefix < right_chars.len()
-        && left_chars[prefix] == right_chars[prefix]
+    while prefix < left_tokens.len()
+        && prefix < right_tokens.len()
+        && left_tokens[prefix].text == right_tokens[prefix].text
     {
         prefix += 1;
     }
     let mut suffix = 0;
-    while suffix < left_chars.len() - prefix
-        && suffix < right_chars.len() - prefix
-        && left_chars[left_chars.len() - 1 - suffix] == right_chars[right_chars.len() - 1 - suffix]
+    while suffix < left_tokens.len() - prefix
+        && suffix < right_tokens.len() - prefix
+        && left_tokens[left_tokens.len() - 1 - suffix].text
+            == right_tokens[right_tokens.len() - 1 - suffix].text
     {
         suffix += 1;
     }
 
-    let left_end = left_chars.len() - suffix;
-    let right_end = right_chars.len() - suffix;
-    let left_len = left_end - prefix;
-    let right_len = right_end - prefix;
-    let left_offsets = char_offsets(left);
-    let right_offsets = char_offsets(right);
-
-    if left_len == 0 && right_len == 0 {
+    let a = &left_tokens[prefix..left_tokens.len() - suffix];
+    let b = &right_tokens[prefix..right_tokens.len() - suffix];
+    if a.is_empty() && b.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    if left_len == 0 {
-        return (
-            Vec::new(),
-            std::iter::once(right_offsets[prefix]..right_offsets[right_end]).collect(),
-        );
+    if a.is_empty() {
+        return (Vec::new(), slice_spans(right, b));
     }
-    if right_len == 0 {
-        return (
-            std::iter::once(left_offsets[prefix]..left_offsets[left_end]).collect(),
-            Vec::new(),
-        );
+    if b.is_empty() {
+        return (slice_spans(left, a), Vec::new());
     }
 
-    if left_len
-        .checked_mul(right_len)
-        .is_none_or(|cells| cells > INLINE_LCS_MAX_CELLS)
-    {
-        return (
-            std::iter::once(left_offsets[prefix]..left_offsets[left_end]).collect(),
-            std::iter::once(right_offsets[prefix]..right_offsets[right_end]).collect(),
-        );
+    let Some(cells) = a.len().checked_mul(b.len()) else {
+        return (Vec::new(), Vec::new());
+    };
+    if cells > INLINE_LCS_MAX_CELLS || cells > *budget {
+        return (Vec::new(), Vec::new());
     }
+    *budget -= cells;
 
-    let a = &left_chars[prefix..left_end];
-    let b = &right_chars[prefix..right_end];
     let (n, m) = (a.len(), b.len());
     let width = m + 1;
     let mut dp = vec![0u32; (n + 1) * width];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i * width + j] = if a[i] == b[j] {
+            dp[i * width + j] = if a[i].text == b[j].text {
                 dp[(i + 1) * width + j + 1] + 1
             } else {
                 dp[(i + 1) * width + j].max(dp[i * width + j + 1])
@@ -409,19 +437,15 @@ pub fn inline_diff_ranges(left: &str, right: &str) -> (Vec<Range<usize>>, Vec<Ra
         }
     }
 
-    let mut left_ranges: Vec<Range<usize>> = Vec::new();
-    let mut right_ranges: Vec<Range<usize>> = Vec::new();
+    let mut left_runs: Vec<Range<usize>> = Vec::new();
+    let mut right_runs: Vec<Range<usize>> = Vec::new();
     let mut left_run: Option<usize> = None;
     let mut right_run: Option<usize> = None;
     let (mut i, mut j) = (0, 0);
     while i < n || j < m {
-        if i < n && j < m && a[i] == b[j] {
-            if let Some(start) = left_run.take() {
-                left_ranges.push(start..i);
-            }
-            if let Some(start) = right_run.take() {
-                right_ranges.push(start..j);
-            }
+        if i < n && j < m && a[i].text == b[j].text {
+            close_run(&mut left_runs, &mut left_run, i);
+            close_run(&mut right_runs, &mut right_run, j);
             i += 1;
             j += 1;
         } else if i < n && (j == m || dp[(i + 1) * width + j] > dp[i * width + j + 1]) {
@@ -432,29 +456,131 @@ pub fn inline_diff_ranges(left: &str, right: &str) -> (Vec<Range<usize>>, Vec<Ra
             j += 1;
         }
     }
-    if let Some(start) = left_run {
-        left_ranges.push(start..n);
-    }
-    if let Some(start) = right_run {
-        right_ranges.push(start..m);
-    }
+    close_run(&mut left_runs, &mut left_run, n);
+    close_run(&mut right_runs, &mut right_run, m);
 
-    let map = |ranges: Vec<Range<usize>>, offsets: &[usize]| -> Vec<Range<usize>> {
-        ranges
-            .into_iter()
-            .map(|range| offsets[prefix + range.start]..offsets[prefix + range.end])
-            .collect()
-    };
     (
-        map(left_ranges, &left_offsets),
-        map(right_ranges, &right_offsets),
+        token_spans(left, runs_to_ranges(a, &left_runs)),
+        token_spans(right, runs_to_ranges(b, &right_runs)),
     )
 }
 
-fn char_offsets(text: &str) -> Vec<usize> {
-    let mut offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    offsets.push(text.len());
-    offsets
+fn close_run(runs: &mut Vec<Range<usize>>, run: &mut Option<usize>, end: usize) {
+    if let Some(start) = run.take()
+        && start < end
+    {
+        runs.push(start..end);
+    }
+}
+
+fn runs_to_ranges(tokens: &[InlineToken<'_>], runs: &[Range<usize>]) -> Vec<Range<usize>> {
+    runs.iter()
+        .filter_map(|run| {
+            let first = tokens.get(run.start)?;
+            let last = tokens.get(run.end.checked_sub(1)?)?;
+            (first.start < last.end).then_some(first.start..last.end)
+        })
+        .collect()
+}
+
+fn slice_spans(text: &str, tokens: &[InlineToken<'_>]) -> Vec<Range<usize>> {
+    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
+        return Vec::new();
+    };
+    trimmed_span(text, first.start..last.end)
+        .into_iter()
+        .collect()
+}
+
+/// 把连续改动范围裁到文字本身，避免高亮拖到相邻空白；纯空白改动保持原样。
+fn token_spans(text: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges
+        .into_iter()
+        .filter_map(|range| trimmed_span(text, range))
+        .collect()
+}
+
+fn trimmed_span(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let slice = text.get(range.clone())?;
+    let trimmed_start = slice.trim_start();
+    let trimmed = trimmed_start.trim_end();
+    if trimmed.is_empty() {
+        return (!range.is_empty()).then_some(range);
+    }
+    let start = range.start + (slice.len() - trimmed_start.len());
+    let end = start + trimmed.len();
+    (start < end).then_some(start..end)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InlineToken<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineTokenClass {
+    Cjk,
+    Word,
+    Space,
+    Other,
+}
+
+fn inline_token_class(c: char) -> InlineTokenClass {
+    if is_cjk(c) {
+        InlineTokenClass::Cjk
+    } else if c.is_alphanumeric() || c == '_' {
+        InlineTokenClass::Word
+    } else if c.is_whitespace() {
+        InlineTokenClass::Space
+    } else {
+        InlineTokenClass::Other
+    }
+}
+
+/// 中文（及汉字文化圈表意文字/假名）按单字切分，其余字母数字按连续单词切分。
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2E80..=0x2FFF
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x31A0..=0x31BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EBEF
+            | 0x30000..=0x323AF
+    )
+}
+
+fn inline_tokens(text: &str) -> Vec<InlineToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let class = inline_token_class(c);
+        let mut end = start + c.len_utf8();
+        if matches!(class, InlineTokenClass::Word | InlineTokenClass::Space) {
+            while let Some(&(next_start, next)) = chars.peek() {
+                if inline_token_class(next) != class {
+                    break;
+                }
+                end = next_start + next.len_utf8();
+                chars.next();
+            }
+        }
+        tokens.push(InlineToken {
+            text: &text[start..end],
+            start,
+            end,
+        });
+    }
+    tokens
+}
+
+fn exceeds_inline_line_limit(text: &str) -> bool {
+    text.len() > INLINE_MAX_LINE_CHARS && text.chars().count() > INLINE_MAX_LINE_CHARS
 }
 
 #[cfg(test)]
@@ -481,20 +607,17 @@ mod tests {
         ]));
         assert_eq!(doc.change_count(), 1);
         assert_eq!(doc.initial_change(), Some(0));
-        assert_eq!(doc.change_row(0), Some(6));
+        assert_eq!(doc.change_row(0), Some(1));
+        assert_eq!(doc.rows.len(), 4, "文件头与 hunk 头不进入双栏正文");
 
-        assert_eq!(doc.rows[0].kind, DiffRowKind::FileHeader);
-        assert_eq!(doc.rows[0].full_text(), Some("Index: a.txt"));
-        assert_eq!(doc.rows[3].kind, DiffRowKind::FileHeader);
-        assert_eq!(doc.rows[4].kind, DiffRowKind::HunkHeader);
         assert_eq!(
-            doc.rows[5].left.as_ref().unwrap().line_no,
+            doc.rows[0].left.as_ref().unwrap().line_no,
             Some(1),
             "context left line number"
         );
-        assert_eq!(doc.rows[5].right.as_ref().unwrap().line_no, Some(1));
+        assert_eq!(doc.rows[0].right.as_ref().unwrap().line_no, Some(1));
 
-        let modified = &doc.rows[6];
+        let modified = &doc.rows[1];
         assert_eq!(modified.kind, DiffRowKind::Modified);
         assert_eq!(modified.change, Some(0));
         let left = modified.left.as_ref().unwrap();
@@ -506,14 +629,14 @@ mod tests {
         assert_eq!(&left.text[left.inline[0].clone()], "old");
         assert_eq!(&right.text[right.inline[0].clone()], "new");
 
-        let added = &doc.rows[7];
+        let added = &doc.rows[2];
         assert_eq!(added.kind, DiffRowKind::Added);
         assert_eq!(added.change, Some(0));
         assert!(added.left.is_none());
         let right = added.right.as_ref().unwrap();
         assert_eq!((right.line_no, right.text.as_str()), (Some(3), "extra"));
 
-        let context = &doc.rows[8];
+        let context = &doc.rows[3];
         assert_eq!(context.kind, DiffRowKind::Context);
         assert_eq!(context.change, None);
         assert_eq!(context.left.as_ref().unwrap().line_no, Some(3));
@@ -532,15 +655,23 @@ mod tests {
         ]));
         assert_eq!(
             doc.rows.len(),
-            5,
-            "header rows are not interpreted as new files"
+            2,
+            "文件头与 hunk 头不渲染，正文里的头样式内容按 hunk 行数解析"
         );
-        let modified = &doc.rows[3];
+        let modified = &doc.rows[0];
         assert_eq!(modified.kind, DiffRowKind::Modified);
         let left = modified.left.as_ref().unwrap();
         let right = modified.right.as_ref().unwrap();
         assert_eq!((left.line_no, left.text.as_str()), (Some(1), "--foo"));
         assert_eq!((right.line_no, right.text.as_str()), (Some(1), "++bar"));
+        let context = &doc.rows[1];
+        assert_eq!(context.kind, DiffRowKind::Context);
+        assert_eq!(
+            context.left.as_ref().unwrap().text,
+            "---not-a-header",
+            "正文里以 --- 开头的上下文行不应被当成文件头丢弃"
+        );
+        assert_eq!(context.right.as_ref().unwrap().text, "---not-a-header");
     }
 
     #[test]
@@ -611,6 +742,57 @@ mod tests {
     }
 
     #[test]
+    fn file_headers_are_hidden_and_multi_file_diffs_keep_path_separators() {
+        let single = DiffDocument::parse(&lines(&[
+            "Index: a.txt",
+            "===================================================================",
+            "--- a.txt (revision 1)",
+            "+++ a.txt (working copy)",
+            "@@ -1,2 +1,2 @@",
+            " keep",
+            "-old",
+            "+new",
+        ]));
+        assert!(
+            single
+                .rows
+                .iter()
+                .all(
+                    |row| !row.full_text().is_some_and(|text| text.starts_with("---")
+                        || text.starts_with("+++")
+                        || text.starts_with("Index:")
+                        || text.starts_with("==")
+                        || text.starts_with("@@"))
+                )
+        );
+        assert_eq!(single.rows.len(), 2);
+
+        let multi = DiffDocument::parse(&lines(&[
+            "Index: a.txt",
+            "===================================================================",
+            "--- a.txt (revision 1)",
+            "+++ a.txt (revision 2)",
+            "@@ -1,1 +1,1 @@",
+            "-old-a",
+            "+new-a",
+            "Index: b.txt",
+            "===================================================================",
+            "--- b.txt (revision 1)",
+            "+++ b.txt (revision 2)",
+            "@@ -1,1 +1,1 @@",
+            "-old-b",
+            "+new-b",
+        ]));
+        let notes: Vec<&str> = multi
+            .rows
+            .iter()
+            .filter_map(|row| row.full_text())
+            .collect();
+        assert_eq!(notes, vec!["a.txt", "b.txt"]);
+        assert_eq!(multi.change_count(), 2);
+    }
+
+    #[test]
     fn step_change_stops_at_both_ends_without_wrapping() {
         let doc = DiffDocument::parse(&lines(&[
             "@@ -1,3 +1,3 @@",
@@ -650,7 +832,7 @@ mod tests {
             "+uno",
         ]));
         assert_eq!(doc.change_count(), 1);
-        let changed: Vec<&DiffRow> = doc.rows.iter().skip(1).collect();
+        let changed: Vec<&DiffRow> = doc.rows.iter().collect();
         assert_eq!(changed[0].kind, DiffRowKind::Modified);
         assert_eq!(
             changed[0].left.as_ref().unwrap().text,
@@ -666,11 +848,26 @@ mod tests {
         assert!(changed.iter().all(|row| row.change == Some(0)));
     }
 
+    fn left_text(text: &str, ranges: &[Range<usize>]) -> String {
+        ranges
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
     #[test]
-    fn inline_ranges_cover_utf8_insert_delete_and_lcs_matches() {
+    fn inline_ranges_cover_utf8_insert_delete_and_cjk_chars() {
         let (left, right) = inline_diff_ranges("a中文b", "a文字b");
         assert_eq!(left, vec![1..4]);
         assert_eq!(right, vec![4..7]);
+
+        // 中文按单字切分：只标出不同的一个字，不把整段中文都标红/绿。
+        let (left, right) = inline_diff_ranges("今天晴天", "今天雨天");
+        assert_eq!(left, vec![6..9]);
+        assert_eq!(right, vec![6..9]);
+        assert_eq!(left_text("今天晴天", &left), "晴");
+        assert_eq!(left_text("今天雨天", &right), "雨");
 
         let (left, right) = inline_diff_ranges("abc", "abc");
         assert!(left.is_empty());
@@ -683,36 +880,83 @@ mod tests {
         let (left, right) = inline_diff_ranges("removed", "");
         assert_eq!(left, vec![0..7]);
         assert!(right.is_empty());
-
-        // 公共前缀/后缀裁剪后，中段利用 LCS 只标出真正不同的字符。
-        let (left, right) = inline_diff_ranges("abcXdef", "abcYdef");
-        assert_eq!(left, vec![3..4]);
-        assert_eq!(right, vec![3..4]);
-        assert_eq!(&left_text("abcXdef", &left), "X");
-        assert_eq!(&left_text("abcYdef", &right), "Y");
-
-        // 移动字符：中间匹配的 b 不标出，只标出 c。
-        let (left, right) = inline_diff_ranges("abc", "acb");
-        assert_eq!(&left_text("abc", &left), "c");
-        assert_eq!(&left_text("acb", &right), "c");
-    }
-
-    fn left_text(text: &str, ranges: &[Range<usize>]) -> String {
-        ranges
-            .iter()
-            .map(|range| &text[range.clone()])
-            .collect::<Vec<_>>()
-            .join("|")
     }
 
     #[test]
-    fn inline_falls_back_to_whole_middle_when_lcs_limit_exceeded() {
-        let left = "a".repeat(INLINE_LCS_MAX_CELLS + 1);
-        let right = "b".repeat(INLINE_LCS_MAX_CELLS + 1);
+    fn inline_ranges_keep_english_words_whole() {
+        // 英文按词切分：不拆分 old_name / new_name 这类单词。
+        let (left, right) = inline_diff_ranges("let value = old_name;", "let value = new_name;");
+        assert_eq!(left_text("let value = old_name;", &left), "old_name");
+        assert_eq!(left_text("let value = new_name;", &right), "new_name");
+
+        let (left, right) = inline_diff_ranges("abcXdef", "abcYdef");
+        assert_eq!(left_text("abcXdef", &left), "abcXdef");
+        assert_eq!(left_text("abcYdef", &right), "abcYdef");
+
+        let (left, right) = inline_diff_ranges("abc", "acb");
+        assert_eq!(left_text("abc", &left), "abc");
+        assert_eq!(left_text("acb", &right), "acb");
+
+        let (left, right) = inline_diff_ranges("alpha beta gamma", "alpha gamma");
+        assert_eq!(left_text("alpha beta gamma", &left), "beta");
+        assert!(right.is_empty());
+
+        let (left, right) = inline_diff_ranges("hello world", "hello brave world");
+        assert!(left.is_empty());
+        assert_eq!(left_text("hello brave world", &right), "brave");
+    }
+
+    #[test]
+    fn inline_falls_back_when_token_or_line_limits_exceeded() {
+        // 词数乘积超过 LCS 上限时退回整行着色。
+        let left = "中".repeat(129);
+        let right = "文".repeat(129);
         let (left_ranges, right_ranges) = inline_diff_ranges(&left, &right);
-        assert_eq!(left_ranges.len(), 1);
-        assert_eq!(left_ranges[0], 0..left.len());
-        assert_eq!(right_ranges.len(), 1);
-        assert_eq!(right_ranges[0], 0..right.len());
+        assert!(left_ranges.is_empty());
+        assert!(right_ranges.is_empty());
+
+        // 超长行不做逐词比较，避免卡顿。
+        let left = "a".repeat(INLINE_MAX_LINE_CHARS + 1);
+        let right = "b".repeat(INLINE_MAX_LINE_CHARS + 1);
+        let (left_ranges, right_ranges) = inline_diff_ranges(&left, &right);
+        assert!(left_ranges.is_empty());
+        assert!(right_ranges.is_empty());
+
+        // 预算不足时不消耗预算，直接退回整行着色。
+        let mut budget = 0;
+        let (left_ranges, right_ranges) =
+            inline_diff_ranges_with_budget("alpha", "beta", &mut budget);
+        assert!(left_ranges.is_empty());
+        assert!(right_ranges.is_empty());
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn document_budget_falls_back_for_later_rows() {
+        let doc = DiffDocument::parse_with_budget(
+            &lines(&[
+                "@@ -1,2 +1,2 @@",
+                "-old_name",
+                "+new_name",
+                "-old_key",
+                "+new_key",
+            ]),
+            1,
+        );
+        let modified: Vec<&DiffRow> = doc
+            .rows
+            .iter()
+            .filter(|row| row.kind == DiffRowKind::Modified)
+            .collect();
+        assert_eq!(modified.len(), 2);
+        assert!(
+            !modified[0].left.as_ref().unwrap().inline.is_empty(),
+            "预算内的第一行应计算行内高亮"
+        );
+        assert!(
+            modified[1].left.as_ref().unwrap().inline.is_empty()
+                && modified[1].right.as_ref().unwrap().inline.is_empty(),
+            "预算耗尽后后续行应退回整行着色"
+        );
     }
 }

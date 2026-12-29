@@ -182,6 +182,9 @@ pub(super) struct View {
     /// Shown on the screen: after the first frame, and again after each frame that ends being
     /// hidden.
     pub(super) shown: bool,
+    /// The initial full screen or maximized state still has to be applied once shown. The system
+    /// may ignore the state requested before an unmapped window is shown (X11 maximize).
+    initial_state_pending: bool,
     /// Hidden by the app, or opened so.
     pub(super) hidden: bool,
     /// Not hidden, nor over a window that is: drawn and shown.
@@ -299,6 +302,7 @@ impl View {
             appearance,
             modifiers: ModifiersState::empty(),
             shown: false,
+            initial_state_pending: true,
             hidden,
             visible: !hidden,
             held: false,
@@ -650,6 +654,10 @@ impl View {
         if let Some(maximized) = output.window_maximized.filter(|_| !MOBILE) {
             window.set_maximized(maximized);
         }
+        if output.fullscreen.is_some() || output.window_maximized.is_some() {
+            self.sync_fullscreen();
+            self.sync_maximized();
+        }
         if output.focus_window {
             platform::focus_window(&window);
         }
@@ -762,6 +770,16 @@ impl View {
         }
         let parent = self.parent.as_ref().and_then(|(_, parent)| parent.upgrade());
         platform::show_window(window, self.options.focused, parent.as_deref());
+        if std::mem::take(&mut self.initial_state_pending) {
+            // Windows may ignore a maximize/full screen request made before the window is mapped
+            // (X11 sends it as a client message to the window manager while still hidden), so
+            // apply the requested initial state again once it has been shown.
+            if self.options.fullscreen {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if self.options.fills_screen() {
+                window.set_maximized(true);
+            }
+        }
         if std::mem::take(&mut self.focus_on_show) {
             platform::focus_window(window);
         }
@@ -853,6 +871,7 @@ impl View {
         self.sync_insets();
         self.sync_position();
         self.sync_maximized();
+        self.sync_fullscreen();
         self.redraw();
     }
 
@@ -880,9 +899,18 @@ impl View {
 
     /// Tells the interface whether the window is maximized, which comes with a resize.
     pub(super) fn sync_maximized(&mut self) {
-        let maximized =
-            !MOBILE && self.window().is_some_and(|window| platform::is_maximized(window));
+        let actual = !MOBILE && self.window().is_some_and(|window| platform::is_maximized(window));
+        // Before the window is shown the system may not have applied the requested initial state
+        // yet, so report it to the first frame (which may persist window state).
+        let maximized = actual || (!self.shown && self.options.fills_screen());
         self.ctx.set_window_maximized(maximized);
+    }
+
+    /// Tells the interface whether the window is full screen.
+    pub(super) fn sync_fullscreen(&mut self) {
+        let actual = !MOBILE && self.window().is_some_and(|window| platform::is_fullscreen(&window));
+        let fullscreen = actual || (!self.shown && !MOBILE && self.options.fullscreen);
+        self.ctx.set_window_fullscreen(fullscreen);
     }
 
     /// Whether a press on an edge resizes the window: one without decorations that the user may

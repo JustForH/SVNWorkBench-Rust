@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use cpui_test::{Harness, Role, Setup};
+mod support;
+
+use cpui_test::Role;
+use support::Harness;
 use svnwb_app::WorkbenchApp;
 use svnwb_app::theme_registry::ThemeRegistry;
 use svnwb_config::ConfigStore;
@@ -86,21 +89,7 @@ fn hub_for(_tmp: &Path, svn_bin: &str) -> Hub {
 }
 
 fn make_harness(app: WorkbenchApp) -> Harness<WorkbenchApp> {
-    let setup = Setup::new().size(1120, 780).theme(app.initial_theme());
-    Harness::with(setup, app)
-}
-
-/// 同一行操作按钮应保持一致的宽高。
-fn assert_buttons_same_size(harness: &Harness<WorkbenchApp>, names: &[&str]) {
-    let first = harness.get(Role::Button, names[0]).rect();
-    for name in &names[1..] {
-        let rect = harness.get(Role::Button, name).rect();
-        assert!(
-            (rect.w - first.w).abs() < 0.5 && (rect.h - first.h).abs() < 0.5,
-            "按钮“{name}”尺寸应与“{}”一致：{rect:?} vs {first:?}",
-            names[0]
-        );
-    }
+    Harness::with_size_theme(1120.0, 780.0, app.initial_theme(), app)
 }
 
 /// 统计查看内容弹窗只读文本框内接近某个 token 语义色的像素数。
@@ -680,99 +669,100 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     assert!(harness.find(Role::Label, "▸ sub").is_some());
     assert!(harness.find(Role::Label, "  guide.md").is_some());
 
-    // 双击文件 guide.md → 查看内容弹窗（svn cat + 只读等宽文本）
+    // 双击文件 guide.md → 独立预览窗口（svn cat + 只读等宽文本，非模态）
+    let main_key = cpui::Window::MAIN;
+    let cat_key = cpui::Window::named("cat_view");
     harness.double_click(Role::Label, "  guide.md");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         harness.advance(Duration::from_millis(60));
-        if !harness.app.browser_busy()
-            && harness.find(Role::Dialog, "查看内容 · guide.md").is_some()
+        if harness.active_window() == cat_key
+            && harness.window_title_of(cat_key) == Some("查看内容 · guide.md")
+            && !harness.app.browser_busy()
+            && harness.find(Role::Label, "共 2 行").is_some()
         {
             break;
         }
-        assert!(Instant::now() < deadline, "cat dialog did not appear");
+        assert!(Instant::now() < deadline, "cat window did not appear");
         std::thread::sleep(Duration::from_millis(15));
     }
-    let cat_dialog = harness
-        .find(Role::Dialog, "查看内容 · guide.md")
-        .expect("cat dialog");
-    assert!(
-        cat_dialog.rect().w >= 860.0,
-        "查看内容弹窗应加宽，实际 {}",
-        cat_dialog.rect().w
+    assert_eq!(harness.active_window(), cat_key);
+    assert_eq!(harness.window_keys(), vec![main_key, cat_key]);
+    assert_eq!(
+        harness.window_title_of(cat_key),
+        Some("查看内容 · guide.md")
     );
+    assert_eq!(harness.window_size_of(cat_key), Some((960.0, 640.0)));
+    assert_eq!(harness.window_position_of(cat_key), Some((360.0, 190.0)));
+    assert_eq!(harness.window_size_of(main_key), Some((1120.0, 780.0)));
+    assert_eq!(harness.window_position_of(main_key), Some((80.0, 60.0)));
     assert!(harness.find(Role::Label, "共 2 行").is_some());
     assert!(harness.find(Role::Button, "编码").is_some());
-    assert_buttons_same_size(&harness, &["编码", "放大", "关闭"]);
+    for removed in ["放大", "还原", "关闭"] {
+        assert!(
+            harness.find(Role::Button, removed).is_none(),
+            "独立预览窗口不应保留内嵌按钮“{removed}”"
+        );
+    }
 
-    // 查看内容弹窗同样支持放大/还原，放大后底部按钮不被裁切，并随窗口尺寸变化。
-    let normal_cat_rect = cat_dialog.rect();
-    harness.click(Role::Button, "放大");
+    // 非模态：预览窗口打开时主窗口仍可操作且仓库浏览状态不变。
+    harness.activate(main_key);
+    harness.frame();
+    assert!(harness.app.browser_open());
+    assert!(harness.find(Role::Label, "  guide.md").is_some());
+    assert!(harness.is_window_open(cat_key));
+    assert_eq!(harness.window_size_of(cat_key), Some((960.0, 640.0)));
+
+    // 移动并缩放独立预览窗口，几何写入配置；最大化不覆盖普通几何记忆。
+    harness.activate(cat_key);
+    harness.move_window_to(cat_key, 140.0, 90.0);
+    harness.resize(1024, 700);
+    assert_eq!(harness.window_size_of(cat_key), Some((1024.0, 700.0)));
+    assert_eq!(harness.window_position_of(cat_key), Some((140.0, 90.0)));
+    let cfg_dir = tmp.path().join("cfg");
+    let legacy = tmp.path().join("legacy.json");
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert_eq!(saved.settings().cat_window_width, 1024);
+    assert_eq!(saved.settings().cat_window_height, 700);
+    assert_eq!(saved.settings().cat_window_position, Some((140, 90)));
+
+    harness.simulate_window_maximized(cat_key, true);
     harness.advance(Duration::from_millis(30));
-    assert!(harness.find(Role::Button, "还原").is_some());
-    assert_buttons_same_size(&harness, &["编码", "还原", "关闭"]);
-    let expanded_cat_rect = harness
-        .find(Role::Dialog, "查看内容 · guide.md")
-        .expect("expanded cat dialog")
-        .rect();
-    assert!(
-        expanded_cat_rect.w > normal_cat_rect.w + 150.0,
-        "放大的查看内容窗口应明显加宽：{normal_cat_rect:?} -> {expanded_cat_rect:?}"
-    );
-    assert!(
-        expanded_cat_rect.h >= normal_cat_rect.h,
-        "放大的查看内容窗口不应变矮：{normal_cat_rect:?} -> {expanded_cat_rect:?}"
-    );
-    assert!(
-        expanded_cat_rect.x >= 0.0
-            && expanded_cat_rect.y >= 0.0
-            && expanded_cat_rect.x + expanded_cat_rect.w <= 1120.0
-            && expanded_cat_rect.y + expanded_cat_rect.h <= 780.0,
-        "放大的查看内容窗口应位于应用窗口内：{expanded_cat_rect:?}"
-    );
-    for name in ["还原", "编码", "关闭"] {
-        let button = harness.get(Role::Button, name).rect();
-        assert!(
-            button.x >= expanded_cat_rect.x
-                && button.y >= expanded_cat_rect.y
-                && button.x + button.w <= expanded_cat_rect.x + expanded_cat_rect.w - 8.0
-                && button.y + button.h <= expanded_cat_rect.y + expanded_cat_rect.h - 8.0,
-            "放大后查看内容按钮“{name}”不应被裁切：button={button:?} dialog={expanded_cat_rect:?}"
-        );
-    }
-    harness.resize(1440, 900);
-    let larger_cat_rect = harness
-        .find(Role::Dialog, "查看内容 · guide.md")
-        .expect("resized expanded cat dialog")
-        .rect();
-    assert!(
-        larger_cat_rect.w > expanded_cat_rect.w + 150.0
-            && larger_cat_rect.h > expanded_cat_rect.h + 80.0,
-        "放大状态应随应用窗口继续扩展：{expanded_cat_rect:?} -> {larger_cat_rect:?}"
-    );
-    for name in ["还原", "编码", "关闭"] {
-        let button = harness.get(Role::Button, name).rect();
-        assert!(
-            button.x >= larger_cat_rect.x
-                && button.y >= larger_cat_rect.y
-                && button.x + button.w <= larger_cat_rect.x + larger_cat_rect.w - 8.0
-                && button.y + button.h <= larger_cat_rect.y + larger_cat_rect.h - 8.0,
-            "继续放大后查看内容按钮“{name}”不应被裁切：button={button:?} dialog={larger_cat_rect:?}"
-        );
-    }
-    harness.click(Role::Button, "还原");
+    assert!(harness.active_maximized());
+    assert_eq!(harness.window_size_of(cat_key), Some((1680.0, 1020.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert_eq!(saved.settings().cat_window_width, 1024);
+    assert_eq!(saved.settings().cat_window_height, 700);
+    assert_eq!(saved.settings().cat_window_position, Some((140, 90)));
+    assert!(saved.settings().cat_window_maximized);
+    assert!(!saved.settings().cat_window_fullscreen);
+    harness.simulate_window_maximized(cat_key, false);
     harness.advance(Duration::from_millis(30));
-    let restored_cat_rect = harness
-        .find(Role::Dialog, "查看内容 · guide.md")
-        .expect("restored cat dialog")
-        .rect();
-    assert!(harness.find(Role::Button, "放大").is_some());
-    assert!(
-        restored_cat_rect.w <= 880.0 && restored_cat_rect.h < larger_cat_rect.h,
-        "还原后查看内容窗口应回到标准尺寸：{restored_cat_rect:?}"
-    );
-    harness.resize(1120, 780);
+    assert!(!harness.active_maximized());
+    assert_eq!(harness.window_size_of(cat_key), Some((1024.0, 700.0)));
+    assert_eq!(harness.window_position_of(cat_key), Some((140.0, 90.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(!saved.settings().cat_window_maximized);
+
+    // 全屏与最大化状态同样单独记录；取消全屏后仍回到普通尺寸和位置。
+    harness.simulate_window_fullscreen(cat_key, true);
     harness.advance(Duration::from_millis(30));
+    assert!(harness.active_fullscreen());
+    assert!(!harness.active_maximized());
+    assert_eq!(harness.window_size_of(cat_key), Some((1680.0, 1020.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(saved.settings().cat_window_fullscreen);
+    assert!(!saved.settings().cat_window_maximized);
+    assert_eq!(saved.settings().cat_window_width, 1024);
+    assert_eq!(saved.settings().cat_window_height, 700);
+    assert_eq!(saved.settings().cat_window_position, Some((140, 90)));
+    harness.simulate_window_fullscreen(cat_key, false);
+    harness.advance(Duration::from_millis(30));
+    assert!(!harness.active_fullscreen());
+    assert_eq!(harness.window_size_of(cat_key), Some((1024.0, 700.0)));
+    assert_eq!(harness.window_position_of(cat_key), Some((140.0, 90.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(!saved.settings().cat_window_fullscreen);
 
     // 多行选中时选区底色应覆盖完整行距，行与行之间不出现空白条纹。
     let textarea = harness.only(Role::MultilineTextInput).rect();
@@ -789,7 +779,7 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
         last - first + 1
     );
 
-    // 查看内容搜索：Ctrl+F 聚焦搜索框，大小写不敏感匹配与计数/上下跳转
+    // 预览搜索：Ctrl+F 聚焦搜索框，大小写不敏感匹配与计数/上下跳转
     harness.shortcut(cpui::Shortcut::command('f'));
     harness.advance(Duration::from_millis(30));
     let focused = harness.focused().expect("搜索框应获得焦点");
@@ -824,9 +814,109 @@ fn repo_browser_lazy_tree_cat_and_checkout_with_exclusion() {
     harness.type_text("zz");
     harness.advance(Duration::from_millis(30));
     assert!(harness.find(Role::Label, "无匹配").is_some());
-    harness.click(Role::Button, "关闭");
+
+    // 关闭预览窗口只影响预览状态，主窗口保留仓库浏览位置；再次打开恢复记忆的几何与状态。
+    // 先最大化后关闭：下次打开应直接最大化，同时保留普通尺寸和位置。
+    harness.simulate_window_maximized(cat_key, true);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.active_maximized());
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(saved.settings().cat_window_maximized);
+    assert_eq!(saved.settings().cat_window_width, 1024);
+    assert_eq!(saved.settings().cat_window_height, 700);
+    assert_eq!(saved.settings().cat_window_position, Some((140, 90)));
+    assert!(harness.simulate_system_close(cat_key));
     harness.frame();
-    assert!(harness.find(Role::Dialog, "查看内容 · guide.md").is_none());
+    assert!(!harness.app.cat_view_open());
+    assert!(!harness.is_window_open(cat_key));
+    assert!(harness.is_window_open(main_key));
+    assert_eq!(harness.active_window(), main_key);
+    assert!(harness.app.browser_open());
+    assert!(harness.find(Role::Label, "  guide.md").is_some());
+    harness.double_click(Role::Label, "  guide.md");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if harness.active_window() == cat_key
+            && !harness.app.browser_busy()
+            && harness.find(Role::Label, "共 2 行").is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reopened cat window did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(harness.active_maximized(), "重新打开应恢复最大化状态");
+    assert_eq!(harness.window_size_of(cat_key), Some((1680.0, 1020.0)));
+
+    // 再切换为全屏并关闭：重新打开应直接全屏，仍不覆盖普通几何。
+    harness.simulate_window_fullscreen(cat_key, true);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.active_fullscreen());
+    assert!(!harness.active_maximized());
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(saved.settings().cat_window_fullscreen);
+    assert!(!saved.settings().cat_window_maximized);
+    assert_eq!(saved.settings().cat_window_width, 1024);
+    assert_eq!(saved.settings().cat_window_height, 700);
+    assert_eq!(saved.settings().cat_window_position, Some((140, 90)));
+    assert!(harness.simulate_system_close(cat_key));
+    harness.frame();
+    harness.double_click(Role::Label, "  guide.md");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if harness.active_window() == cat_key
+            && !harness.app.browser_busy()
+            && harness.find(Role::Label, "共 2 行").is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fullscreen cat window did not reopen"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(harness.active_fullscreen(), "重新打开应恢复全屏状态");
+    assert!(!harness.active_maximized());
+    assert_eq!(harness.window_size_of(cat_key), Some((1680.0, 1020.0)));
+    harness.simulate_window_fullscreen(cat_key, false);
+    harness.advance(Duration::from_millis(30));
+    assert!(!harness.active_fullscreen());
+    assert_eq!(harness.window_size_of(cat_key), Some((1024.0, 700.0)));
+    assert_eq!(harness.window_position_of(cat_key), Some((140.0, 90.0)));
+    assert!(harness.simulate_system_close(cat_key));
+    harness.frame();
+    assert_eq!(harness.active_window(), main_key);
+
+    // 已保存状态恢复为普通：再次打开恢复普通尺寸与位置。
+    harness.double_click(Role::Label, "  guide.md");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if harness.active_window() == cat_key
+            && !harness.app.browser_busy()
+            && harness.find(Role::Label, "共 2 行").is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "normal cat window did not reopen"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!harness.active_fullscreen());
+    assert!(!harness.active_maximized());
+    assert_eq!(harness.window_size_of(cat_key), Some((1024.0, 700.0)));
+    assert_eq!(harness.window_position_of(cat_key), Some((140.0, 90.0)));
+    assert!(harness.simulate_system_close(cat_key));
+    harness.frame();
+    assert_eq!(harness.active_window(), main_key);
 
     // 点树根按钮回到仓库根
     harness.click(Role::Button, "repo");
@@ -1237,10 +1327,15 @@ fn repo_browser_search_and_resizable_columns() {
     h.advance(Duration::from_millis(40));
     assert!(h.find(Role::Label, "第 2/3 项").is_some());
     h.key(cpui::Key::Enter);
+    let cat_key = cpui::Window::named("cat_view");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         h.advance(Duration::from_millis(60));
-        if !h.app.browser_busy() && h.find(Role::Dialog, "查看内容 · alpha.txt").is_some() {
+        if h.active_window() == cat_key
+            && h.window_title_of(cat_key) == Some("查看内容 · alpha.txt")
+            && !h.app.browser_busy()
+            && h.all(Role::MultilineTextInput).len() == 1
+        {
             break;
         }
         assert!(
@@ -1249,9 +1344,10 @@ fn repo_browser_search_and_resizable_columns() {
         );
         std::thread::sleep(Duration::from_millis(15));
     }
-    h.click(Role::Button, "关闭");
-    h.advance(Duration::from_millis(60));
-    assert!(h.find(Role::Dialog, "查看内容 · alpha.txt").is_none());
+    assert!(h.simulate_system_close(cat_key));
+    h.frame();
+    assert!(!h.app.cat_view_open());
+    assert_eq!(h.active_window(), cpui::Window::MAIN);
 
     // Esc 清空搜索恢复完整列表；无匹配时显示提示与计数。
     let search = h.get(Role::TextInput, "搜索当前目录").center();
@@ -1338,10 +1434,8 @@ fn repo_browser_search_and_resizable_columns() {
 }
 
 fn labels_inside_dialog(harness: &Harness<WorkbenchApp>, dialog: &str, text: &str) -> usize {
-    let rect = harness
-        .find(Role::Dialog, dialog)
-        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
-        .rect();
+    assert_eq!(harness.active_title(), dialog, "活动窗口应是差异窗口");
+    let rect = harness.active_rect();
     harness
         .all(Role::Label)
         .into_iter()
@@ -1365,10 +1459,8 @@ fn dialog_cell_rect(
     text: &str,
     leftmost: bool,
 ) -> cpui::Rect {
-    let rect = harness
-        .find(Role::Dialog, dialog)
-        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
-        .rect();
+    assert_eq!(harness.active_title(), dialog, "活动窗口应是差异窗口");
+    let rect = harness.active_rect();
     let mut rects: Vec<cpui::Rect> = harness
         .all(Role::Label)
         .into_iter()
@@ -1440,10 +1532,8 @@ fn diff_row_accent_sides(
     dialog: &str,
     cell_text: &str,
 ) -> (bool, bool) {
-    let dialog_rect = harness
-        .find(Role::Dialog, dialog)
-        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
-        .rect();
+    assert_eq!(harness.active_title(), dialog, "活动窗口应是差异窗口");
+    let dialog_rect = harness.active_rect();
     let cell = dialog_cell_rect(harness, dialog, cell_text, false);
     let y = ((cell.y + cell.h / 2.0).floor().max(0.0) as usize)
         .min(harness.snapshot().height as usize - 1);
@@ -1480,6 +1570,34 @@ fn assert_diff_row_no_accent(harness: &Harness<WorkbenchApp>, dialog: &str, cell
     assert!(!right, "闪烁结束后修改点右侧不应继续高亮");
 }
 
+/// 返回矩形区域内出现指定背景色的所有像素列（逻辑 x 坐标）。
+fn color_columns_in_rect(
+    harness: &Harness<WorkbenchApp>,
+    rect: cpui::Rect,
+    rgb: svnwb_core::theme::Rgb,
+) -> Vec<usize> {
+    let target = rgb.hex_u32() & 0x00FF_FFFF;
+    let snapshot = harness.snapshot();
+    let width = snapshot.width as usize;
+    let height = snapshot.height as usize;
+    let x0 = (rect.x.floor().max(0.0) as usize).min(width);
+    let x1 = ((rect.x + rect.w).ceil().max(0.0) as usize).min(width);
+    let y0 = (rect.y.floor().max(0.0) as usize).min(height);
+    let y1 = ((rect.y + rect.h).ceil().max(0.0) as usize).min(height);
+    let mut hit = vec![false; x1.saturating_sub(x0)];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if snapshot.pixels[y * width + x] & 0x00FF_FFFF == target {
+                hit[x - x0] = true;
+            }
+        }
+    }
+    hit.iter()
+        .enumerate()
+        .filter_map(|(index, &on)| on.then_some(x0 + index))
+        .collect()
+}
+
 /// 检查指定差异行所在整行区域是否出现目标背景色。
 fn diff_row_has_color(
     harness: &Harness<WorkbenchApp>,
@@ -1487,10 +1605,8 @@ fn diff_row_has_color(
     cell_text: &str,
     rgb: svnwb_core::theme::Rgb,
 ) -> bool {
-    let dialog_rect = harness
-        .find(Role::Dialog, dialog)
-        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
-        .rect();
+    assert_eq!(harness.active_title(), dialog, "活动窗口应是差异窗口");
+    let dialog_rect = harness.active_rect();
     let cell = dialog_cell_rect(harness, dialog, cell_text, false);
     let target = rgb.hex_u32() & 0x00FF_FFFF;
     let snapshot = harness.snapshot();
@@ -1556,10 +1672,8 @@ fn diff_change_navigation_centers_and_pulses_target() {
         "跳转修改点后应安排脉冲高亮重绘"
     );
     let dialog = "差异对比 · a.txt";
-    let dialog_rect = harness
-        .find(Role::Dialog, dialog)
-        .unwrap_or_else(|| panic!("missing dialog {dialog}"))
-        .rect();
+    assert_eq!(harness.active_title(), dialog, "活动窗口应是差异窗口");
+    let dialog_rect = harness.active_rect();
     let target = dialog_cell_rect(&harness, dialog, "line88 local", false);
     let target_y = target.y + target.h / 2.0;
     let dialog_center = dialog_rect.y + dialog_rect.h / 2.0;
@@ -1652,13 +1766,12 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         lines.iter().any(|line| line == "+line10 local"),
         "{lines:?}"
     );
-    let diff_dialog = harness
-        .find(Role::Dialog, "差异对比 · a.txt")
-        .expect("diff dialog");
+    assert_eq!(harness.active_title(), "差异对比 · a.txt");
+    let diff_rect = harness.active_rect();
     assert!(
-        diff_dialog.rect().w >= 900.0,
-        "差异对比弹窗应加宽，实际 {}",
-        diff_dialog.rect().w
+        diff_rect.w >= 900.0,
+        "差异窗口默认应足够宽，实际 {}",
+        diff_rect.w
     );
 
     // 双栏内容与左右行号：上下文行 line1 在左右两栏各出现一次，行号 1 也显示两次。
@@ -1670,6 +1783,12 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     let document = harness.app.diff_document().expect("diff document");
     assert_eq!(document.change_count(), 2);
     assert_eq!(harness.app.diff_selected_change(), Some(0));
+    // 全量内容：两处修改之间未修改的 line6 也必须保留（不再省略未修改行）。
+    assert_eq!(
+        labels_inside_dialog(&harness, "差异对比 · a.txt", "line6"),
+        2,
+        "未修改的中间行也应在双栏中显示"
+    );
     let modified = document
         .rows
         .iter()
@@ -1679,7 +1798,34 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     let right = modified.right.as_ref().unwrap();
     assert_eq!(left.line_no, Some(2));
     assert_eq!(right.line_no, Some(2));
-    assert!(right.inline.iter().any(|range| !range.is_empty()));
+    assert!(
+        left.inline.is_empty(),
+        "未变化的旧行片段不应有行内高亮：{:?}",
+        left.inline
+    );
+    assert_eq!(
+        right
+            .inline
+            .iter()
+            .map(|range| &right.text[range.clone()])
+            .collect::<Vec<_>>(),
+        vec!["local"],
+        "英文修改应只高亮变化的单词"
+    );
+    let palette = harness.app.current_palette();
+    let right_rect = dialog_cell_rect(&harness, "差异对比 · a.txt", "line2 local", false);
+    let inline_cols = color_columns_in_rect(&harness, right_rect, palette.diff.added_inline_bg);
+    let row_cols = color_columns_in_rect(&harness, right_rect, palette.diff.added_bg);
+    let first_inline = *inline_cols.first().expect("修改单词应绘制行内高亮底色");
+    assert!(
+        row_cols.iter().any(|&x| x < first_inline),
+        "未修改的 line2 应保留整行浅底色，而不是整行都使用行内高亮：row_cols={row_cols:?} inline_cols={inline_cols:?}"
+    );
+    let left_rect = dialog_cell_rect(&harness, "差异对比 · a.txt", "line2", true);
+    assert!(
+        color_columns_in_rect(&harness, left_rect, palette.diff.deleted_inline_bg).is_empty(),
+        "旧行没有变化片段时不应出现行内高亮"
+    );
 
     // 修改点导航：首尾禁用且不循环。
     assert!(harness.get(Role::Button, "上一个修改点").node.is_disabled());
@@ -1747,10 +1893,8 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     assert!(harness.find(Role::Label, "无匹配").is_some());
 
     // 差异内容可像文件预览窗口那样拖选并复制。
-    let diff_dialog_rect = harness
-        .find(Role::Dialog, "差异对比 · a.txt")
-        .expect("diff dialog")
-        .rect();
+    assert_eq!(harness.active_title(), "差异对比 · a.txt");
+    let diff_dialog_rect = harness.active_rect();
     let cell = harness
         .all(Role::Label)
         .into_iter()
@@ -1861,7 +2005,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     let copied_shift = harness.shortcut(cpui::Shortcut::command('c'));
     assert_eq!(
         copied_shift.clipboard.as_deref(),
-        Some("line3\nline4\nline5\nline7"),
+        Some("line3\nline4\nline5\nline6\nline7"),
         "Shift 点击应扩展跨行选区"
     );
 
@@ -1870,7 +2014,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     let copied_all_key = harness.shortcut(cpui::Shortcut::command('c'));
     assert_eq!(
         copied_all_key.clipboard.as_deref(),
-        Some("line1\nline2\nline3\nline4\nline5\nline7\nline8\nline9\nline10"),
+        Some("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10"),
         "全选快捷键应选中当前侧栏全部文本"
     );
     let right_line1_for_all = dialog_cell_rect(&harness, "差异对比 · a.txt", "line1", false);
@@ -1882,7 +2026,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     let copied_all_right = harness.shortcut(cpui::Shortcut::command('c'));
     assert_eq!(
         copied_all_right.clipboard.as_deref(),
-        Some("line1\nline2 local\nline3\nline4\nline5\nline7\nline8\nline9\nline10 local"),
+        Some("line1\nline2 local\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10 local"),
         "在右侧栏触发全选快捷键应选中右侧栏全部文本"
     );
 
@@ -1965,84 +2109,108 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     let copied_all = harness.shortcut(cpui::Shortcut::command('c'));
     assert_eq!(
         copied_all.clipboard.as_deref(),
-        Some("line1\nline2\nline3\nline4\nline5\nline7\nline8\nline9\nline10"),
+        Some("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10"),
         "右键菜单 Select All 应选中当前侧栏全部行"
     );
 
-    // 放大/还原差异窗口：大窗口下使用几乎整个应用窗口，并随窗口尺寸变化。
+    // 独立差异窗口：去掉右下角的放大/关闭按钮，仅保留系统标题栏控件；
+    // 列标题显示版本号（本地修改右侧显示“工作区”），不显示 ---/+++ 文件头。
     assert!(harness.find(Role::Button, "复制全部").is_none());
-    assert_buttons_same_size(&harness, &["放大", "关闭"]);
+    for removed in ["放大", "还原", "关闭"] {
+        assert!(
+            harness.find(Role::Button, removed).is_none(),
+            "差异窗口不应再有“{removed}”按钮"
+        );
+    }
+    let left_rev = harness.app.change_list().items()[0].revision.clone();
+    let left_label = format!("r{left_rev}");
+    assert!(
+        harness.find(Role::Label, &left_label).is_some(),
+        "左侧列头应显示工作副本基线版本号 {left_label}，实际标签: {}",
+        harness
+            .all(Role::Label)
+            .into_iter()
+            .filter_map(|element| element.name().map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(
+        harness.find(Role::Label, "工作区").is_some(),
+        "本地修改右侧列头应显示工作区"
+    );
+    assert!(harness.find(Role::Label, "旧版（左侧）").is_none());
+    assert!(harness.find(Role::Label, "新版（右侧）").is_none());
+    let document = harness.app.diff_document().expect("diff document");
+    assert!(
+        document.rows.iter().all(|row| row
+            .full_text()
+            .is_none_or(|text| !text.starts_with("---") && !text.starts_with("+++"))),
+        "差异正文不应显示 ---/+++ 文件头"
+    );
+    let diff_key = harness.active_window();
+    let normal_rect = harness.active_rect();
+    let normal_position = harness.window_position_of(diff_key);
+    assert_eq!(
+        (normal_rect.w.round() as i32, normal_rect.h.round() as i32),
+        (1120, 640),
+        "默认差异窗口尺寸应来自配置常量"
+    );
+    harness.activate(cpui::Window::MAIN);
     harness.resize(1440, 900);
-    let normal_rect = harness
-        .find(Role::Dialog, "差异对比 · a.txt")
-        .expect("diff dialog after resize")
-        .rect();
-    harness.click(Role::Button, "放大");
+    assert!(harness.app.diff_view_open(), "主窗口缩放不应关闭差异窗口");
+    harness.activate(diff_key);
+    assert_eq!(
+        harness.active_rect(),
+        normal_rect,
+        "主窗口缩放不应改变差异窗口尺寸"
+    );
+    assert_eq!(
+        harness.window_position_of(diff_key),
+        normal_position,
+        "主窗口缩放不应改变差异窗口位置"
+    );
+    harness.simulate_window_maximized(diff_key, true);
     harness.advance(Duration::from_millis(30));
-    assert!(harness.find(Role::Button, "还原").is_some());
-    assert_buttons_same_size(&harness, &["还原", "关闭"]);
-    let expanded_rect = harness
-        .find(Role::Dialog, "差异对比 · a.txt")
-        .expect("expanded diff dialog")
-        .rect();
+    assert!(
+        harness.active_maximized(),
+        "系统最大化后差异窗口应处于最大化"
+    );
+    for removed in ["放大", "还原", "关闭"] {
+        assert!(harness.find(Role::Button, removed).is_none());
+    }
+    let expanded_rect = harness.active_rect();
     assert!(
         expanded_rect.w > normal_rect.w + 200.0,
-        "放大的差异窗口应明显加宽：{normal_rect:?} -> {expanded_rect:?}"
+        "最大化的差异窗口应明显加宽：{normal_rect:?} -> {expanded_rect:?}"
     );
     assert!(
         expanded_rect.h > normal_rect.h + 100.0,
-        "放大的差异窗口应明显加高：{normal_rect:?} -> {expanded_rect:?}"
+        "最大化的差异窗口应明显加高：{normal_rect:?} -> {expanded_rect:?}"
     );
-    assert!(
-        expanded_rect.x >= 0.0
-            && expanded_rect.y >= 0.0
-            && expanded_rect.x + expanded_rect.w <= 1440.0
-            && expanded_rect.y + expanded_rect.h <= 900.0,
-        "放大的差异窗口应位于窗口内：{expanded_rect:?}"
-    );
-    for name in ["还原", "关闭"] {
-        let button = harness.get(Role::Button, name).rect();
-        assert!(
-            button.x >= expanded_rect.x
-                && button.y >= expanded_rect.y
-                && button.x + button.w <= expanded_rect.x + expanded_rect.w - 8.0
-                && button.y + button.h <= expanded_rect.y + expanded_rect.h - 8.0,
-            "放大后按钮“{name}”不应被弹窗边缘遮挡：button={button:?} dialog={expanded_rect:?}"
-        );
-    }
+    // 最大化状态下主窗口尺寸变化也不影响差异窗口。
+    harness.activate(cpui::Window::MAIN);
     harness.resize(1680, 1020);
-    let larger_rect = harness
-        .find(Role::Dialog, "差异对比 · a.txt")
-        .expect("resized expanded diff dialog")
-        .rect();
-    assert!(
-        larger_rect.w > expanded_rect.w + 150.0 && larger_rect.h > expanded_rect.h + 80.0,
-        "放大状态应随应用窗口继续扩展：{expanded_rect:?} -> {larger_rect:?}"
+    harness.activate(diff_key);
+    assert_eq!(
+        harness.active_rect(),
+        expanded_rect,
+        "最大化差异窗口尺寸不应随主窗口缩放变化"
     );
-    for name in ["还原", "关闭"] {
-        let button = harness.get(Role::Button, name).rect();
-        assert!(
-            button.x >= larger_rect.x
-                && button.y >= larger_rect.y
-                && button.x + button.w <= larger_rect.x + larger_rect.w - 8.0
-                && button.y + button.h <= larger_rect.y + larger_rect.h - 8.0,
-            "继续放大后按钮“{name}”不应被弹窗边缘遮挡：button={button:?} dialog={larger_rect:?}"
-        );
-    }
-    harness.click(Role::Button, "还原");
+    harness.simulate_window_maximized(diff_key, false);
     harness.advance(Duration::from_millis(30));
-    let restored_rect = harness
-        .find(Role::Dialog, "差异对比 · a.txt")
-        .expect("restored diff dialog")
-        .rect();
-    assert!(harness.find(Role::Button, "放大").is_some());
+    assert!(!harness.active_maximized(), "系统还原后应退出最大化");
+    let restored_rect = harness.active_rect();
     assert!(
-        restored_rect.w <= 1080.0 && restored_rect.h < larger_rect.h,
-        "还原后应回到标准尺寸：{restored_rect:?}"
+        (restored_rect.w - normal_rect.w).abs() <= 1.0
+            && (restored_rect.h - normal_rect.h).abs() <= 1.0,
+        "还原后应回到最大化前的普通尺寸：{normal_rect:?} -> {restored_rect:?}"
     );
+    // 恢复主窗口测试尺寸，供后续弹窗测试使用。
+    harness.activate(cpui::Window::MAIN);
     harness.resize(1120, 780);
+    harness.activate(diff_key);
 
-    harness.click(Role::Button, "关闭");
+    assert!(harness.simulate_system_close(diff_key));
     harness.frame();
     assert!(!harness.app.diff_view_open());
 
@@ -2070,7 +2238,11 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     assert!(title.contains("r2 相比上一版本 r1"), "{title}");
     let lines = harness.app.diff_lines();
     assert!(lines.iter().any(|line| line == "+line2"), "{lines:?}");
-    harness.click(Role::Button, "关闭");
+    assert!(
+        harness.find(Role::Label, "r1").is_some() && harness.find(Role::Label, "r2").is_some(),
+        "整版本对比列头应显示前后版本号"
+    );
+    assert!(harness.simulate_system_close(diff_key));
     harness.frame();
     assert!(!harness.app.diff_view_open());
     assert!(harness.app.log_open(), "关闭对比窗口后提交历史状态应保留");
@@ -2102,7 +2274,7 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
         !lines.iter().any(|line| line.contains("b.txt")),
         "单文件对比不应包含其他文件: {lines:?}"
     );
-    harness.click(Role::Button, "关闭");
+    assert!(harness.simulate_system_close(diff_key));
     harness.frame();
     assert!(!harness.app.diff_view_open());
     assert!(
@@ -2112,6 +2284,124 @@ fn change_list_diff_log_whole_and_file_diff_workflow() {
     harness.advance(Duration::from_millis(140));
     assert!(harness.find(Role::Dialog, "提交历史 · wc").is_some());
     assert_eq!(harness.app.log_selected_path().as_deref(), Some("/a.txt"));
+}
+
+#[test]
+fn diff_window_shows_full_content_at_first_change_without_file_headers() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping full-content diff UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    let before: String = (1..=120)
+        .map(|line| format!("context line {line:03}\n"))
+        .collect();
+    fs::write(wc.join("a.txt"), &before).unwrap();
+    run_svn(&wc, &["commit", "-m", "long file"]);
+    let after: String = (1..=120)
+        .map(|line| match line {
+            100 => "changed new line 100\n".to_owned(),
+            120 => "changed new line 120\n".to_owned(),
+            _ => format!("context line {line:03}\n"),
+        })
+        .collect();
+    fs::write(wc.join("a.txt"), after).unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup with long local edit", |app| {
+        app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+    let left_rev = harness.app.change_list().items()[0].revision.clone();
+    let row = row_names(&harness)[0].clone();
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "long file diff", |app| app.diff_view_open());
+
+    // 打开后自动定位到第一个修改点（第 100 行），而不是停在文件开头。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.advance(Duration::from_millis(60));
+        if harness.find(Role::Label, "changed new line 100").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "差异窗口未自动定位到第一个修改点，现有标签：{:?}",
+            harness
+                .all(Role::Label)
+                .into_iter()
+                .filter_map(|element| element.name().map(str::to_owned))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        labels_inside_dialog(&harness, "差异对比 · a.txt", "changed new line 100"),
+        1
+    );
+    assert_eq!(
+        labels_inside_dialog(&harness, "差异对比 · a.txt", "context line 001"),
+        0,
+        "打开时应滚动到首个修改点附近，而不是显示文件第一行"
+    );
+    let hint = harness
+        .get(Role::Label, "只读双栏对比 · Alt+↑ / Alt+↓ 切换修改点")
+        .rect();
+    let dialog = harness.active_rect();
+    assert!(
+        dialog.h - (hint.y + hint.h) <= 40.0,
+        "底部提示应贴近窗口底部，列表占满剩余高度，不应留下大块空白：hint={hint:?} window={dialog:?}"
+    );
+    assert_eq!(
+        labels_inside_dialog(&harness, "差异对比 · a.txt", "changed new line 120"),
+        0,
+        "第二个修改点不应处于初始视口内"
+    );
+
+    // 列头显示版本号与工作区；不显示旧版/新版或 ---/+++ 文件头。
+    let left_label = format!("r{left_rev}");
+    assert!(harness.find(Role::Label, &left_label).is_some());
+    assert!(harness.find(Role::Label, "工作区").is_some());
+    assert!(harness.find(Role::Label, "旧版（左侧）").is_none());
+    assert!(harness.find(Role::Label, "新版（右侧）").is_none());
+    let document = harness.app.diff_document().expect("diff document");
+    assert_eq!(document.change_count(), 2);
+    assert_eq!(document.change_rows.first().copied(), Some(99));
+    assert_eq!(
+        document.rows.len(),
+        120,
+        "完整内容应包含全部 120 行（未修改行不省略）"
+    );
+    assert!(
+        document.rows.iter().all(
+            |row| row.full_text().is_none_or(|text| !text.starts_with("---")
+                && !text.starts_with("+++")
+                && !text.starts_with("Index:")
+                && !text.starts_with("==")
+                && !text.starts_with("@@"))
+        ),
+        "文件头与 hunk 头不应进入双栏正文"
+    );
+    let middle = document
+        .rows
+        .iter()
+        .find_map(|row| {
+            let left = row.left.as_ref()?;
+            (left.text == "context line 060").then_some(left)
+        })
+        .expect("未修改的中间行应保留在文档中");
+    assert_eq!(middle.line_no, Some(60));
+    let context_before = document
+        .rows
+        .iter()
+        .filter(|row| row.kind == svnwb_core::diff_view::DiffRowKind::Context)
+        .count();
+    assert_eq!(
+        context_before, 118,
+        "除两处修改外其余 118 行都应以上下文行完整保留"
+    );
 }
 
 #[test]
@@ -2162,7 +2452,8 @@ fn unversioned_file_opens_synthetic_two_column_diff() {
         labels_inside_dialog(&harness, "差异对比 · notes.txt（新增文件）", "alpha"),
         1
     );
-    harness.click(Role::Button, "关闭");
+    assert!(harness.find(Role::Label, "工作区").is_some());
+    assert!(harness.simulate_system_close(cpui::Window::named("diff_view")));
     harness.frame();
     assert!(!harness.app.diff_view_open());
 
@@ -2192,7 +2483,7 @@ fn unversioned_file_opens_synthetic_two_column_diff() {
             .find(Role::Label, "（二进制文件，不显示差异）")
             .is_some()
     );
-    harness.click(Role::Button, "关闭");
+    assert!(harness.simulate_system_close(cpui::Window::named("diff_view")));
     harness.frame();
     assert!(!harness.app.diff_view_open());
 }
@@ -2248,7 +2539,7 @@ fn log_file_context_menu_compares_selected_file() {
         "{:?}",
         h.app.diff_lines()
     );
-    h.click(Role::Button, "关闭");
+    assert!(h.simulate_system_close(cpui::Window::named("diff_view")));
     h.frame();
     assert!(!h.app.diff_view_open());
     assert!(h.app.log_open());
@@ -2452,17 +2743,21 @@ fn cat_dialog_syntax_highlighting_survives_search_and_encoding_switch() {
         "{names:?}"
     );
 
-    // 打开 C++ 文件：语法高亮前景色与搜索高亮并存，搜索计数/跳转不受影响
+    // 打开 C++ 文件：独立预览窗口内语法高亮前景色与搜索高亮并存，搜索计数/跳转不受影响
+    let main_key = cpui::Window::MAIN;
+    let cat_key = cpui::Window::named("cat_view");
     harness.double_click(Role::Label, "  main.cpp");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         harness.advance(Duration::from_millis(60));
-        if !harness.app.browser_busy()
-            && harness.find(Role::Dialog, "查看内容 · main.cpp").is_some()
+        if harness.active_window() == cat_key
+            && harness.window_title_of(cat_key) == Some("查看内容 · main.cpp")
+            && !harness.app.browser_busy()
+            && harness.find(Role::Label, "共 5 行").is_some()
         {
             break;
         }
-        assert!(Instant::now() < deadline, "cpp cat dialog did not appear");
+        assert!(Instant::now() < deadline, "cpp cat window did not appear");
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(harness.find(Role::Label, "共 5 行").is_some());
@@ -2506,7 +2801,10 @@ fn cat_dialog_syntax_highlighting_survives_search_and_encoding_switch() {
         }),
         "切换编码后状态说明应显示所选编码"
     );
-    assert!(harness.find(Role::Dialog, "查看内容 · main.cpp").is_some());
+    assert_eq!(
+        harness.window_title_of(cat_key),
+        Some("查看内容 · main.cpp")
+    );
     assert!(harness.find(Role::Label, "第 1/1 处").is_some());
     harness.click(Role::Button, "编码");
     harness.advance(Duration::from_millis(30));
@@ -2519,23 +2817,27 @@ fn cat_dialog_syntax_highlighting_survives_search_and_encoding_switch() {
         "切换编码后语法高亮应重新绘制"
     );
 
-    harness.click(Role::Button, "关闭");
+    harness.key(cpui::Key::Escape);
+    assert!(!harness.app.cat_view_open());
+    assert!(!harness.is_window_open(cat_key));
+    assert_eq!(harness.active_window(), main_key);
     harness.frame();
-    assert!(harness.find(Role::Dialog, "查看内容 · main.cpp").is_none());
 
-    // 打开 Python 文件同样正常显示并支持搜索
+    // 打开 Python 文件同样在独立窗口正常显示并支持搜索
     harness.double_click(Role::Label, "  script.py");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         harness.advance(Duration::from_millis(60));
-        if !harness.app.browser_busy()
-            && harness.find(Role::Dialog, "查看内容 · script.py").is_some()
+        if harness.active_window() == cat_key
+            && harness.window_title_of(cat_key) == Some("查看内容 · script.py")
+            && !harness.app.browser_busy()
+            && harness.find(Role::Label, "共 4 行").is_some()
         {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "python cat dialog did not appear"
+            "python cat window did not appear"
         );
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -2558,9 +2860,10 @@ fn cat_dialog_syntax_highlighting_survives_search_and_encoding_switch() {
     harness.type_text("greet");
     harness.advance(Duration::from_millis(30));
     assert!(harness.find(Role::Label, "第 1/1 处").is_some());
-    harness.click(Role::Button, "关闭");
+    assert!(harness.simulate_system_close(cat_key));
     harness.frame();
-    assert!(harness.find(Role::Dialog, "查看内容 · script.py").is_none());
+    assert!(!harness.app.cat_view_open());
+    assert_eq!(harness.active_window(), main_key);
 }
 
 #[test]
@@ -2806,4 +3109,195 @@ fn real_workflow_lock_and_unlock_clean_and_modified_files() {
         h.app.toast_text()
     );
     assert!(h.app.log_text().contains("错误:"), "{}", h.app.log_text());
+}
+
+#[test]
+fn diff_window_is_independent_non_modal_and_restores_geometry() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping independent diff window UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    fs::write(wc.join("a.txt"), "line1\nline2 local\n").unwrap();
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "startup with local edit", |app| {
+        app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+
+    let main_key = cpui::Window::MAIN;
+    let diff_key = cpui::Window::named("diff_view");
+    let row = row_names(&harness)[0].clone();
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "diff window", |app| app.diff_view_open());
+
+    // 独立窗口：自动聚焦、独立标题与默认尺寸（居中于 1680×1020 测试屏幕）。
+    assert_eq!(
+        harness.active_window(),
+        diff_key,
+        "打开差异对比应自动聚焦独立窗口"
+    );
+    assert_eq!(harness.window_keys(), vec![main_key, diff_key]);
+    assert_eq!(harness.window_title_of(diff_key), Some("差异对比 · a.txt"));
+    assert_eq!(harness.window_size_of(diff_key), Some((1120.0, 640.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((280.0, 190.0)));
+    assert_eq!(harness.window_size_of(main_key), Some((1120.0, 780.0)));
+    assert_eq!(harness.window_position_of(main_key), Some((80.0, 60.0)));
+
+    // 非模态：差异窗口打开时，主窗口仍可操作（勾选改动列表条目），差异窗口状态不受影响。
+    harness.activate(main_key);
+    click_row_checkbox(&mut harness, &row);
+    assert_eq!(harness.app.change_list().checked_count(), 1);
+    assert!(harness.app.diff_view_open(), "操作主窗口不应关闭差异窗口");
+    assert!(harness.is_window_open(diff_key));
+    harness.activate(diff_key);
+    assert_eq!(harness.window_title_of(diff_key), Some("差异对比 · a.txt"));
+    assert_eq!(harness.window_size_of(diff_key), Some((1120.0, 640.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((280.0, 190.0)));
+
+    // 移动并缩放独立差异窗口，几何写入配置。
+    harness.move_window_to(diff_key, 140.0, 90.0);
+    harness.resize(1280, 720);
+    assert_eq!(harness.window_size_of(diff_key), Some((1280.0, 720.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((140.0, 90.0)));
+    let cfg_dir = tmp.path().join("cfg");
+    let legacy = tmp.path().join("legacy.json");
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert_eq!(saved.settings().diff_window_width, 1280);
+    assert_eq!(saved.settings().diff_window_height, 720);
+    assert_eq!(saved.settings().diff_window_position, Some((140, 90)));
+
+    // 差异窗口不再提供内嵌的放大/关闭按钮，仅使用系统标题栏控件。
+    for removed in ["放大", "还原", "关闭"] {
+        assert!(harness.find(Role::Button, removed).is_none());
+    }
+    assert!(harness.find(Role::Label, "r1").is_some());
+    assert!(harness.find(Role::Label, "工作区").is_some());
+
+    // 最大化/还原只切换独立窗口状态，不覆盖已保存的普通几何，并记录状态供下次恢复。
+    harness.simulate_window_maximized(diff_key, true);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.active_maximized());
+    assert_eq!(harness.window_size_of(diff_key), Some((1680.0, 1020.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert_eq!(saved.settings().diff_window_width, 1280);
+    assert_eq!(saved.settings().diff_window_height, 720);
+    assert_eq!(saved.settings().diff_window_position, Some((140, 90)));
+    assert!(saved.settings().diff_window_maximized);
+    assert!(!saved.settings().diff_window_fullscreen);
+    harness.simulate_window_maximized(diff_key, false);
+    harness.advance(Duration::from_millis(30));
+    assert!(!harness.active_maximized());
+    assert_eq!(harness.window_size_of(diff_key), Some((1280.0, 720.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((140.0, 90.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(!saved.settings().diff_window_maximized);
+
+    // 全屏状态单独记录，取消全屏后恢复普通尺寸/位置。
+    harness.simulate_window_fullscreen(diff_key, true);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.active_fullscreen());
+    assert_eq!(harness.window_size_of(diff_key), Some((1680.0, 1020.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(saved.settings().diff_window_fullscreen);
+    assert_eq!(saved.settings().diff_window_width, 1280);
+    assert_eq!(saved.settings().diff_window_height, 720);
+    assert_eq!(saved.settings().diff_window_position, Some((140, 90)));
+    harness.simulate_window_fullscreen(diff_key, false);
+    harness.advance(Duration::from_millis(30));
+    assert!(!harness.active_fullscreen());
+    assert_eq!(harness.window_size_of(diff_key), Some((1280.0, 720.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((140.0, 90.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(!saved.settings().diff_window_fullscreen);
+
+    // 关闭差异窗口只影响差异状态，主窗口保持打开且选中状态保留。
+    assert!(harness.simulate_system_close(diff_key));
+    harness.frame();
+    assert!(!harness.app.diff_view_open());
+    assert!(!harness.is_window_open(diff_key));
+    assert!(harness.is_window_open(main_key));
+    assert_eq!(harness.active_window(), main_key);
+    assert_eq!(harness.app.change_list().checked_count(), 1);
+
+    // 同一会话重新打开：恢复上次保存的普通尺寸和位置。
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "reopened diff window", |app| {
+        app.diff_view_open()
+    });
+    assert_eq!(harness.active_window(), diff_key);
+    assert_eq!(harness.window_size_of(diff_key), Some((1280.0, 720.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((140.0, 90.0)));
+
+    // 系统标题栏关闭差异窗口：先询问 close_requested，同意后清理状态。
+    assert!(
+        harness.simulate_system_close(diff_key),
+        "系统关闭请求应同意关闭差异窗口"
+    );
+    assert!(!harness.is_window_open(diff_key));
+    assert!(!harness.app.diff_view_open());
+    assert!(harness.is_window_open(main_key));
+    assert_eq!(harness.active_window(), main_key);
+
+    // Escape 也可关闭独立差异窗口。
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "escape-closed diff window", |app| {
+        app.diff_view_open()
+    });
+    assert_eq!(harness.active_window(), diff_key);
+    harness.key(cpui::Key::Escape);
+    assert!(!harness.app.diff_view_open());
+    assert!(!harness.is_window_open(diff_key));
+    assert_eq!(harness.active_window(), main_key);
+
+    // 以最大化状态关闭：保留最大化标记供重启后恢复，普通几何不变。
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "maximized-close diff window", |app| {
+        app.diff_view_open()
+    });
+    harness.simulate_window_maximized(diff_key, true);
+    harness.advance(Duration::from_millis(30));
+    assert!(harness.active_maximized());
+    assert!(harness.simulate_system_close(diff_key));
+    harness.frame();
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(saved.settings().diff_window_maximized);
+    assert_eq!(saved.settings().diff_window_width, 1280);
+    assert_eq!(saved.settings().diff_window_height, 720);
+    assert_eq!(saved.settings().diff_window_position, Some((140, 90)));
+
+    // 重启应用：上次最大化状态会保留，首次打开直接最大化，普通尺寸与位置仍被记忆。
+    // 重新构建控制器以模拟冷启动（共享同一临时配置目录）。
+    drop(harness);
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut harness = make_harness(app);
+    pump_until(&mut harness, "restart with local edit", |app| {
+        app.svn_url() == url
+            && app.change_list().len() == 1
+            && app.status_text().contains("1 项本地改动")
+    });
+    let row = row_names(&harness)[0].clone();
+    harness.double_click(Role::ListItem, &row);
+    pump_until(&mut harness, "diff window after restart", |app| {
+        app.diff_view_open()
+    });
+    let diff_key = cpui::Window::named("diff_view");
+    assert_eq!(harness.active_window(), diff_key);
+    assert_eq!(harness.window_title_of(diff_key), Some("差异对比 · a.txt"));
+    assert!(harness.active_maximized(), "重启后重新打开应恢复最大化状态");
+    assert_eq!(harness.window_size_of(diff_key), Some((1680.0, 1020.0)));
+    let saved = ConfigStore::load_from(&cfg_dir, &legacy).unwrap();
+    assert!(saved.settings().diff_window_maximized);
+    assert_eq!(saved.settings().diff_window_width, 1280);
+    assert_eq!(saved.settings().diff_window_height, 720);
+    assert_eq!(saved.settings().diff_window_position, Some((140, 90)));
+    harness.simulate_window_maximized(diff_key, false);
+    harness.advance(Duration::from_millis(30));
+    assert!(!harness.active_maximized());
+    assert_eq!(harness.window_size_of(diff_key), Some((1280.0, 720.0)));
+    assert_eq!(harness.window_position_of(diff_key), Some((140.0, 90.0)));
 }

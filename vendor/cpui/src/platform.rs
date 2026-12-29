@@ -612,6 +612,16 @@ pub(crate) fn is_maximized(window: &Window) -> bool {
     window.is_maximized()
 }
 
+/// Whether `window` is full screen, including when the window manager made it so (its own
+/// shortcut or title bar), where winit may not know the full screen it did not set.
+pub(crate) fn is_fullscreen(window: &Window) -> bool {
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    if let Some(fullscreen) = linux::is_fullscreen(window) {
+        return fullscreen;
+    }
+    window.fullscreen().is_some()
+}
+
 /// Whether keys follow Apple's conventions. A page in a browser follows the machine it runs on.
 pub(crate) fn apple_keys() -> bool {
     #[cfg(target_arch = "wasm32")]
