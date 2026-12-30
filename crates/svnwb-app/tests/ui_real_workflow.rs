@@ -284,7 +284,7 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
         harness.get(Role::Button, "提交").node.is_disabled(),
         "仅勾选条目但未填写提交说明时提交按钮应禁用"
     );
-    let commit_input = harness.get(Role::TextInput, "提交说明").center();
+    let commit_input = harness.get(Role::MultilineTextInput, "提交说明").center();
     harness.click_at(commit_input);
     harness.type_text("stage3 commit");
     harness.frame();

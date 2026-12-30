@@ -194,7 +194,7 @@ fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() 
     // 建立一份可以观察的状态：输入文本、勾选、选区。
     click_row_body(&mut harness, APP_RS);
     click_row_checkbox(&mut harness, GUIDE);
-    let input = harness.get(Role::TextInput, "提交说明").center();
+    let input = harness.get(Role::MultilineTextInput, "提交说明").center();
     harness.click_at(input);
     harness.type_text("修复主题切换");
     assert_eq!(harness.app.commit_message(), "修复主题切换");
@@ -222,7 +222,7 @@ fn theme_switch_is_live_closes_menu_and_preserves_inputs_selection_and_checks() 
     assert_eq!(harness.app.commit_message(), "修复主题切换");
     assert_eq!(
         harness
-            .get(Role::TextInput, "提交说明")
+            .get(Role::MultilineTextInput, "提交说明")
             .node
             .value()
             .unwrap_or_default(),
@@ -819,6 +819,191 @@ fn change_list_context_menu_gates_external_open_by_file_existence() {
 }
 
 #[test]
+fn commit_message_expands_on_focus_with_motion_and_collapses_on_blur() {
+    let app = builtin_app("晴昼");
+    let setup = Setup::new()
+        .size(1120, 780)
+        .motion(true)
+        .theme(app.initial_theme());
+    let mut h = Harness::with(setup, app);
+    let collapsed_rect = h.get(Role::MultilineTextInput, "提交说明").rect();
+    let button_before = h.get(Role::Button, "提交").rect();
+    let baseline = collapsed_rect.y + collapsed_rect.h;
+
+    // 聚焦后经过一部分过渡时间：高度处于单行与展开之间，不是瞬间跳变。
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
+    h.advance(Duration::from_millis(60));
+    let mid = h.get(Role::MultilineTextInput, "提交说明").rect();
+    assert!(
+        mid.h > collapsed_rect.h + 2.0,
+        "聚焦后应开始向上展开: collapsed={collapsed_rect:?} mid={mid:?}"
+    );
+    h.settle();
+    let expanded = h.get(Role::MultilineTextInput, "提交说明").rect();
+    assert!(
+        expanded.h >= collapsed_rect.h + 40.0,
+        "聚焦后应展开到约 3 行: collapsed={collapsed_rect:?} expanded={expanded:?}"
+    );
+    assert!(
+        (expanded.y + expanded.h - baseline).abs() <= 1.0,
+        "展开时底边保持稳定，挤压上方改动列表: {expanded:?}"
+    );
+    let button_after = h.get(Role::Button, "提交").rect();
+    assert!(
+        (button_after.x - button_before.x).abs() <= 1.0
+            && (button_after.y - button_before.y).abs() <= 1.0,
+        "展开时提交按钮不应移动，避免点击落空: before={button_before:?} after={button_after:?}"
+    );
+
+    // 多行输入：回车换行，而不是提交。
+    h.type_text("标题");
+    h.key(Key::Enter);
+    h.type_text("正文");
+    h.settle();
+    assert_eq!(h.app.commit_message(), "标题\n正文");
+
+    // 失焦后平滑收回到单行，但保留完整多行内容。
+    h.click_at((4.0, 4.0));
+    h.advance(Duration::from_millis(60));
+    let collapsing = h.get(Role::MultilineTextInput, "提交说明").rect();
+    assert!(
+        collapsing.h < expanded.h - 2.0,
+        "失焦后应开始收起: expanded={expanded:?} collapsing={collapsing:?}"
+    );
+    h.settle();
+    let recollapsed = h.get(Role::MultilineTextInput, "提交说明").rect();
+    assert!(
+        (recollapsed.h - collapsed_rect.h).abs() <= 1.0,
+        "失焦后应恢复到单行高度: collapsed={collapsed_rect:?} recollapsed={recollapsed:?}"
+    );
+    assert_eq!(
+        h.app.commit_message(),
+        "标题\n正文",
+        "失焦收起后不应丢失多行内容"
+    );
+    assert_eq!(
+        h.get(Role::MultilineTextInput, "提交说明")
+            .node
+            .value()
+            .unwrap_or_default(),
+        "标题\n正文"
+    );
+}
+
+#[test]
+fn blurred_multiline_commit_message_shows_first_line_only() {
+    let collapsed_input_pixels = |lines: &[&str]| {
+        let mut h = harness(builtin_app("晴昼"));
+        h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                h.key(Key::Enter);
+            }
+            h.type_text(line);
+        }
+        h.click_at((4.0, 4.0));
+        h.settle();
+        let rect = h.get(Role::MultilineTextInput, "提交说明").rect();
+        let snapshot = h.snapshot();
+        let (x0, y0) = (rect.x.floor() as usize, rect.y.floor() as usize);
+        let (x1, y1) = (
+            (rect.x + rect.w).ceil() as usize,
+            (rect.y + rect.h).ceil() as usize,
+        );
+        let mut pixels = Vec::new();
+        for y in y0..y1.min(snapshot.height as usize) {
+            for x in x0..x1.min(snapshot.width as usize) {
+                pixels.push(snapshot.pixels[y * snapshot.width as usize + x]);
+            }
+        }
+        (rect, pixels)
+    };
+
+    let (first_rect, first_pixels) = collapsed_input_pixels(&["标题"]);
+    let (full_rect, full_pixels) =
+        collapsed_input_pixels(&["标题", "正文第一行", "正文第二行", "正文第三行"]);
+    assert!(
+        (full_rect.h - first_rect.h).abs() <= 1.0,
+        "失焦后多行内容仍应只占单行高度: first={first_rect:?} full={full_rect:?}"
+    );
+    assert_eq!(
+        full_pixels.len(),
+        first_pixels.len(),
+        "两个输入框裁剪区域尺寸应一致"
+    );
+    assert!(
+        full_pixels == first_pixels,
+        "失焦单行应显示第一行，而不是停留在滚动后的后续行"
+    );
+}
+
+#[test]
+fn commit_message_history_selection_keeps_entire_multiline_message() {
+    let mut h = harness(builtin_app("晴昼"));
+    click_row_checkbox(&mut h, LOGO);
+    h.frame();
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
+    h.type_text("标题");
+    h.key(Key::Enter);
+    h.type_text("正文");
+    h.click(Role::Button, "提交");
+    h.frame();
+    h.click(Role::Button, "确认提交（演示）");
+    h.frame();
+    assert_eq!(h.app.commit_message_history(), ["标题\n正文"]);
+
+    // 清空输入后从历史中选择多行条目，应完整填入并保持展开/聚焦。
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
+    h.shortcut(cpui::Shortcut::command('a'));
+    h.key(Key::Backspace);
+    h.frame();
+    h.click(Role::MenuItem, "标题\n正文");
+    h.settle();
+    assert_eq!(h.app.commit_message(), "标题\n正文");
+    assert_eq!(
+        h.get(Role::MultilineTextInput, "提交说明")
+            .node
+            .value()
+            .unwrap_or_default(),
+        "标题\n正文",
+        "从历史选择多行内容后不应丢内容"
+    );
+    assert_eq!(
+        h.focused().and_then(|f| f.name().map(str::to_owned)),
+        Some("提交说明".to_owned()),
+        "选择历史项后输入框应保持聚焦"
+    );
+    let expanded = h.get(Role::MultilineTextInput, "提交说明").rect();
+    assert!(
+        expanded.h >= 70.0,
+        "多行历史填入后输入框应保持展开: {expanded:?}"
+    );
+}
+
+#[test]
+fn ctrl_enter_submits_multiline_commit_message_without_extra_newline() {
+    let mut h = harness(builtin_app("晴昼"));
+    click_row_checkbox(&mut h, LOGO);
+    h.frame();
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
+    h.type_text("标题");
+    h.key(Key::Enter);
+    h.type_text("正文");
+    assert_eq!(h.app.commit_message(), "标题\n正文");
+
+    h.shortcut(cpui::Shortcut::command(Key::Enter));
+    assert!(
+        h.find(Role::Dialog, "确认提交").is_some(),
+        "Ctrl+Enter 应触发提交确认"
+    );
+    assert_eq!(
+        h.app.commit_message(),
+        "标题\n正文",
+        "Ctrl+Enter 不应向多行提交说明追加换行"
+    );
+}
+
+#[test]
 fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     let mut harness = harness(builtin_app("晴昼"));
 
@@ -841,7 +1026,7 @@ fn commit_dialog_validates_checked_items_and_message_then_opens_and_closes() {
     assert!(harness.find(Role::Dialog, "确认提交").is_none());
 
     // 填写说明后按钮可点击并打开确认框。
-    let input = harness.get(Role::TextInput, "提交说明").center();
+    let input = harness.get(Role::MultilineTextInput, "提交说明").center();
     harness.click_at(input);
     harness.type_text("fix: logo missing");
     harness.frame();
@@ -908,7 +1093,7 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     );
 
     // 聚焦输入框时直接显示历史列表；空历史显示禁用占位项。
-    h.click_at(h.get(Role::TextInput, "提交说明").center());
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
     h.frame();
     let empty = h
         .find(Role::MenuItem, "（暂无提交说明历史）")
@@ -924,7 +1109,7 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     );
 
     // 再次聚焦时列表重新显示。
-    h.click_at(h.get(Role::TextInput, "提交说明").center());
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
     h.frame();
     assert!(h.find(Role::MenuItem, "（暂无提交说明历史）").is_some());
 
@@ -937,7 +1122,7 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     );
 
     let commit_with = |h: &mut Harness<WorkbenchApp>, message: &str| {
-        h.click_at(h.get(Role::TextInput, "提交说明").center());
+        h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
         h.shortcut(cpui::Shortcut::command('a'));
         h.type_text(message);
         h.click(Role::Button, "提交");
@@ -959,12 +1144,12 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     assert_eq!(h.app.commit_message_history(), ["修复问题", "更新文档"]);
 
     // 聚焦输入框即可看到历史列表；输入内容按子串过滤（忽略大小写）。
-    h.click_at(h.get(Role::TextInput, "提交说明").center());
+    h.click_at(h.get(Role::MultilineTextInput, "提交说明").center());
     h.shortcut(cpui::Shortcut::command('a'));
     h.type_text("临时内容");
     h.frame();
     assert_eq!(
-        h.get(Role::TextInput, "提交说明")
+        h.get(Role::MultilineTextInput, "提交说明")
             .node
             .value()
             .unwrap_or_default(),
@@ -988,7 +1173,7 @@ fn commit_message_history_dropdown_dedupes_and_manages_entries() {
     h.click(Role::MenuItem, "更新文档");
     h.frame();
     assert_eq!(
-        h.get(Role::TextInput, "提交说明")
+        h.get(Role::MultilineTextInput, "提交说明")
             .node
             .value()
             .unwrap_or_default(),

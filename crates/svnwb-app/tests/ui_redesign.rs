@@ -88,7 +88,7 @@ fn shell_exposes_sidebar_icons_and_theme_tokens() {
     }
     assert!(h.find(Role::CheckBox, "信任自签名证书").is_some());
     assert!(h.find(Role::Button, "提交").is_some());
-    assert!(h.find(Role::TextInput, "提交说明").is_some());
+    assert!(h.find(Role::MultilineTextInput, "提交说明").is_some());
     assert!(h.find(Role::Button, "日志文件").is_none());
     assert!(h.find(Role::Button, "快速勾选").is_some());
 }
@@ -97,7 +97,7 @@ fn shell_exposes_sidebar_icons_and_theme_tokens() {
 fn commit_composer_aligns_input_and_button_on_same_line() {
     let mut h = harness(preview_app(None));
     h.frame();
-    let input = h.get(Role::TextInput, "提交说明").rect();
+    let input = h.get(Role::MultilineTextInput, "提交说明").rect();
     let button = h.get(Role::Button, "提交").rect();
     let input_center_y = input.y + input.h / 2.0;
     let button_center_y = button.y + button.h / 2.0;

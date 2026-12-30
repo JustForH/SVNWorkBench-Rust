@@ -107,7 +107,7 @@ fn text_input_ctrl_a_selects_all_and_typing_replaces() {
     let app = WorkbenchApp::with_registry(Instant::now(), None, registry, "晴昼".into());
     let mut harness = Harness::with(Setup::new().size(1120, 780).theme(Theme::light()), app);
     harness.frame();
-    let input = harness.get(Role::TextInput, "提交说明").center();
+    let input = harness.get(Role::MultilineTextInput, "提交说明").center();
     harness.click_at(input);
     harness.type_text("hello");
     harness.frame();

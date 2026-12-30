@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use cpui::{
     Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
-    Locale, Options, Painter, Place, Rect, Response, Shortcut, Side, Sizing, Style, Theme, Ui,
-    Window, accesskit::Role,
+    Locale, Motion, Options, Painter, Place, Rect, Response, Shortcut, Side, Sizing, Style, Theme,
+    Ui, Window, accesskit::Role,
 };
 use svnwb_config::{
     CAT_WINDOW_DEFAULT_HEIGHT, CAT_WINDOW_DEFAULT_WIDTH, CAT_WINDOW_MAX_HEIGHT,
@@ -778,6 +778,8 @@ struct CommitHistoryDropdownState {
     pressed_inside: bool,
     /// 上一帧浮层矩形，用于判断按下是否落在浮层内。
     panel_rect: Option<Rect>,
+    /// 上一帧提交说明输入框是否聚焦，用于驱动展开/收起过渡。
+    input_focused: bool,
 }
 
 /// 终端命令补全候选项。
@@ -5856,10 +5858,20 @@ impl WorkbenchApp {
     }
 
     fn draw_commit_composer(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
-        let spacing = ui.theme().spacing;
+        let theme = ui.theme();
+        let spacing = theme.spacing;
         let gap = spacing + 2.0;
         let checked = self.changes.checked_count();
         let total = self.changes.len();
+        // 与 CPUI 多行输入相同的行高推导：单行保持原控件高度，聚焦展开为 3 行。
+        let input_font = theme.font_size;
+        let metrics = ui.font_system().metrics(Font::ui(input_font));
+        let line = (metrics.ascent + metrics.descent).ceil();
+        let pad_y = ((theme.control_height - line) / 2.0).max(2.0);
+        let line_advance = (input_font * 1.5).max(line).round();
+        let single_line_height = line + 2.0 * pad_y;
+        let expanded_height = line + 2.0 * line_advance + 2.0 * pad_y;
+        let mut submit_requested = false;
         ui.column()
             .w_fill()
             .bg(color(palette.head_bg))
@@ -5870,18 +5882,46 @@ impl WorkbenchApp {
                 ui.text("提交说明")
                     .text_size(13.0)
                     .text_color(color(palette.muted));
-                ui.row().w_fill().gap(gap).items_center().children(|ui| {
-                    let input_resp = ui
-                        .text_input(&mut self.commit_message)
-                        .w_fill()
-                        .aria_label("提交说明")
-                        .placeholder("描述本次提交（必填）…")
-                        .response();
+                ui.row().w_fill().gap(gap).items_end().children(|ui| {
                     let mut history_ui = ui.local_mut(
                         "commit_history_dropdown",
                         CommitHistoryDropdownState::default,
                         std::mem::take,
                     );
+                    let expand_target = if history_ui.input_focused || history_ui.pressed_inside {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let expand = ui.animate_with(
+                        "commit_message_expand",
+                        expand_target,
+                        Motion::new(0.18).ease_out(),
+                    );
+                    let input_height =
+                        single_line_height + (expanded_height - single_line_height) * expand;
+                    let submit_shortcut = history_ui.input_focused
+                        && ui.input().command
+                        && !ui.input().shift
+                        && ui.input().keys.contains(&Key::Enter);
+                    if submit_shortcut {
+                        ui.take_key(Key::Enter);
+                    }
+                    let input_resp = ui
+                        .text_input(&mut self.commit_message)
+                        .multiline(1)
+                        .h(input_height)
+                        .w_fill()
+                        .aria_label("提交说明")
+                        .placeholder("描述本次提交（必填）…")
+                        .response();
+                    history_ui.input_focused = input_resp.focused();
+                    if !input_resp.focused()
+                        && !history_ui.pressed_inside
+                        && ui.scroll_offset(&input_resp) > 0.0
+                    {
+                        ui.set_scroll_offset(&input_resp, 0.0);
+                    }
                     let pointer_inside_panel = ui.input().pointer.is_some_and(|(x, y)| {
                         history_ui
                             .panel_rect
@@ -5993,9 +6033,17 @@ impl WorkbenchApp {
                         && !self.commit_message.trim().is_empty()
                         && (self.preview_data || self.current_wc().is_some())
                         && !busy;
-                    ui.text(format!("已勾选 {checked} / {total}"))
-                        .text_size(13.5)
-                        .text_color(color(palette.muted));
+                    if submit_shortcut && can_commit {
+                        submit_requested = true;
+                    }
+                    ui.row()
+                        .h(theme.control_height)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(format!("已勾选 {checked} / {total}"))
+                                .text_size(13.5)
+                                .text_color(color(palette.muted));
+                        });
                     if ui
                         .button("提交")
                         .icon(IconName::Commit)
@@ -6004,24 +6052,24 @@ impl WorkbenchApp {
                         .disabled(!can_commit)
                         .clicked()
                     {
-                        if self.preview_data {
-                            if checked == 0 {
-                                self.notify(
-                                    NoticeKind::Warn,
-                                    "请先勾选要提交的条目（默认一条都不勾选）",
-                                );
-                            } else if self.commit_message.trim().is_empty() {
-                                self.notify(NoticeKind::Error, "请填写提交说明");
-                            } else {
-                                self.commit_dialog_open = true;
-                                ui.open_dialog("commit_confirm");
-                            }
-                        } else {
-                            self.on_commit_clicked();
-                        }
+                        submit_requested = true;
                     }
                 });
             });
+        if submit_requested {
+            if self.preview_data {
+                if checked == 0 {
+                    self.notify(NoticeKind::Warn, "请先勾选要提交的条目（默认一条都不勾选）");
+                } else if self.commit_message.trim().is_empty() {
+                    self.notify(NoticeKind::Error, "请填写提交说明");
+                } else {
+                    self.commit_dialog_open = true;
+                    ui.open_dialog("commit_confirm");
+                }
+            } else {
+                self.on_commit_clicked();
+            }
+        }
     }
 
     fn draw_workspace(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
