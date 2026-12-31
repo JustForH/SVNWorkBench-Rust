@@ -17,6 +17,7 @@ use cpui::{
     Style, Theme, Ui, Window, accesskit::Role,
 };
 use svnwb_config::{
+    BROWSER_TREE_DEFAULT_WIDTH, BROWSER_TREE_MAX_WIDTH, BROWSER_TREE_MIN_WIDTH,
     CAT_WINDOW_DEFAULT_HEIGHT, CAT_WINDOW_DEFAULT_WIDTH, CAT_WINDOW_MAX_HEIGHT,
     CAT_WINDOW_MAX_WIDTH, CAT_WINDOW_MIN_HEIGHT, CAT_WINDOW_MIN_WIDTH, COMMAND_HISTORY_LIMIT,
     COMMIT_HISTORY_LIMIT, ConfigStore, DIFF_WINDOW_DEFAULT_HEIGHT, DIFF_WINDOW_DEFAULT_WIDTH,
@@ -77,6 +78,12 @@ const DIFF_WINDOW_POSITION_LIMIT: i32 = 32768;
 const CAT_WINDOW_POSITION_LIMIT: i32 = 32768;
 /// 启动后首次更新检查的延迟：让首帧与工作副本恢复先完成，避免和启动争用网络。
 const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+/// 主界面左侧导航栏展开宽度。
+const SIDEBAR_EXPANDED_WIDTH: f32 = 220.0;
+/// 主界面左侧导航栏折叠为图标栏后的宽度。
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
+/// 左侧导航栏折叠/展开过渡时长（秒）。
+const SIDEBAR_COLLAPSE_SECONDS: f32 = 0.20;
 
 fn human_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -772,6 +779,13 @@ struct BrowserColumnDrag {
     start_layout: BrowserColumnLayout,
 }
 
+/// 左侧目录树宽度拖拽状态。
+#[derive(Debug, Clone, Copy)]
+struct BrowserTreeDrag {
+    start_x: f32,
+    start_width: f32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct BrowserHeaderAction {
     sort_clicked: bool,
@@ -1022,6 +1036,10 @@ pub struct WorkbenchApp {
     registry: ThemeRegistry,
     theme_name: String,
     pending_theme: Option<ThemeAction>,
+    /// 主界面左侧导航栏是否折叠为图标栏（持久化）。
+    sidebar_collapsed: bool,
+    /// 本帧布局后的侧栏宽度，供右侧内容计算可用宽度（随折叠动画变化）。
+    sidebar_rendered_width: f32,
 
     wc_path: String,
     svn_url: String,
@@ -1097,6 +1115,8 @@ pub struct WorkbenchApp {
     browser_dirs: BTreeMap<String, DirLoad>,
     browser_collection_roots: BTreeSet<String>,
     browser_expanded: BTreeSet<String>,
+    /// 右侧进入目录后，等待左侧树布局并滚动到可见区的目标节点。
+    browser_tree_reveal: Option<String>,
     browser_selected: Option<String>,
     browser_loading: bool,
     browser_error: Option<String>,
@@ -1109,6 +1129,10 @@ pub struct WorkbenchApp {
     browser_search: SearchState,
     browser_columns: BrowserColumnLayout,
     browser_column_drag: Option<BrowserColumnDrag>,
+    /// 仓库浏览左侧目录树宽度（逻辑像素，持久化）。
+    browser_tree_width: f32,
+    browser_tree_collapsed: bool,
+    browser_tree_drag: Option<BrowserTreeDrag>,
     browser_ctx_url: Option<String>,
     browser_row_resp: BTreeMap<String, Response>,
     browser_tree_ctx_url: Option<String>,
@@ -1253,6 +1277,16 @@ impl WorkbenchApp {
         let update_auto_check = config
             .as_ref()
             .is_none_or(|store| store.settings().auto_update_check);
+        let sidebar_collapsed = config
+            .as_ref()
+            .is_some_and(|store| store.settings().sidebar_collapsed);
+        let browser_tree_width = config
+            .as_ref()
+            .map(|store| store.settings().browser_tree_width)
+            .unwrap_or(BROWSER_TREE_DEFAULT_WIDTH);
+        let browser_tree_collapsed = config
+            .as_ref()
+            .is_some_and(|store| store.settings().browser_tree_collapsed);
         let (external_open_tx, external_open_rx) = mpsc::channel();
         let (update_check_tx, update_check_rx) = mpsc::channel();
         let (update_download_tx, update_download_rx) = mpsc::channel();
@@ -1282,6 +1316,12 @@ impl WorkbenchApp {
             registry,
             theme_name,
             pending_theme: None,
+            sidebar_collapsed,
+            sidebar_rendered_width: if sidebar_collapsed {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                SIDEBAR_EXPANDED_WIDTH
+            },
             wc_path,
             svn_url,
             wc_entries,
@@ -1340,6 +1380,7 @@ impl WorkbenchApp {
             browser_dirs: BTreeMap::new(),
             browser_collection_roots: BTreeSet::new(),
             browser_expanded: BTreeSet::new(),
+            browser_tree_reveal: None,
             browser_selected: None,
             browser_loading: false,
             browser_error: None,
@@ -1351,6 +1392,9 @@ impl WorkbenchApp {
             browser_search: SearchState::default(),
             browser_columns: BrowserColumnLayout::default(),
             browser_column_drag: None,
+            browser_tree_width: browser_tree_width as f32,
+            browser_tree_collapsed,
+            browser_tree_drag: None,
             browser_ctx_url: None,
             browser_row_resp: BTreeMap::new(),
             browser_tree_ctx_url: None,
@@ -3143,6 +3187,7 @@ impl WorkbenchApp {
         self.browser_url_input = decode_svn_url(&url);
         self.browser_dirs.clear();
         self.browser_expanded.clear();
+        self.browser_tree_reveal = None;
         self.browser_collection_roots.clear();
         self.reset_browser_context();
         self.browser_selected = None;
@@ -3176,6 +3221,24 @@ impl WorkbenchApp {
         self.browser_request_list(url);
     }
 
+    fn browser_expand_tree_ancestors(&mut self, url: &str) {
+        let root = self.browser_root_url.clone();
+        if root.is_empty() {
+            return;
+        }
+        let mut ancestors = Vec::new();
+        let mut cursor = url.to_owned();
+        while let Some(parent) = parent_url_within(&cursor, &root) {
+            ancestors.push(parent.clone());
+            cursor = parent;
+        }
+        // 从靠近根的祖先开始展开并懒加载，保证当前目录在树中逐层出现。
+        for ancestor in ancestors.into_iter().rev() {
+            self.browser_expanded.insert(ancestor.clone());
+            self.browser_ensure_loaded(&ancestor);
+        }
+    }
+
     fn browser_navigate_dir(&mut self, url: &str) {
         let changed_dir = self.browser_url != url;
         self.browser_url = url.to_owned();
@@ -3183,6 +3246,8 @@ impl WorkbenchApp {
         self.browser_selected = Some(url.to_owned());
         if changed_dir {
             self.browser_search = SearchState::default();
+            self.browser_tree_reveal = Some(url.to_owned());
+            self.browser_expand_tree_ancestors(url);
         }
         self.browser_column_drag = None;
         self.reset_browser_context();
@@ -3797,6 +3862,7 @@ impl WorkbenchApp {
         self.browser_dirs.clear();
         self.browser_collection_roots.clear();
         self.browser_expanded.clear();
+        self.browser_tree_reveal = None;
         self.browser_selected = None;
         self.browser_loading = false;
         self.browser_error = None;
@@ -5453,7 +5519,7 @@ impl WorkbenchApp {
         action
     }
 
-    /// 侧栏自绘项（图标 + 文字 + 可选计数），左侧对齐，整体注册为按钮。
+    /// 侧栏自绘项（图标 + 文字 + 可选计数）；折叠为图标栏时居中放大图标并显示悬停提示。
     fn sidebar_item(
         ui: &mut Ui<'_>,
         palette: &Palette,
@@ -5461,10 +5527,16 @@ impl WorkbenchApp {
         label: &str,
         badge: Option<usize>,
         active: bool,
+        collapsed: bool,
     ) -> bool {
-        let row_height = ui.theme().row_height;
+        let row_height = if collapsed {
+            ui.theme().row_height.max(40.0)
+        } else {
+            ui.theme().row_height
+        };
         let palette = palette.clone();
         let label = label.to_owned();
+        let paint_label = label.clone();
         let response = ui
             .canvas(Sizing::FILL, row_height)
             .aria_role(Role::Button)
@@ -5474,11 +5546,42 @@ impl WorkbenchApp {
                 let hovered = p.response().hovered();
                 if active || hovered {
                     let bg = if active {
-                        palette.up_cur_bg
+                        if collapsed {
+                            palette.accent_fill
+                        } else {
+                            palette.up_cur_bg
+                        }
                     } else {
                         palette.hover_bg
                     };
                     p.rounded(Rect::new(0.0, 0.0, w, h), 7.0, color(bg));
+                }
+                if collapsed {
+                    let icon_color = if active {
+                        palette.on_accent
+                    } else if hovered {
+                        palette.text
+                    } else {
+                        palette.muted.mix(palette.text, 0.30)
+                    };
+                    let size = 22.0;
+                    p.icon(
+                        icon,
+                        Rect::new((w - size) / 2.0, (h - size) / 2.0, size, size),
+                        color(icon_color),
+                    );
+                    if badge.is_some_and(|count| count > 0) {
+                        p.rounded(
+                            Rect::new((w - 13.0).max(0.0), 6.0, 7.0, 7.0),
+                            3.5,
+                            color(if active {
+                                palette.on_accent
+                            } else {
+                                palette.warning
+                            }),
+                        );
+                    }
+                    return;
                 }
                 let icon_color = if active {
                     palette.accent
@@ -5497,7 +5600,12 @@ impl WorkbenchApp {
                 } else {
                     FontWeight::NORMAL
                 });
-                p.text(font, (36.0, (h - 20.0) / 2.0), &label, color(palette.text));
+                p.text(
+                    font,
+                    (36.0, (h - 20.0) / 2.0),
+                    &paint_label,
+                    color(palette.text),
+                );
                 if let Some(count) = badge {
                     let text = count.to_string();
                     let f = Font::ui(13.0);
@@ -5517,6 +5625,9 @@ impl WorkbenchApp {
                     );
                 }
             });
+        if collapsed {
+            ui.tooltip(&response, label.as_str());
+        }
         response.clicked()
     }
 
@@ -5544,6 +5655,7 @@ impl WorkbenchApp {
     }
 
     /// 侧栏工作副本下拉选择器：主行显示别名（未设置时为文件夹名），小字附完整路径。
+    #[allow(clippy::too_many_arguments)]
     fn sidebar_wc_selector(
         ui: &mut Ui<'_>,
         palette: &Palette,
@@ -5552,6 +5664,7 @@ impl WorkbenchApp {
         pinned: bool,
         loading: bool,
         loading_phase: f32,
+        collapsed: bool,
     ) -> Response {
         let palette = palette.clone();
         let title = title.to_owned();
@@ -5561,7 +5674,7 @@ impl WorkbenchApp {
         } else {
             format!("切换工作副本 · {path}")
         };
-        ui.canvas(Sizing::FILL, 58.0)
+        ui.canvas(Sizing::FILL, if collapsed { 44.0 } else { 58.0 })
             .aria_role(Role::Button)
             .aria_label(title.as_str())
             .aria_description(description)
@@ -5584,6 +5697,36 @@ impl WorkbenchApp {
                     8.0,
                     color(bg),
                 );
+                if collapsed {
+                    if loading {
+                        Self::paint_spinner(
+                            p,
+                            (w / 2.0, h / 2.0),
+                            20.0,
+                            loading_phase,
+                            color(palette.accent),
+                        );
+                    } else {
+                        let size = 24.0;
+                        p.icon(
+                            IconName::FolderOpen,
+                            Rect::new((w - size) / 2.0, (h - size) / 2.0, size, size),
+                            color(if hovered {
+                                palette.text
+                            } else {
+                                palette.accent
+                            }),
+                        );
+                    }
+                    if pinned {
+                        p.icon(
+                            IconName::Pin,
+                            Rect::new((w - 13.0).max(0.0), 4.0, 10.0, 10.0),
+                            color(palette.accent),
+                        );
+                    }
+                    return;
+                }
                 p.icon(
                     IconName::FolderOpen,
                     Rect::new(10.0, (h - 22.0) / 2.0, 22.0, 22.0),
@@ -5672,10 +5815,21 @@ impl WorkbenchApp {
         let selector_pinned = current_entry.as_ref().is_some_and(|entry| entry.pinned);
         let wc_loading = self.wc_loading_notice.is_some();
         let loading_phase = self.started_at.elapsed().as_secs_f32();
+        let mut toggle_sidebar = false;
+        let collapse_t = ui.animate_with(
+            "sidebar_collapse",
+            if self.sidebar_collapsed { 1.0 } else { 0.0 },
+            Motion::new(SIDEBAR_COLLAPSE_SECONDS).ease_in_out(),
+        );
+        let sidebar_width = SIDEBAR_EXPANDED_WIDTH
+            + (SIDEBAR_COLLAPSED_WIDTH - SIDEBAR_EXPANDED_WIDTH) * collapse_t;
+        self.sidebar_rendered_width = sidebar_width;
+        let collapsed = self.sidebar_collapsed;
 
         ui.column()
-            .w(220.0)
+            .w(sidebar_width)
             .h_fill()
+            .overflow_hidden()
             .bg(color(palette.card_bg))
             .border(1.0, color(palette.border))
             .rounded(12.0)
@@ -5691,7 +5845,16 @@ impl WorkbenchApp {
                     selector_pinned,
                     wc_loading,
                     loading_phase,
+                    collapsed,
                 );
+                if collapsed {
+                    let tip = if selector_path.is_empty() {
+                        selector_name.clone()
+                    } else {
+                        format!("{selector_name} · {selector_path}")
+                    };
+                    ui.tooltip(&selector_resp, tip);
+                }
                 let _ = ui.dropdown_menu(&selector_resp).w(272.0).children(|ui| {
                     if wc_entries.is_empty() {
                         ui.menu_item("（暂无工作副本记录）").disabled(true);
@@ -5820,7 +5983,9 @@ impl WorkbenchApp {
                 });
                 ui.container(Style::column().h(4.0)).children(|_| {});
                 ui.separator();
-                Self::section_label(ui, palette, "导航");
+                if !collapsed {
+                    Self::section_label(ui, palette, "导航");
+                }
                 if Self::sidebar_item(
                     ui,
                     palette,
@@ -5828,6 +5993,7 @@ impl WorkbenchApp {
                     "工作副本",
                     Some(change_count),
                     !browser_open,
+                    collapsed,
                 ) {
                     self.browser_open = false;
                 }
@@ -5838,44 +6004,126 @@ impl WorkbenchApp {
                     "仓库浏览",
                     None,
                     browser_open,
+                    collapsed,
                 ) {
                     self.open_browser();
                 }
-                if Self::sidebar_item(ui, palette, IconName::History, "显示日志", None, false) {
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    IconName::History,
+                    "显示日志",
+                    None,
+                    false,
+                    collapsed,
+                ) {
                     open_log = true;
                 }
                 ui.container(Style::column().h(4.0)).children(|_| {});
-                Self::section_label(ui, palette, "快速操作");
-                if Self::sidebar_item(ui, palette, IconName::Sync, "更新", None, false) {
+                if !collapsed {
+                    Self::section_label(ui, palette, "快速操作");
+                }
+                if Self::sidebar_item(ui, palette, IconName::Sync, "更新", None, false, collapsed)
+                {
                     self.on_update_clicked();
                 }
-                if Self::sidebar_item(ui, palette, IconName::FilePlus, "添加", None, false) {
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    IconName::FilePlus,
+                    "添加",
+                    None,
+                    false,
+                    collapsed,
+                ) {
                     self.on_add_clicked();
                 }
-                if Self::sidebar_item(ui, palette, IconName::Rollback, "还原", None, false) {
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    IconName::Rollback,
+                    "还原",
+                    None,
+                    false,
+                    collapsed,
+                ) {
                     self.on_revert_clicked();
                 }
-                if Self::sidebar_item(ui, palette, IconName::Trash, "删除", None, false) {
+                if Self::sidebar_item(ui, palette, IconName::Trash, "删除", None, false, collapsed)
+                {
                     self.on_delete_clicked();
                 }
-                if Self::sidebar_item(ui, palette, IconName::Lock, "锁定", None, false) {
+                if Self::sidebar_item(ui, palette, IconName::Lock, "锁定", None, false, collapsed)
+                {
                     self.open_lock_dialog(LockDialogAction::Lock);
                 }
-                if Self::sidebar_item(ui, palette, IconName::Unlock, "解锁", None, false) {
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    IconName::Unlock,
+                    "解锁",
+                    None,
+                    false,
+                    collapsed,
+                ) {
                     self.open_lock_dialog(LockDialogAction::Unlock);
                 }
                 ui.spacer();
                 ui.separator();
-                if ui
-                    .checkbox(&mut self.trust_cert, "信任自签名证书")
-                    .changed()
-                {
-                    toggle_trust = true;
+                if collapsed {
+                    if Self::sidebar_item(
+                        ui,
+                        palette,
+                        IconName::ShieldCheck,
+                        "信任自签名证书",
+                        None,
+                        self.trust_cert,
+                        true,
+                    ) {
+                        self.trust_cert = !self.trust_cert;
+                        toggle_trust = true;
+                    }
+                } else {
+                    if ui
+                        .checkbox(&mut self.trust_cert, "信任自签名证书")
+                        .changed()
+                    {
+                        toggle_trust = true;
+                    }
+                    ui.text("极简主题 · 简洁工作台")
+                        .text_size(12.0)
+                        .text_color(color(palette.dim));
                 }
-                ui.text("极简主题 · 简洁工作台")
-                    .text_size(12.0)
-                    .text_color(color(palette.dim));
+                if Self::sidebar_item(
+                    ui,
+                    palette,
+                    if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronLeft
+                    },
+                    if collapsed {
+                        "展开侧栏"
+                    } else {
+                        "折叠侧栏"
+                    },
+                    None,
+                    false,
+                    collapsed,
+                ) {
+                    toggle_sidebar = true;
+                }
             });
+        if toggle_sidebar {
+            let collapsed = !self.sidebar_collapsed;
+            self.sidebar_collapsed = collapsed;
+            if let Some(config) = &mut self.config
+                && let Err(err) = config.set_sidebar_collapsed(collapsed)
+            {
+                self.append_log(LogKind::Warn, format!("保存侧栏折叠状态失败: {err}"));
+            }
+            ui.request_repaint();
+        }
         if toggle_trust {
             self.hub.set_trust_server_cert(self.trust_cert);
             self.persist_trust();
@@ -7162,13 +7410,39 @@ impl WorkbenchApp {
                 self.browser_column_drag = Some(drag);
             }
         }
+        // 左侧目录树宽度拖拽：实时收敛到最小/最大范围，松手后落盘。
+        let mut tree_drag_was_active = false;
+        let mut tree_drag_persist: Option<f32> = None;
+        if let Some(drag) = self.browser_tree_drag.take() {
+            tree_drag_was_active = true;
+            if let Some((x, _)) = pointer {
+                self.browser_tree_width = (drag.start_width + (x - drag.start_x))
+                    .clamp(BROWSER_TREE_MIN_WIDTH as f32, BROWSER_TREE_MAX_WIDTH as f32);
+            }
+            if ui.input().down {
+                self.browser_tree_drag = Some(drag);
+            } else {
+                tree_drag_persist = Some(self.browser_tree_width);
+            }
+        }
+        let tree_collapsed = self.browser_tree_collapsed;
+        let tree_width = self.browser_tree_width;
         let columns_snapshot = self.browser_columns.clone();
-        // 右侧列表面板内宽 = 窗口宽 - 外层左右边距(20) - 侧栏(220) - 间距(10) -
-        // 工作区卡片内边距(28) - 左侧目录树(236) - 间距(10) - 列表左右内边距(16)。
+        // 右侧列表面板内宽 = 窗口宽 - 外层左右边距(20) - 侧栏实际宽度 - 间距(10) -
+        // 工作区卡片内边距(28) - 左侧目录树与可拖拽分隔条 - 列表左右内边距(16)。
         // 不用 available_width：仓库浏览首次打开时该控件尚未测量，会暂时返回窗口宽并撑宽布局。
-        const BROWSER_COLUMN_CHROME: f32 = 20.0 + 220.0 + 10.0 + 28.0 + 236.0 + 10.0 + 16.0;
+        let browser_columns_chrome = 20.0
+            + self.sidebar_rendered_width
+            + 10.0
+            + 28.0
+            + if tree_collapsed {
+                0.0
+            } else {
+                tree_width + 10.0
+            }
+            + 16.0;
         let (window_width, _) = ui.window_size();
-        let header_available = (window_width - BROWSER_COLUMN_CHROME).max(0.0);
+        let header_available = (window_width - browser_columns_chrome).max(0.0);
         ui.column().w_fill().h_fill().gap(10.0).children(|ui| {
             // 页头
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
@@ -7369,6 +7643,11 @@ impl WorkbenchApp {
 
             // 左树右列表
             let tree_rows = self.browser_tree_rows();
+            let tree_reveal_target = self.browser_tree_reveal.clone();
+            let tree_reveal_row = tree_reveal_target
+                .as_deref()
+                .and_then(|target| tree_rows.iter().position(|(url, ..)| url == target));
+            let mut tree_reveal_visible = false;
             let sort_state = self.browser_sort;
             let mut sort_clicked: Option<BrowserSortColumn> = None;
             let mut tree_actions: Vec<(bool, String)> = Vec::new();
@@ -7388,152 +7667,210 @@ impl WorkbenchApp {
             let mut selected_url = self.browser_selected.clone();
             let loading = self.browser_loading;
             let error = self.browser_error.clone();
-            ui.row().w_fill().h_fill().gap(10.0).children(|ui| {
-                // 左侧目录树
-                ui.column()
-                    .w(236.0)
-                    .h_fill()
-                    .bg(color(palette.popup_bg))
-                    .border(1.0, color(palette.border))
-                    .rounded(10.0)
-                    .p(6.0)
-                    .gap(2.0)
-                    .children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .h(24.0)
-                            .px(6.0)
-                            .gap(6.0)
-                            .items_center()
-                            .children(|ui| {
-                                ui.icon(IconName::ListTree)
-                                    .size(13.0)
-                                    .text_color(color(palette.dim));
-                                ui.text("目录")
-                                    .text_size(13.0)
-                                    .text_color(color(palette.dim));
-                            });
-                        if self.browser_root_url.is_empty() {
-                            ui.container(
-                                Style::column()
-                                    .fill()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(6.0),
-                            )
-                            .children(|ui| {
-                                ui.icon(IconName::FolderOpen)
-                                    .size(28.0)
-                                    .text_color(color(palette.dim));
-                                ui.text("输入地址并点“转到”开始浏览")
+            let mut tree_drag_start: Option<(f32, f32)> = None;
+            let mut toggle_tree: Option<bool> = None;
+            ui.row().w_fill().h_fill().gap(0.0).children(|ui| {
+                // 左侧目录树（折叠时完全隐藏，右侧列表占满全宽）
+                if !tree_collapsed {
+                    ui.column()
+                        .w(tree_width)
+                        .h_fill()
+                        .bg(color(palette.popup_bg))
+                        .border(1.0, color(palette.border))
+                        .rounded(10.0)
+                        .p(6.0)
+                        .gap(2.0)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .h(24.0)
+                                .px(6.0)
+                                .gap(6.0)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::ListTree)
+                                        .size(13.0)
+                                        .text_color(color(palette.dim));
+                                    ui.text("目录")
+                                        .text_size(13.0)
+                                        .text_color(color(palette.dim));
+                                    ui.spacer();
+                                    if ui
+                                        .button("折叠目录树")
+                                        .icon(IconName::ChevronLeft)
+                                        .ghost()
+                                        .small()
+                                        .icon_only()
+                                        .tooltip("折叠目录树")
+                                        .clicked()
+                                    {
+                                        toggle_tree = Some(true);
+                                    }
+                                });
+                            if self.browser_root_url.is_empty() {
+                                ui.container(
+                                    Style::column()
+                                        .fill()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(6.0),
+                                )
+                                .children(|ui| {
+                                    ui.icon(IconName::FolderOpen)
+                                        .size(28.0)
+                                        .text_color(color(palette.dim));
+                                    ui.text("输入地址并点“转到”开始浏览")
+                                        .text_size(13.5)
+                                        .text_color(color(palette.muted));
+                                });
+                                return;
+                            }
+                            if tree_rows.is_empty() {
+                                ui.text("（暂无目录）")
                                     .text_size(13.5)
                                     .text_color(color(palette.muted));
-                            });
-                            return;
-                        }
-                        if tree_rows.is_empty() {
-                            ui.text("（暂无目录）")
-                                .text_size(13.5)
-                                .text_color(color(palette.muted));
-                            return;
-                        }
-                        let _ = ui
-                            .list(tree_rows.len())
-                            .row_height(browser_row_height - 4.0)
-                            .fill()
-                            .show(|ui, row| {
-                                let (url, label, depth, expanded, is_loading, collection) =
-                                    &tree_rows[row];
-                                let is_current = mismatch_url == *url;
-                                let bg = if is_current {
-                                    palette.up_cur_bg
-                                } else {
-                                    palette.popup_bg
-                                };
-                                let ((arrow_resp, btn_resp), resp) = ui
-                                    .row()
-                                    .w_fill()
-                                    .h(30.0)
-                                    .gap(3.0)
-                                    .items_center()
-                                    .rounded(6.0)
-                                    .bg(color(bg))
-                                    .children_with_response(|ui| {
-                                        ui.container(Style::row().w(*depth as f32 * 13.0))
-                                            .children(|_| {});
-                                        let arrow_icon = if *is_loading {
-                                            IconName::Loader
-                                        } else if *expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        };
-                                        let arrow_resp = ui
-                                            .button(if *expanded { "折叠" } else { "展开" })
-                                            .icon(arrow_icon)
-                                            .ghost()
-                                            .small()
-                                            .icon_only()
-                                            .tooltip(if *expanded {
-                                                "折叠目录"
+                                return;
+                            }
+                            let tree_list = ui
+                                .list(tree_rows.len())
+                                .row_height(browser_row_height - 4.0)
+                                .fill()
+                                .show(|ui, row| {
+                                    let (url, label, depth, expanded, is_loading, collection) =
+                                        &tree_rows[row];
+                                    let is_current = mismatch_url == *url;
+                                    let bg = if is_current {
+                                        palette.up_cur_bg
+                                    } else {
+                                        palette.popup_bg
+                                    };
+                                    let ((arrow_resp, btn_resp), resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(30.0)
+                                        .gap(3.0)
+                                        .items_center()
+                                        .rounded(6.0)
+                                        .bg(color(bg))
+                                        .children_with_response(|ui| {
+                                            ui.container(Style::row().w(*depth as f32 * 13.0))
+                                                .children(|_| {});
+                                            let arrow_icon = if *is_loading {
+                                                IconName::Loader
+                                            } else if *expanded {
+                                                IconName::ChevronDown
                                             } else {
-                                                "展开目录"
+                                                IconName::ChevronRight
+                                            };
+                                            let arrow_resp = ui
+                                                .button(if *expanded { "折叠" } else { "展开" })
+                                                .icon(arrow_icon)
+                                                .ghost()
+                                                .small()
+                                                .icon_only()
+                                                .tooltip(if *expanded {
+                                                    "折叠目录"
+                                                } else {
+                                                    "展开目录"
+                                                })
+                                                .response();
+                                            if arrow_resp.secondary_clicked() {
+                                                tree_ctx_new =
+                                                    Some((url.clone(), BrowserTreePart::Arrow));
+                                            } else if arrow_resp.clicked() {
+                                                tree_actions.push((true, url.clone()));
+                                            }
+                                            ui.icon(if *expanded {
+                                                IconName::FolderOpen
+                                            } else {
+                                                IconName::Folder
                                             })
-                                            .response();
-                                        if arrow_resp.secondary_clicked() {
-                                            tree_ctx_new =
-                                                Some((url.clone(), BrowserTreePart::Arrow));
-                                        } else if arrow_resp.clicked() {
-                                            tree_actions.push((true, url.clone()));
-                                        }
-                                        ui.icon(if *expanded {
-                                            IconName::FolderOpen
-                                        } else {
-                                            IconName::Folder
-                                        })
-                                        .size(15.0)
-                                        .text_color(
-                                            color(if *collection {
+                                            .size(15.0)
+                                            .text_color(color(if *collection {
                                                 palette.warning
                                             } else if is_current {
                                                 palette.accent
                                             } else {
                                                 palette.folder
-                                            }),
-                                        );
-                                        let btn =
-                                            ui.button(label.as_str()).ghost().small().response();
-                                        if btn.secondary_clicked() {
-                                            tree_ctx_new =
-                                                Some((url.clone(), BrowserTreePart::Label));
-                                        } else if btn.clicked() {
-                                            if btn.clicks() >= 2 {
-                                                tree_actions.push((true, url.clone()));
-                                            } else {
-                                                tree_actions.push((false, url.clone()));
+                                            }));
+                                            let btn = ui
+                                                .button(label.as_str())
+                                                .ghost()
+                                                .small()
+                                                .response();
+                                            if btn.secondary_clicked() {
+                                                tree_ctx_new =
+                                                    Some((url.clone(), BrowserTreePart::Label));
+                                            } else if btn.clicked() {
+                                                if btn.clicks() >= 2 {
+                                                    tree_actions.push((true, url.clone()));
+                                                } else {
+                                                    tree_actions.push((false, url.clone()));
+                                                }
                                             }
+                                            (arrow_resp, btn)
+                                        });
+                                    tree_resp.insert(
+                                        url.clone(),
+                                        BrowserTreeResponses {
+                                            row: resp,
+                                            label: btn_resp,
+                                            arrow: arrow_resp,
+                                        },
+                                    );
+                                    if resp.secondary_clicked() {
+                                        tree_ctx_new = Some((url.clone(), BrowserTreePart::Row));
+                                    } else if resp.clicked() {
+                                        if resp.clicks() >= 2 {
+                                            tree_actions.push((true, url.clone()));
+                                        } else {
+                                            tree_actions.push((false, url.clone()));
                                         }
-                                        (arrow_resp, btn)
-                                    });
-                                tree_resp.insert(
-                                    url.clone(),
-                                    BrowserTreeResponses {
-                                        row: resp,
-                                        label: btn_resp,
-                                        arrow: arrow_resp,
-                                    },
-                                );
-                                if resp.secondary_clicked() {
-                                    tree_ctx_new = Some((url.clone(), BrowserTreePart::Row));
-                                } else if resp.clicked() {
-                                    if resp.clicks() >= 2 {
-                                        tree_actions.push((true, url.clone()));
-                                    } else {
-                                        tree_actions.push((false, url.clone()));
                                     }
-                                }
-                            });
-                    });
+                                });
+                            if let Some(row) = tree_reveal_row {
+                                ui.scroll_to_row(&tree_list, row);
+                            }
+                            if let Some(target) = &tree_reveal_target {
+                                tree_reveal_visible = tree_resp.contains_key(target);
+                            }
+                        });
+                    // 目录树与右侧列表之间的可拖拽分隔条
+                    let handle_palette = palette.clone();
+                    let handle_active = tree_drag_was_active;
+                    let handle = ui
+                        .canvas(10.0, Sizing::FILL)
+                        .aria_role(Role::Splitter)
+                        .aria_label("调整目录树宽度")
+                        .paint(move |p| {
+                            let (w, h) = p.size();
+                            let hovered = p.response().hovered();
+                            let active = handle_active || hovered;
+                            let line_color = if handle_active {
+                                handle_palette.accent
+                            } else if hovered {
+                                handle_palette.border_strong
+                            } else {
+                                handle_palette.border
+                            };
+                            let line_w = if active { 3.0 } else { 2.0 };
+                            let line_h = if active { 48.0 } else { 32.0 };
+                            p.rounded(
+                                Rect::new((w - line_w) / 2.0, (h - line_h) / 2.0, line_w, line_h),
+                                line_w / 2.0,
+                                color(line_color),
+                            );
+                        });
+                    if handle_active || handle.hovered() {
+                        ui.set_cursor(CursorIcon::ResizeHorizontal);
+                    }
+                    if !handle_active
+                        && handle.pressed()
+                        && let Some((x, _)) = ui.pointer()
+                    {
+                        tree_drag_start = Some((x, tree_width));
+                    }
+                }
                 // 右侧条目列表
                 let ((), right_resp) = ui
                     .column()
@@ -7553,6 +7890,18 @@ impl WorkbenchApp {
                             .gap(6.0)
                             .items_center()
                             .children(|ui| {
+                                if tree_collapsed
+                                    && ui
+                                        .button("展开目录树")
+                                        .icon(IconName::ChevronRight)
+                                        .ghost()
+                                        .small()
+                                        .icon_only()
+                                        .tooltip("展开目录树")
+                                        .clicked()
+                                {
+                                    toggle_tree = Some(false);
+                                }
                                 let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
                                 let input = ui
                                     .text_input(&mut self.browser_search.query)
@@ -7622,6 +7971,43 @@ impl WorkbenchApp {
                                     if input.submitted() && total > 0 {
                                         search_open_item =
                                             Some(visible[self.browser_search.current].clone());
+                                    }
+                                } else {
+                                    let up = ui.key_pressed(Key::Up);
+                                    let down = ui.key_pressed(Key::Down);
+                                    if up || down {
+                                        if total > 0 {
+                                            let selected_index =
+                                                self.browser_selected.as_deref().and_then(|sel| {
+                                                    visible.iter().position(|item| item.url == sel)
+                                                });
+                                            let next = if down {
+                                                selected_index.map_or(0, |i| (i + 1).min(total - 1))
+                                            } else {
+                                                selected_index
+                                                    .map_or(total - 1, |i| i.saturating_sub(1))
+                                            };
+                                            self.browser_selected = Some(visible[next].url.clone());
+                                            scroll_row = Some(next);
+                                            ui.request_repaint();
+                                        }
+                                        // 键盘已交给右侧列表，移走侧栏/按钮上残留的焦点，避免 Enter 被旧控件截获。
+                                        ui.clear_focus();
+                                    } else if ui.key_pressed(Key::Enter) {
+                                        let selected_index =
+                                            self.browser_selected.as_deref().and_then(|sel| {
+                                                visible.iter().position(|item| item.url == sel)
+                                            });
+                                        if let Some(index) = selected_index {
+                                            search_open_item = Some(visible[index].clone());
+                                        }
+                                    }
+                                    if (ui.key_pressed(Key::Backspace)
+                                        || ui.shortcut_pressed(Shortcut::new(Key::Left).alt()))
+                                        && parent_url.is_some()
+                                    {
+                                        parent_go = true;
+                                        ui.clear_focus();
                                     }
                                 }
                                 selected_url = self.browser_selected.clone();
@@ -7871,6 +8257,33 @@ impl WorkbenchApp {
             self.browser_tree_resp = tree_resp;
             self.browser_card_resp = card_resp;
             self.browser_list_resp = list_resp;
+            if let Some((start_x, start_width)) = tree_drag_start {
+                self.browser_tree_drag = Some(BrowserTreeDrag {
+                    start_x,
+                    start_width,
+                });
+            }
+            if let Some(width) = tree_drag_persist
+                && let Some(config) = &mut self.config
+                && let Err(err) = config.set_browser_tree_width(width.round() as i32)
+            {
+                self.append_log(LogKind::Warn, format!("保存目录树宽度失败: {err}"));
+            }
+            if let Some(collapsed) = toggle_tree {
+                self.browser_tree_collapsed = collapsed;
+                self.browser_tree_drag = None;
+                if let Some(config) = &mut self.config
+                    && let Err(err) = config.set_browser_tree_collapsed(collapsed)
+                {
+                    self.append_log(LogKind::Warn, format!("保存目录树折叠状态失败: {err}"));
+                }
+                ui.request_repaint();
+            }
+            if self.browser_tree_reveal.is_some()
+                && (tree_reveal_visible || (tree_reveal_row.is_none() && !self.browser_busy()))
+            {
+                self.browser_tree_reveal = None;
+            }
             if reset_columns {
                 self.browser_columns.reset();
                 self.browser_column_drag = None;

@@ -571,3 +571,93 @@ fn old_recent_wc_paths_config_migrates_into_sidebar_with_alias_management() {
     let other_rect = h.get(Role::MenuItem, "wc-main").rect();
     assert!(pinned_rect.y < other_rect.y);
 }
+
+#[test]
+fn sidebar_collapses_to_icon_rail_with_tooltips_and_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let legacy = tmp.path().join("legacy.json");
+    let store = ConfigStore::load_from(&cfg, &legacy).unwrap();
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    let app = WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(store))
+        .with_preview_data();
+    let mut h = harness(app);
+    h.frame();
+
+    assert!(h.find(Role::Button, "折叠侧栏").is_some());
+    let expanded_item = h.get(Role::Button, "工作副本").rect();
+    let expanded_selector = h.get(Role::Button, "尚未设置工作副本").rect();
+    assert!(
+        expanded_item.w > 150.0,
+        "展开态导航项应铺满侧栏: {expanded_item:?}"
+    );
+    assert!(expanded_selector.w > 150.0);
+    assert!(h.find(Role::Label, "导航").is_some());
+    assert!(h.find(Role::Label, "快速操作").is_some());
+    assert!(h.find(Role::Label, "极简主题 · 简洁工作台").is_some());
+    assert!(h.find(Role::CheckBox, "信任自签名证书").is_some());
+
+    h.click(Role::Button, "折叠侧栏");
+    h.frame();
+    assert!(h.find(Role::Button, "展开侧栏").is_some());
+    assert!(h.find(Role::Button, "折叠侧栏").is_none());
+    let collapsed_item = h.get(Role::Button, "工作副本").rect();
+    let collapsed_selector = h.get(Role::Button, "尚未设置工作副本").rect();
+    assert!(
+        collapsed_item.w <= 60.0 && collapsed_selector.w <= 60.0,
+        "折叠后应为窄图标栏：item={collapsed_item:?} selector={collapsed_selector:?}"
+    );
+    // 图标模式下隐藏文字/分区标题/页脚与常规复选框，保留可访问名称与图标按钮。
+    assert!(h.find(Role::Label, "导航").is_none());
+    assert!(h.find(Role::Label, "快速操作").is_none());
+    assert!(h.find(Role::Label, "极简主题 · 简洁工作台").is_none());
+    assert!(h.find(Role::CheckBox, "信任自签名证书").is_none());
+    assert!(h.find(Role::Button, "信任自签名证书").is_some());
+    for name in [
+        "工作副本",
+        "仓库浏览",
+        "显示日志",
+        "更新",
+        "添加",
+        "还原",
+        "删除",
+        "锁定",
+        "解锁",
+    ] {
+        let item = h
+            .find(Role::Button, name)
+            .unwrap_or_else(|| panic!("折叠后缺少图标按钮: {name}"))
+            .rect();
+        assert!(item.w <= 60.0, "图标按钮 {name} 应占满窄栏宽度: {item:?}");
+    }
+    let saved = ConfigStore::load_from(&cfg, &legacy).unwrap();
+    assert!(saved.settings().sidebar_collapsed);
+
+    // 重启后保持折叠；悬停图标模式项显示名称提示。
+    drop(h);
+    let registry = ThemeRegistry::load_from_dir(Path::new("/nonexistent-svnwb-themes-for-tests"));
+    let app2 =
+        WorkbenchApp::with_config(Instant::now(), None, registry, String::new(), Some(saved))
+            .with_preview_data();
+    let mut h2 = harness(app2);
+    h2.frame();
+    assert!(h2.find(Role::Button, "展开侧栏").is_some());
+    let collapsed_restart = h2.get(Role::Button, "仓库浏览").rect();
+    assert!(collapsed_restart.w <= 60.0);
+    let point = h2.get(Role::Button, "仓库浏览").center();
+    h2.move_to(point);
+    h2.advance(Duration::from_millis(160));
+    assert!(
+        h2.find(Role::Label, "仓库浏览").is_some(),
+        "折叠态图标悬停应显示名称 tooltip"
+    );
+
+    // 底部按钮一键盘展开并持久化。
+    h2.click(Role::Button, "展开侧栏");
+    h2.frame();
+    assert!(h2.find(Role::Button, "折叠侧栏").is_some());
+    assert!(h2.get(Role::Button, "工作副本").rect().w > 150.0);
+    assert!(h2.find(Role::CheckBox, "信任自签名证书").is_some());
+    let saved = ConfigStore::load_from(&cfg, &legacy).unwrap();
+    assert!(!saved.settings().sidebar_collapsed);
+}

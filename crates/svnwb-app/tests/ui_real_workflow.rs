@@ -14,7 +14,7 @@ use cpui_test::Role;
 use support::Harness;
 use svnwb_app::WorkbenchApp;
 use svnwb_app::theme_registry::ThemeRegistry;
-use svnwb_config::ConfigStore;
+use svnwb_config::{BROWSER_TREE_MAX_WIDTH, BROWSER_TREE_MIN_WIDTH, ConfigStore};
 use svnwb_svn::{Hub, HubOptions};
 
 fn have_tool(name: &str) -> bool {
@@ -1241,7 +1241,13 @@ fn repo_browser_parent_row_blank_and_tree_context_actions() {
         app.browser_item_names().len() == 3
     });
 
-    // 左侧目录树：展开后可右键、可双击进入。
+    // 左侧目录树：右侧导航后根节点已自动展开；仍可手动折叠/展开，并可右键、双击进入。
+    h.click(Role::Button, "折叠");
+    h.advance(Duration::from_millis(80));
+    assert!(
+        h.find(Role::Button, "sub").is_none(),
+        "折叠根节点后应隐藏子目录"
+    );
     h.click(Role::Button, "展开");
     h.advance(Duration::from_millis(80));
     assert!(h.find(Role::Button, "sub").is_some(), "展开后应显示子目录");
@@ -1436,6 +1442,334 @@ fn repo_browser_search_and_resizable_columns() {
     assert!(
         (suffix_reset.x - suffix_before.x).abs() < 3.0,
         "双击分隔线应恢复默认列宽：before={suffix_before:?} reset={suffix_reset:?}"
+    );
+}
+
+#[test]
+fn repo_browser_keyboard_navigation() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping browser keyboard UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+
+    h.click(Role::Button, "仓库浏览");
+    pump_browser(&mut h, "root", |app| {
+        app.browser_open() && app.browser_item_names().len() == 2
+    });
+    h.click(Role::Button, "名称");
+    h.advance(Duration::from_millis(60));
+    assert_eq!(
+        h.app.browser_item_names(),
+        vec![("a.txt".to_owned(), false), ("sub".to_owned(), true)]
+    );
+    assert!(h.get(Role::Button, "检出到…").node.is_disabled());
+
+    // 搜索框空闲时仍由输入框拥有按键，不应驱动右侧列表。
+    h.click_at(h.get(Role::TextInput, "搜索当前目录").center());
+    h.advance(Duration::from_millis(30));
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(30));
+    assert!(
+        h.get(Role::Button, "检出到…").node.is_disabled(),
+        "搜索框聚焦时 Down 不应改变列表选中项"
+    );
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(30));
+
+    // 地址栏聚焦时也不应劫持方向键。
+    h.click_at(h.get(Role::TextInput, "仓库地址").center());
+    h.advance(Duration::from_millis(30));
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(30));
+    assert!(
+        h.get(Role::Button, "检出到…").node.is_disabled(),
+        "地址栏聚焦时 Down 不应改变列表选中项"
+    );
+    h.click_at(h.get(Role::TextInput, "搜索当前目录").center());
+    h.advance(Duration::from_millis(20));
+    h.key(cpui::Key::Escape);
+    h.advance(Duration::from_millis(30));
+
+    // ↑↓ 选中行并联动工具栏；Enter 打开文件预览。
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(30));
+    assert!(
+        !h.get(Role::Button, "查看内容").node.is_disabled(),
+        "Down 应选中第一项文件 a.txt"
+    );
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(30));
+    assert!(
+        !h.get(Role::Button, "检出到…").node.is_disabled(),
+        "Down 应选中目录 sub"
+    );
+    h.key(cpui::Key::Up);
+    h.advance(Duration::from_millis(30));
+    assert!(
+        !h.get(Role::Button, "查看内容").node.is_disabled(),
+        "Up 应回到文件 a.txt"
+    );
+    h.key(cpui::Key::Enter);
+    let cat_key = cpui::Window::named("cat_view");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        h.advance(Duration::from_millis(60));
+        if h.active_window() == cat_key
+            && h.window_title_of(cat_key) == Some("查看内容 · a.txt")
+            && !h.app.browser_busy()
+            && h.all(Role::MultilineTextInput).len() == 1
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Enter 未打开 a.txt 预览");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(h.simulate_system_close(cat_key));
+    h.frame();
+    assert_eq!(h.active_window(), cpui::Window::MAIN);
+
+    // Enter 进入目录，Backspace 返回上级。
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(30));
+    h.key(cpui::Key::Enter);
+    pump_browser(&mut h, "keyboard enter sub", |app| {
+        app.browser_item_names() == vec![("b.txt".to_owned(), false)]
+    });
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(format!("{url}/sub").as_str())
+    );
+    assert!(
+        h.find(Role::Button, "sub").is_some(),
+        "进入子目录后左侧树应展开并显示当前目录"
+    );
+    h.key(cpui::Key::Backspace);
+    pump_browser(&mut h, "backspace to root", |app| {
+        app.browser_item_names().len() == 2
+    });
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(url.as_str())
+    );
+    assert!(h.get(Role::Button, "检出到…").node.is_disabled());
+
+    // Alt+← 同样返回上级；无选中项时 Up 应选中最后一项。
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(20));
+    h.key(cpui::Key::Down);
+    h.advance(Duration::from_millis(30));
+    h.key(cpui::Key::Enter);
+    pump_browser(&mut h, "enter sub again", |app| {
+        app.browser_item_names() == vec![("b.txt".to_owned(), false)]
+    });
+    h.shortcut(cpui::Shortcut::new(cpui::Key::Left).alt());
+    pump_browser(&mut h, "alt-left to root", |app| {
+        app.browser_item_names().len() == 2
+    });
+    h.key(cpui::Key::Up);
+    h.advance(Duration::from_millis(30));
+    assert!(
+        !h.get(Role::Button, "检出到…").node.is_disabled(),
+        "无选中项时 Up 应选中最后一项目录 sub"
+    );
+}
+
+#[test]
+fn repo_browser_tree_resizable_collapsible_and_persisted() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping browser tree layout UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    h.click(Role::Button, "仓库浏览");
+    pump_browser(&mut h, "root", |app| {
+        app.browser_open() && app.browser_item_names().len() == 2
+    });
+    let cfg_dir = tmp.path().join("cfg");
+    let legacy = tmp.path().join("legacy.json");
+    let saved_settings = || {
+        ConfigStore::load_from(&cfg_dir, &legacy)
+            .expect("config store")
+            .settings()
+            .clone()
+    };
+    let search_width = |h: &Harness<WorkbenchApp>| h.get(Role::TextInput, "搜索当前目录").rect().w;
+
+    assert!(h.find(Role::Button, "折叠目录树").is_some());
+    let handle = h.get(Role::Splitter, "调整目录树宽度").rect();
+    let start_x = handle.x + handle.w / 2.0;
+    let y = handle.y + handle.h / 2.0;
+    let search_before = search_width(&h);
+
+    // 向右拖动分隔条：目录树变宽、右侧列表同步变窄，松手后宽度落盘。
+    h.drag_at((start_x, y), (start_x + 80.0, y));
+    h.advance(Duration::from_millis(60));
+    let width_after_drag = saved_settings().browser_tree_width;
+    assert!(
+        (width_after_drag as f32 - 316.0).abs() <= 2.0,
+        "拖动 80px 后目录树宽度应约为 316，实际 {width_after_drag}"
+    );
+    assert!(
+        search_width(&h) < search_before - 60.0,
+        "目录树变宽后右侧列表应收窄"
+    );
+
+    // 拖到最小/最大边界外时被限制在允许范围内。
+    let handle = h.get(Role::Splitter, "调整目录树宽度").rect();
+    let x = handle.x + handle.w / 2.0;
+    let y = handle.y + handle.h / 2.0;
+    h.drag_at((x, y), (x - 600.0, y));
+    h.advance(Duration::from_millis(40));
+    assert_eq!(saved_settings().browser_tree_width, BROWSER_TREE_MIN_WIDTH);
+    let handle = h.get(Role::Splitter, "调整目录树宽度").rect();
+    let x = handle.x + handle.w / 2.0;
+    let y = handle.y + handle.h / 2.0;
+    h.drag_at((x, y), (x + 800.0, y));
+    h.advance(Duration::from_millis(40));
+    assert_eq!(saved_settings().browser_tree_width, BROWSER_TREE_MAX_WIDTH);
+
+    // 拖回中等宽度，记录分隔条位置供重启后核对持久化宽度。
+    let handle = h.get(Role::Splitter, "调整目录树宽度").rect();
+    let x = handle.x + handle.w / 2.0;
+    let y = handle.y + handle.h / 2.0;
+    h.drag_at((x, y), (x - 160.0, y));
+    h.advance(Duration::from_millis(60));
+    let persisted_width = saved_settings().browser_tree_width;
+    let expected_handle_x = h.get(Role::Splitter, "调整目录树宽度").rect().x;
+
+    // 一键折叠目录树：分隔条与树头部隐藏，右侧列表占满全宽，状态落盘。
+    let search_expanded = search_width(&h);
+    h.click(Role::Button, "折叠目录树");
+    h.advance(Duration::from_millis(60));
+    assert!(h.find(Role::Splitter, "调整目录树宽度").is_none());
+    assert!(h.find(Role::Button, "折叠目录树").is_none());
+    assert!(h.find(Role::Button, "展开目录树").is_some());
+    assert!(saved_settings().browser_tree_collapsed);
+    assert!(
+        search_width(&h) > search_expanded + persisted_width as f32 - 60.0,
+        "折叠目录树后右侧列表应占满原本树与分隔条的空间"
+    );
+
+    // 重启应用：目录树折叠状态与宽度都从配置恢复。
+    drop(h);
+    let app2 = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h2 = make_harness(app2);
+    pump_until(&mut h2, "restart", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    h2.click(Role::Button, "仓库浏览");
+    pump_browser(&mut h2, "restart root", |app| {
+        app.browser_open() && app.browser_item_names().len() == 2
+    });
+    assert!(h2.find(Role::Button, "展开目录树").is_some());
+    assert!(h2.find(Role::Splitter, "调整目录树宽度").is_none());
+    h2.click(Role::Button, "展开目录树");
+    h2.advance(Duration::from_millis(60));
+    assert!(!saved_settings().browser_tree_collapsed);
+    assert!(h2.find(Role::Splitter, "调整目录树宽度").is_some());
+    let restored_handle = h2.get(Role::Splitter, "调整目录树宽度").rect();
+    assert!(
+        (restored_handle.x - expected_handle_x).abs() <= 2.0,
+        "重启后应恢复持久化目录树宽度 {persisted_width}：before={expected_handle_x} after={}",
+        restored_handle.x
+    );
+}
+
+#[test]
+fn repo_browser_tree_follows_right_navigation() {
+    if !have_tool("svn") || !have_tool("svnadmin") {
+        eprintln!("skipping browser tree follow UI test: svn/svnadmin not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (wc, url) = setup_repo(tmp.path());
+    let dirs: Vec<String> = (0..28).map(|i| format!("d{i:02}")).collect();
+    for dir in &dirs {
+        fs::create_dir(wc.join(dir)).unwrap();
+    }
+    fs::create_dir_all(wc.join("docs/inner")).unwrap();
+    fs::write(wc.join("docs/inner/note.txt"), "note\n").unwrap();
+    let mut add_args = vec!["add"];
+    add_args.extend(dirs.iter().map(String::as_str));
+    add_args.push("docs");
+    run_svn(&wc, &add_args);
+    run_svn(&wc, &["commit", "-m", "tree scroll fixture"]);
+
+    let app = build_app(tmp.path(), Some(&wc), hub_for(tmp.path(), "svn"));
+    let mut h = make_harness(app);
+    pump_until(&mut h, "startup", |app| {
+        app.svn_url() == url && app.status_text().contains("工作副本干净")
+    });
+    h.click(Role::Button, "仓库浏览");
+    pump_browser(&mut h, "root with many dirs", |app| {
+        app.browser_open() && app.browser_item_names().len() == 31
+    });
+    assert!(
+        h.find(Role::Button, "docs").is_none(),
+        "根目录树未展开时不应显示深层目录 docs"
+    );
+    // 按名称升序后连续按 ↓ 移动选中行，列表应跟随滚动让靠后的 docs 行可见。
+    h.click(Role::Button, "名称");
+    h.advance(Duration::from_millis(40));
+    for _ in 0..30 {
+        h.key(cpui::Key::Down);
+        h.advance(Duration::from_millis(10));
+    }
+    assert!(
+        h.find(Role::Label, "▸ docs").is_some(),
+        "↓ 选中靠后的目录行时右侧列表应滚动到可见区"
+    );
+    assert!(!h.get(Role::Button, "检出到…").node.is_disabled());
+
+    // 右侧双击进入 docs：左侧自动展开根节点并把 docs 滚动到可见区。
+    h.double_click(Role::Label, "▸ docs");
+    pump_browser(&mut h, "docs listing", |app| {
+        app.browser_item_names() == vec![("inner".to_owned(), true)]
+    });
+    assert!(
+        h.find(Role::Button, "docs").is_some(),
+        "右侧进入 docs 后左侧树应自动展开根目录并滚动到 docs"
+    );
+
+    // 继续进入 inner：左侧自动展开 docs，并把当前目录 inner 滚动到可见区。
+    h.double_click(Role::Label, "▸ inner");
+    pump_browser(&mut h, "inner listing", |app| {
+        app.browser_item_names() == vec![("note.txt".to_owned(), false)]
+    });
+    assert!(
+        h.find(Role::Button, "inner").is_some(),
+        "右侧进入 inner 后左侧树应展开祖先链并滚动到 inner"
+    );
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(format!("{url}/docs/inner").as_str())
+    );
+
+    // 左侧点击目录仍切换右侧内容，且不折叠目录树。
+    h.click(Role::Button, "docs");
+    pump_browser(&mut h, "left click docs", |app| {
+        app.browser_item_names() == vec![("inner".to_owned(), true)]
+    });
+    assert_eq!(
+        h.get(Role::TextInput, "仓库地址").node.value(),
+        Some(format!("{url}/docs").as_str())
+    );
+    assert!(
+        h.find(Role::Button, "inner").is_some(),
+        "左侧点击 docs 后其已展开的子目录仍应保留"
     );
 }
 

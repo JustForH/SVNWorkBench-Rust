@@ -279,6 +279,18 @@ pub const CAT_WINDOW_MAX_WIDTH: i32 = 3840;
 pub const CAT_WINDOW_MAX_HEIGHT: i32 = 2160;
 const CAT_WINDOW_POSITION_LIMIT: i32 = 32768;
 
+/// 仓库浏览左侧目录树默认宽度（逻辑像素）。
+pub const BROWSER_TREE_DEFAULT_WIDTH: i32 = 236;
+/// 仓库浏览左侧目录树最小宽度（逻辑像素）。
+pub const BROWSER_TREE_MIN_WIDTH: i32 = 160;
+/// 仓库浏览左侧目录树最大宽度（逻辑像素）。
+pub const BROWSER_TREE_MAX_WIDTH: i32 = 460;
+
+/// 把目录树宽度收敛到允许范围。
+pub fn clamp_browser_tree_width(width: i32) -> i32 {
+    width.clamp(BROWSER_TREE_MIN_WIDTH, BROWSER_TREE_MAX_WIDTH)
+}
+
 fn clamp_diff_window_width(width: i32) -> i32 {
     width.clamp(DIFF_WINDOW_MIN_WIDTH, DIFF_WINDOW_MAX_WIDTH)
 }
@@ -349,6 +361,12 @@ pub struct Settings {
     pub auto_update_check: bool,
     /// 最近一次“每日首次启动检查更新”的本地日期（`YYYY-MM-DD`）。
     pub last_update_check_date: String,
+    /// 仓库浏览左侧目录树宽度（逻辑像素，持久化）。
+    pub browser_tree_width: i32,
+    /// 仓库浏览左侧目录树是否折叠。
+    pub browser_tree_collapsed: bool,
+    /// 主界面左侧导航栏是否折叠为图标栏。
+    pub sidebar_collapsed: bool,
     pub migrated: bool,
 }
 
@@ -377,6 +395,9 @@ impl Default for Settings {
             command_history: Vec::new(),
             auto_update_check: true,
             last_update_check_date: String::new(),
+            browser_tree_width: BROWSER_TREE_DEFAULT_WIDTH,
+            browser_tree_collapsed: false,
+            sidebar_collapsed: false,
             migrated: false,
         }
     }
@@ -449,6 +470,7 @@ impl Settings {
             } else {
                 String::new()
             };
+        self.browser_tree_width = clamp_browser_tree_width(self.browser_tree_width);
     }
 }
 
@@ -610,6 +632,19 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(v) = value.get("last_update_check_date").and_then(|v| v.as_str()) {
         settings.last_update_check_date = v.to_owned();
+    }
+    if let Some(v) = value.get("browser_tree_width").and_then(|v| v.as_i64()) {
+        settings.browser_tree_width =
+            v.clamp(BROWSER_TREE_MIN_WIDTH as i64, BROWSER_TREE_MAX_WIDTH as i64) as i32;
+    }
+    if let Some(v) = value
+        .get("browser_tree_collapsed")
+        .and_then(|v| v.as_bool())
+    {
+        settings.browser_tree_collapsed = v;
+    }
+    if let Some(v) = value.get("sidebar_collapsed").and_then(|v| v.as_bool()) {
+        settings.sidebar_collapsed = v;
     }
     if let Some(v) = value.get("migrated").and_then(|v| v.as_bool()) {
         settings.migrated = v;
@@ -1001,6 +1036,24 @@ impl ConfigStore {
         self.settings.last_update_check_date = date.trim().to_owned();
         self.save()
     }
+
+    /// 设置仓库浏览左侧目录树宽度（收敛范围）并落盘。
+    pub fn set_browser_tree_width(&mut self, width: i32) -> Result<(), ConfigError> {
+        self.settings.browser_tree_width = clamp_browser_tree_width(width);
+        self.save()
+    }
+
+    /// 设置仓库浏览左侧目录树是否折叠并落盘。
+    pub fn set_browser_tree_collapsed(&mut self, collapsed: bool) -> Result<(), ConfigError> {
+        self.settings.browser_tree_collapsed = collapsed;
+        self.save()
+    }
+
+    /// 设置主界面左侧导航栏是否折叠为图标栏并落盘。
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) -> Result<(), ConfigError> {
+        self.settings.sidebar_collapsed = collapsed;
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -1051,6 +1104,9 @@ mod tests {
         assert!(settings.recent_wc_paths.is_empty());
         assert!(settings.commit_message_history.is_empty());
         assert!(settings.auto_update_check);
+        assert_eq!(settings.browser_tree_width, BROWSER_TREE_DEFAULT_WIDTH);
+        assert!(!settings.browser_tree_collapsed);
+        assert!(!settings.sidebar_collapsed);
         assert!(!settings.migrated);
     }
 
@@ -1169,6 +1225,9 @@ mod tests {
             ],
             auto_update_check: false,
             last_update_check_date: "  2026-12-31  ".into(),
+            browser_tree_width: 99999,
+            browser_tree_collapsed: true,
+            sidebar_collapsed: true,
             migrated: true,
         };
         settings.normalize();
@@ -1208,6 +1267,9 @@ mod tests {
         assert_eq!(settings.command_history, vec!["status", "info"]);
         assert!(!settings.auto_update_check);
         assert_eq!(settings.last_update_check_date, "2026-12-31");
+        assert_eq!(settings.browser_tree_width, BROWSER_TREE_MAX_WIDTH);
+        assert!(settings.browser_tree_collapsed);
+        assert!(settings.sidebar_collapsed);
     }
 
     #[test]
@@ -1338,6 +1400,43 @@ mod tests {
             CAT_WINDOW_DEFAULT_HEIGHT
         );
         assert_eq!(broken.settings().cat_window_position, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_tree_and_sidebar_layout_roundtrip() {
+        let dir = temp_dir("layout");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        store.set_browser_tree_width(320).unwrap();
+        store.set_browser_tree_collapsed(true).unwrap();
+        store.set_sidebar_collapsed(true).unwrap();
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(loaded.settings().browser_tree_width, 320);
+        assert!(loaded.settings().browser_tree_collapsed);
+        assert!(loaded.settings().sidebar_collapsed);
+
+        // 越界宽度收敛，损坏字段回退默认。
+        store.set_browser_tree_width(10).unwrap();
+        assert_eq!(
+            ConfigStore::load_from(&dir, &legacy)
+                .unwrap()
+                .settings()
+                .browser_tree_width,
+            BROWSER_TREE_MIN_WIDTH
+        );
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"browser_tree_width":"wide","browser_tree_collapsed":true,"sidebar_collapsed":true,"migrated":true}"#,
+        )
+        .unwrap();
+        let lenient = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(
+            lenient.settings().browser_tree_width,
+            BROWSER_TREE_DEFAULT_WIDTH
+        );
+        assert!(lenient.settings().browser_tree_collapsed);
+        assert!(lenient.settings().sidebar_collapsed);
         let _ = fs::remove_dir_all(&dir);
     }
 
