@@ -138,6 +138,37 @@ pub fn open_external(launcher: &OpenLauncher, path: &Path) -> Result<(), String>
     }
 }
 
+/// 用系统默认浏览器打开 http(s) 链接；会等待启动命令结束，应在后台线程调用。
+pub fn open_url(launcher: &OpenLauncher, url: &str) -> Result<(), String> {
+    if !crate::about::is_safe_url(url) {
+        return Err("仅支持打开 http(s) 链接".to_owned());
+    }
+    match launcher {
+        OpenLauncher::PlatformDefault => open_url_with_platform_default(url),
+        OpenLauncher::Program(program) => run_command_args(program, &[OsString::from(url)]),
+    }
+}
+
+fn open_url_with_platform_default(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        run_command_args(OsStr::new("open"), &[OsString::from(url)])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        run_command_args(OsStr::new("xdg-open"), &[OsString::from(url)])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_url(url)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = url;
+        Err("当前平台不支持打开链接".to_owned())
+    }
+}
+
 fn open_with_platform_default(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -361,6 +392,23 @@ mod tests {
         };
         let launcher = OpenLauncher::Program(missing.clone().into_os_string());
         let err = open_external(&launcher, &path).unwrap_err();
+        assert!(
+            err.contains("启动") && err.contains(&missing.to_string_lossy().into_owned()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn url_opener_checks_scheme_and_reports_spawn_error() {
+        let missing = if cfg!(windows) {
+            std::env::temp_dir().join("svnwb-missing-url-opener.exe")
+        } else {
+            std::env::temp_dir().join("svnwb-missing-url-opener")
+        };
+        let launcher = OpenLauncher::Program(missing.clone().into_os_string());
+        let err = open_url(&launcher, "file:///etc/passwd").unwrap_err();
+        assert!(err.contains("http"), "{err}");
+        let err = open_url(&launcher, "https://example.com").unwrap_err();
         assert!(
             err.contains("启动") && err.contains(&missing.to_string_lossy().into_owned()),
             "{err}"

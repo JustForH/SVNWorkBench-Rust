@@ -12,9 +12,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Align, App, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight, IconName, Key,
-    Locale, Motion, Options, Painter, Place, Rect, Response, Shortcut, Side, Sizing, Style, Theme,
-    Ui, Window, accesskit::Role,
+    Align, App, Bitmap, Color, CursorIcon, FileDialog, FileDialogOutcome, Font, FontWeight,
+    IconName, Key, Locale, Motion, Options, Painter, Place, Rect, Response, Shortcut, Side, Sizing,
+    Style, Theme, Ui, Window, accesskit::Role,
 };
 use svnwb_config::{
     CAT_WINDOW_DEFAULT_HEIGHT, CAT_WINDOW_DEFAULT_WIDTH, CAT_WINDOW_MAX_HEIGHT,
@@ -45,6 +45,7 @@ use svnwb_svn::{
     TaskErrorKind, TaskResult,
 };
 
+use crate::about;
 use crate::browser::{
     BROWSER_COLUMN_COUNT, BrowserAuthRequest, BrowserColumnLayout, BrowserItem, BrowserReply,
     BrowserService, BrowserSortColumn, BrowserSortState, Listing, browser_search_counter_label,
@@ -74,6 +75,21 @@ const CAT_WINDOW_KEY: &str = "cat_view";
 /// 与配置层一致的窗口位置收敛范围。
 const DIFF_WINDOW_POSITION_LIMIT: i32 = 32768;
 const CAT_WINDOW_POSITION_LIMIT: i32 = 32768;
+/// 启动后首次更新检查的延迟：让首帧与工作副本恢复先完成，避免和启动争用网络。
+const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    let value = bytes as f64;
+    if value >= MIB {
+        format!("{:.1} MB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 fn diff_window() -> Window {
     Window::named(DIFF_WINDOW_KEY)
@@ -136,7 +152,9 @@ struct LogLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExternalOpenKind {
     DefaultApp,
+    UpdateInstaller,
     Terminal,
+    Url,
 }
 
 struct ExternalOpenResult {
@@ -487,10 +505,11 @@ enum PaletteCommand {
     Credentials,
     WorkspaceSettings,
     CycleTheme,
+    About,
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, IconName, &'static str); 15] = [
+    const ALL: [(Self, IconName, &'static str); 16] = [
         (Self::Workspace, IconName::Files, "转到工作副本"),
         (Self::Repository, IconName::FolderOpen, "打开仓库浏览器"),
         (Self::Refresh, IconName::Refresh, "刷新工作副本状态"),
@@ -518,7 +537,67 @@ impl PaletteCommand {
             "工作副本与仓库设置…",
         ),
         (Self::CycleTheme, IconName::Palette, "切换下一套主题"),
+        (Self::About, IconName::Info, "关于 SVNWorkBench…"),
     ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AboutPage {
+    Info,
+    License,
+    Notice,
+}
+
+#[derive(Debug, Clone)]
+struct AboutDialogState {
+    page: AboutPage,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate,
+    Newer(about::ReleaseInfo),
+    Failed(String),
+}
+
+/// 发现新版本后的后台安装包下载状态。
+#[derive(Debug, Clone)]
+enum UpdateDownloadState {
+    Idle,
+    Downloading {
+        version: String,
+        path: PathBuf,
+        bytes: u64,
+    },
+    Ready {
+        version: String,
+        path: PathBuf,
+    },
+    Failed {
+        version: String,
+        error: String,
+    },
+}
+
+/// 后台安装包下载线程发回界面的事件。
+#[derive(Debug, Clone)]
+enum UpdateDownloadEvent {
+    Progress {
+        version: String,
+        bytes: u64,
+    },
+    Finished {
+        version: String,
+        path: PathBuf,
+        automatic: bool,
+    },
+    Failed {
+        version: String,
+        error: String,
+        automatic: bool,
+    },
 }
 
 /// 正在等待结果的任务类型（用于把 Done 事件路由回界面状态）。
@@ -623,6 +702,10 @@ enum ConfirmAction {
         wc: PathBuf,
         url: String,
         rev: String,
+    },
+    InstallUpdate {
+        path: PathBuf,
+        label: String,
     },
 }
 
@@ -919,6 +1002,7 @@ pub struct WorkbenchApp {
     first_frame_seen: bool,
     first_update_seen: bool,
     preview_data: bool,
+    app_icon: Bitmap,
 
     hub: Hub,
     pending: Option<PendingKind>,
@@ -969,6 +1053,34 @@ pub struct WorkbenchApp {
     external_open_tx: Sender<ExternalOpenResult>,
     external_open_rx: Receiver<ExternalOpenResult>,
     external_open_pending: usize,
+    /// 已成功启动更新安装程序，下一帧结束时退出主程序，避免旧进程阻塞软件包替换。
+    quit_after_update_installer: bool,
+    about_dialog: Option<AboutDialogState>,
+    update_check: UpdateCheckState,
+    update_check_url: String,
+    /// 是否启用“每天第一次启动自动检查一次更新”（正式启动 `new` 开启，嵌入/预览模式默认关闭）。
+    startup_update_check: bool,
+    /// 用户设置：是否自动检查更新（可在“关于 SVNWorkBench”关闭）；默认开启。
+    update_auto_check: bool,
+    /// 用于判断“每天”的本地日期（`YYYY-MM-DD`）。
+    update_check_day: String,
+    /// 本次进程是否已完成每日启动检查判断，避免每帧重复触发。
+    auto_update_check_done: bool,
+    /// 启动后延迟检查的到期时间；到点后才发起后台请求。
+    update_check_due: Option<Instant>,
+    /// 启动后首次自动检查的延迟（默认 5 秒）。
+    update_check_delay: Duration,
+    /// 当前进行中的更新检查是否由每日启动自动触发。
+    update_check_automatic: bool,
+    update_check_tx: Sender<Result<about::ReleaseInfo, String>>,
+    update_check_rx: Receiver<Result<about::ReleaseInfo, String>>,
+    update_download: UpdateDownloadState,
+    update_download_tx: Sender<UpdateDownloadEvent>,
+    update_download_rx: Receiver<UpdateDownloadEvent>,
+    /// 自动下载安装包的保存目录，默认 `<配置目录>/updates`。
+    update_download_dir: PathBuf,
+    /// Linux 当前安装方式（AppImage / deb / 未知），决定自动下载哪种安装包。
+    update_linux_install_kind: about::LinuxInstallKind,
 
     changes: ChangeListState,
     last_list_response: Option<Response>,
@@ -1054,6 +1166,7 @@ impl WorkbenchApp {
                 .unwrap_or_default()
         };
         let mut app = Self::with_config(started_at, initial_wc, registry, requested, config);
+        app.startup_update_check = true;
         if let Some(err) = load_error {
             app.append_log(LogKind::Warn, format!("读取配置失败，使用默认值: {err}"));
         }
@@ -1137,7 +1250,12 @@ impl WorkbenchApp {
             .as_ref()
             .map(|store| store.settings().command_history.clone())
             .unwrap_or_default();
+        let update_auto_check = config
+            .as_ref()
+            .is_none_or(|store| store.settings().auto_update_check);
         let (external_open_tx, external_open_rx) = mpsc::channel();
+        let (update_check_tx, update_check_rx) = mpsc::channel();
+        let (update_download_tx, update_download_rx) = mpsc::channel();
 
         Self {
             started_at,
@@ -1146,6 +1264,7 @@ impl WorkbenchApp {
             first_frame_seen: false,
             first_update_seen: false,
             preview_data: false,
+            app_icon: app_icon(),
             hub,
             pending: None,
             url_auto,
@@ -1189,6 +1308,24 @@ impl WorkbenchApp {
             external_open_tx,
             external_open_rx,
             external_open_pending: 0,
+            quit_after_update_installer: false,
+            about_dialog: None,
+            update_check: UpdateCheckState::Idle,
+            update_check_url: about::LATEST_RELEASE_URL.to_owned(),
+            startup_update_check: false,
+            update_auto_check,
+            update_check_day: about::local_today(),
+            auto_update_check_done: false,
+            update_check_due: None,
+            update_check_delay: UPDATE_CHECK_DELAY,
+            update_check_automatic: false,
+            update_check_tx,
+            update_check_rx,
+            update_download: UpdateDownloadState::Idle,
+            update_download_tx,
+            update_download_rx,
+            update_download_dir: svnwb_core::paths::config_dir().join("updates"),
+            update_linux_install_kind: about::detect_linux_install_kind(),
             changes: ChangeListState::new(),
             last_list_response: None,
             context_row: None,
@@ -1561,7 +1698,9 @@ impl WorkbenchApp {
 
     /// 新工作流弹窗当前是否打开（测试/检查）。
     pub fn workflow_dialog_open(&self) -> Option<&'static str> {
-        if self.update_to_rev.is_some() {
+        if self.about_dialog.is_some() {
+            Some("about")
+        } else if self.update_to_rev.is_some() {
             Some("update_to_rev")
         } else if self.cleanup_dialog.is_some() {
             Some("cleanup")
@@ -2221,6 +2360,10 @@ impl WorkbenchApp {
     }
 
     fn execute_confirm(&mut self, action: ConfirmAction) {
+        if let ConfirmAction::InstallUpdate { path, label } = action {
+            self.launch_update_installer(path, label);
+            return;
+        }
         if let ConfirmAction::DeleteCredentials { paths } = action {
             let mut deleted = 0usize;
             let mut failed = Vec::new();
@@ -2298,9 +2441,9 @@ impl WorkbenchApp {
             ConfirmAction::Export { url, dst, force } => {
                 self.start_export(url, dst, force);
             }
-            ConfirmAction::DeleteCredentials { .. } | ConfirmAction::ReverseMerge { .. } => {
-                unreachable!()
-            }
+            ConfirmAction::DeleteCredentials { .. }
+            | ConfirmAction::ReverseMerge { .. }
+            | ConfirmAction::InstallUpdate { .. } => unreachable!(),
         }
     }
 
@@ -3614,6 +3757,7 @@ impl WorkbenchApp {
             PaletteCommand::Unlock => self.open_lock_dialog(LockDialogAction::Unlock),
             PaletteCommand::Credentials => self.open_credentials(),
             PaletteCommand::WorkspaceSettings => self.open_workspace_dialog(),
+            PaletteCommand::About => self.open_about_dialog(),
             PaletteCommand::CycleTheme => {
                 let infos: Vec<String> =
                     self.registry.infos().into_iter().map(|i| i.name).collect();
@@ -3635,6 +3779,12 @@ impl WorkbenchApp {
             url: self.svn_url.clone(),
             initial_wc: self.wc_path.clone(),
             initial_url: self.svn_url.clone(),
+        });
+    }
+
+    fn open_about_dialog(&mut self) {
+        self.about_dialog = Some(AboutDialogState {
+            page: AboutPage::Info,
         });
     }
 
@@ -4099,6 +4249,17 @@ impl WorkbenchApp {
             // 等待外部打开结果，以便及时更新状态栏和提示。
             ui.request_repaint_after(Duration::from_millis(50));
         }
+        if matches!(self.update_check, UpdateCheckState::Checking) {
+            // 等待后台检查更新结果。
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
+        if matches!(
+            self.update_download,
+            UpdateDownloadState::Downloading { .. }
+        ) {
+            // 等待后台自动下载安装包及进度更新。
+            ui.request_repaint_after(Duration::from_millis(80));
+        }
     }
 
     fn open_new_file_diff(&mut self, path: &str) {
@@ -4174,13 +4335,49 @@ impl WorkbenchApp {
     }
 
     fn launch_external_open(&mut self, path: PathBuf, label: String) {
+        self.launch_external_file(path, label, ExternalOpenKind::DefaultApp);
+    }
+
+    /// 在用户确认后再启动更新安装包，明确告知安装程序启动后程序会自动退出。
+    fn request_update_installer(&mut self, path: PathBuf, label: String) {
+        let body = format!(
+            "将启动已下载的更新安装程序：\n{}\n\n安装程序打开后，SVNWorkBench 会自动退出，以便替换正在运行的程序。\n请先确认当前没有正在进行的提交、更新等操作。",
+            path.display()
+        );
+        self.confirm = Some(ConfirmDialog {
+            action: ConfirmAction::InstallUpdate { path, label },
+            title: "安装更新".into(),
+            body,
+            ok_text: "启动安装并退出".into(),
+            danger: false,
+        });
+    }
+
+    /// 启动已下载的更新安装包；成功交给系统安装程序后程序会自动退出。
+    fn launch_update_installer(&mut self, path: PathBuf, label: String) {
+        self.launch_external_file(path, label, ExternalOpenKind::UpdateInstaller);
+    }
+
+    fn launch_external_file(&mut self, path: PathBuf, label: String, kind: ExternalOpenKind) {
         let launcher = self.external_opener.clone();
         let display = path.to_string_lossy().into_owned();
+        let action = if kind == ExternalOpenKind::UpdateInstaller {
+            "启动更新安装包"
+        } else {
+            "打开"
+        };
         self.append_log(
             LogKind::Info,
-            format!("调用系统默认程序（{}）打开：{display}", launcher.label()),
+            format!(
+                "调用系统默认程序（{}）{action}：{display}",
+                launcher.label()
+            ),
         );
-        self.status_text = format!("正在用默认程序打开：{label}");
+        self.status_text = if kind == ExternalOpenKind::UpdateInstaller {
+            format!("正在启动更新安装包：{label}")
+        } else {
+            format!("正在用默认程序打开：{label}")
+        };
         self.external_open_pending += 1;
         let tx = self.external_open_tx.clone();
         std::thread::spawn(move || {
@@ -4189,9 +4386,286 @@ impl WorkbenchApp {
                 display,
                 label,
                 result,
-                kind: ExternalOpenKind::DefaultApp,
+                kind,
             });
         });
+    }
+
+    fn launch_external_url(&mut self, url: String, label: String) {
+        let launcher = self.external_opener.clone();
+        self.append_log(
+            LogKind::Info,
+            format!("调用系统默认浏览器（{}）打开：{url}", launcher.label()),
+        );
+        self.status_text = format!("正在打开链接：{label}");
+        self.external_open_pending += 1;
+        let tx = self.external_open_tx.clone();
+        std::thread::spawn(move || {
+            let result = external::open_url(&launcher, &url);
+            let _ = tx.send(ExternalOpenResult {
+                display: url,
+                label,
+                result,
+                kind: ExternalOpenKind::Url,
+            });
+        });
+    }
+
+    fn start_update_check(&mut self) {
+        self.update_check_due = None;
+        self.auto_update_check_done = true;
+        self.start_update_check_mode(false);
+    }
+
+    fn start_update_check_mode(&mut self, automatic: bool) {
+        if matches!(self.update_check, UpdateCheckState::Checking) {
+            return;
+        }
+        let url = self.update_check_url.clone();
+        self.update_check = UpdateCheckState::Checking;
+        self.update_check_automatic = automatic;
+        let tx = self.update_check_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(about::fetch_latest_release(&url));
+        });
+    }
+
+    /// 参照 Winc：启动后先等 5 秒再后台检查；每天第一次启动检查一次，同一天后续启动不再重复。
+    fn tick_daily_update_check(&mut self, ui: &mut Ui<'_>) {
+        if !self.startup_update_check || self.preview_data || self.auto_update_check_done {
+            return;
+        }
+        if self.update_check_due.is_none() {
+            if !self.update_auto_check {
+                self.auto_update_check_done = true;
+                return;
+            }
+            let today = self.update_check_day.trim().to_owned();
+            if today.is_empty() {
+                self.auto_update_check_done = true;
+                return;
+            }
+            let already_checked = self
+                .config
+                .as_ref()
+                .is_none_or(|store| store.settings().last_update_check_date == today);
+            if already_checked {
+                self.auto_update_check_done = true;
+                return;
+            }
+            self.update_check_due = Some(Instant::now() + self.update_check_delay);
+        }
+        let Some(due) = self.update_check_due else {
+            return;
+        };
+        if !self.update_auto_check {
+            self.update_check_due = None;
+            self.auto_update_check_done = true;
+            return;
+        }
+        let now = Instant::now();
+        if now >= due {
+            self.update_check_due = None;
+            self.auto_update_check_done = true;
+            let today = self.update_check_day.trim().to_owned();
+            let save_error = self
+                .config
+                .as_mut()
+                .and_then(|store| store.set_last_update_check_date(&today).err());
+            if let Some(err) = save_error {
+                self.append_log(LogKind::Warn, format!("记录每日更新检查日期失败：{err}"));
+            }
+            self.start_update_check_mode(true);
+        } else if let Some(remaining) = due.checked_duration_since(now) {
+            ui.request_repaint_after(remaining);
+        }
+    }
+
+    /// 发现新版本后在后台自动下载匹配当前平台的安装包；已下载或下载中则跳过。
+    fn start_update_download(&mut self, info: &about::ReleaseInfo, automatic: bool) {
+        let version = info.tag_name.clone();
+        match &self.update_download {
+            UpdateDownloadState::Downloading {
+                version: existing, ..
+            }
+            | UpdateDownloadState::Ready {
+                version: existing, ..
+            } if *existing == version => return,
+            // 避免同时运行多个 curl 下载；等当前下载结束即可。
+            UpdateDownloadState::Downloading { .. } => return,
+            UpdateDownloadState::Idle
+            | UpdateDownloadState::Ready { .. }
+            | UpdateDownloadState::Failed { .. } => {}
+        }
+        let Some(asset) = info.installer_download(self.update_linux_install_kind) else {
+            let error = "当前平台暂无可自动下载的安装包".to_owned();
+            self.update_download = UpdateDownloadState::Failed {
+                version,
+                error: error.clone(),
+            };
+            if !automatic {
+                self.append_log(LogKind::Warn, format!("自动下载安装包失败：{error}"));
+            }
+            return;
+        };
+        let dir = self.update_download_dir.clone();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            let error = format!("无法创建下载目录 {}：{err}", dir.display());
+            self.update_download = UpdateDownloadState::Failed {
+                version,
+                error: error.clone(),
+            };
+            if !automatic {
+                self.append_log(LogKind::Warn, format!("自动下载安装包失败：{error}"));
+            }
+            return;
+        }
+        let dest = dir.join(&asset.file_name);
+        if dest
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            if !automatic {
+                self.append_log(LogKind::Ok, format!("安装包已存在：{}", dest.display()));
+            }
+            self.update_download = UpdateDownloadState::Ready {
+                version,
+                path: dest,
+            };
+            return;
+        }
+        self.update_download = UpdateDownloadState::Downloading {
+            version: version.clone(),
+            path: dest.clone(),
+            bytes: 0,
+        };
+        if !automatic {
+            self.append_log(
+                LogKind::Info,
+                format!("正在后台下载安装包：{}", asset.file_name),
+            );
+        }
+        let tx = self.update_download_tx.clone();
+        let url = asset.url;
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_version = version.clone();
+            let result = about::download_installer(&url, &dest, |bytes| {
+                let _ = progress_tx.send(UpdateDownloadEvent::Progress {
+                    version: progress_version.clone(),
+                    bytes,
+                });
+            });
+            match result {
+                Ok(()) => {
+                    let _ = tx.send(UpdateDownloadEvent::Finished {
+                        version,
+                        path: dest,
+                        automatic,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(UpdateDownloadEvent::Failed {
+                        version,
+                        error,
+                        automatic,
+                    });
+                }
+            }
+        });
+    }
+
+    fn drain_update_download_results(&mut self) {
+        while let Ok(event) = self.update_download_rx.try_recv() {
+            match event {
+                UpdateDownloadEvent::Progress { version, bytes } => {
+                    if let UpdateDownloadState::Downloading {
+                        version: current,
+                        bytes: current_bytes,
+                        ..
+                    } = &mut self.update_download
+                        && *current == version
+                    {
+                        *current_bytes = bytes;
+                    }
+                }
+                UpdateDownloadEvent::Finished {
+                    version,
+                    path,
+                    automatic,
+                } => {
+                    let current = matches!(
+                        &self.update_download,
+                        UpdateDownloadState::Downloading { version: current, .. }
+                            if *current == version
+                    );
+                    if current {
+                        self.update_download = UpdateDownloadState::Ready {
+                            version: version.clone(),
+                            path: path.clone(),
+                        };
+                        if !automatic {
+                            self.append_log(
+                                LogKind::Ok,
+                                format!("安装包已下载：{}", path.display()),
+                            );
+                        }
+                    }
+                }
+                UpdateDownloadEvent::Failed {
+                    version,
+                    error,
+                    automatic,
+                } => {
+                    let current = matches!(
+                        &self.update_download,
+                        UpdateDownloadState::Downloading { version: current, .. }
+                            if *current == version
+                    );
+                    if current {
+                        self.update_download = UpdateDownloadState::Failed {
+                            version,
+                            error: error.clone(),
+                        };
+                        if !automatic {
+                            self.append_log(LogKind::Warn, format!("自动下载安装包失败：{error}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_update_check_results(&mut self) {
+        while let Ok(result) = self.update_check_rx.try_recv() {
+            let automatic = self.update_check_automatic;
+            match result {
+                Ok(info) => {
+                    let tag = info.tag_name.clone();
+                    if about::is_newer_version(env!("CARGO_PKG_VERSION"), &tag) {
+                        if !automatic {
+                            self.append_log(
+                                LogKind::Ok,
+                                format!("发现新版本 {tag}（当前 v{}）", env!("CARGO_PKG_VERSION")),
+                            );
+                        }
+                        self.update_check = UpdateCheckState::Newer(info.clone());
+                        self.start_update_download(&info, automatic);
+                    } else {
+                        self.update_check = UpdateCheckState::UpToDate;
+                        if !automatic {
+                            self.append_log(LogKind::Ok, format!("当前已是最新版本（{tag}）"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.update_check = UpdateCheckState::Failed(err.clone());
+                    if !automatic {
+                        self.append_log(LogKind::Warn, format!("检查更新失败：{err}"));
+                    }
+                }
+            }
+        }
     }
 
     /// 兜底入口：在系统终端中打开当前工作副本目录。
@@ -4254,6 +4728,25 @@ impl WorkbenchApp {
                         format!("打开失败（{}）：{err}", done.label),
                     );
                 }
+                (ExternalOpenKind::UpdateInstaller, Ok(())) => {
+                    self.status_text = "已启动更新安装程序，SVNWorkBench 即将退出…".to_owned();
+                    self.append_log(
+                        LogKind::Ok,
+                        format!("已启动更新安装程序，程序即将退出：{}", done.display),
+                    );
+                    self.quit_after_update_installer = true;
+                }
+                (ExternalOpenKind::UpdateInstaller, Err(err)) => {
+                    self.status_text = format!("启动更新安装程序失败：{}", done.label);
+                    self.append_log(
+                        LogKind::Warn,
+                        format!("启动更新安装程序失败（{}）：{err}", done.label),
+                    );
+                    self.notify(
+                        NoticeKind::Error,
+                        format!("启动更新安装程序失败（{}）：{err}", done.label),
+                    );
+                }
                 (ExternalOpenKind::Terminal, Ok(())) => {
                     self.status_text = format!("已在系统终端中打开：{}", done.label);
                     self.append_log(LogKind::Ok, format!("系统终端已打开：{}", done.display));
@@ -4263,6 +4756,17 @@ impl WorkbenchApp {
                     self.notify(
                         NoticeKind::Error,
                         format!("打开失败（在系统终端打开 {}）：{err}", done.label),
+                    );
+                }
+                (ExternalOpenKind::Url, Ok(())) => {
+                    self.status_text = format!("已在浏览器打开：{}", done.label);
+                    self.append_log(LogKind::Ok, format!("已在浏览器打开：{}", done.display));
+                }
+                (ExternalOpenKind::Url, Err(err)) => {
+                    self.status_text = format!("打开链接失败：{}", done.label);
+                    self.notify(
+                        NoticeKind::Error,
+                        format!("无法打开链接（{}）：{err}", done.label),
                     );
                 }
             }
@@ -4591,6 +5095,44 @@ impl WorkbenchApp {
         let mut action = None;
         let mut toggle_trust = false;
         let mut more_action: Option<&'static str> = None;
+        let mut update_clicked = false;
+        let update_action = match &self.update_check {
+            UpdateCheckState::Newer(info) => {
+                let tag = &info.tag_name;
+                let (tooltip, local) = match &self.update_download {
+                    UpdateDownloadState::Downloading { version, bytes, .. } if version == tag => {
+                        let progress = if *bytes > 0 {
+                            format!("（已下载 {}）", human_bytes(*bytes))
+                        } else {
+                            String::new()
+                        };
+                        (
+                            format!("有可用的新版本：{tag}，正在后台下载安装包{progress}…"),
+                            None,
+                        )
+                    }
+                    UpdateDownloadState::Ready { version, path } if version == tag => {
+                        let name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("安装包");
+                        (
+                            format!("有可用的新版本：{tag}，安装包已下载：{name}（点击打开）"),
+                            Some(path.clone()),
+                        )
+                    }
+                    UpdateDownloadState::Failed { version, error } if version == tag => (
+                        format!(
+                            "有可用的新版本：{tag}，自动下载安装包失败：{error}（点击打开下载页）"
+                        ),
+                        None,
+                    ),
+                    _ => (format!("有可用的新版本：{tag}（点击打开下载页）"), None),
+                };
+                Some((info.html_url.clone(), tooltip, local))
+            }
+            _ => None,
+        };
         let maximized = ui.window_maximized();
         ui.row()
             .w_fill()
@@ -4793,10 +5335,31 @@ impl WorkbenchApp {
                             more_action = Some("toggle_log");
                         }
                         ui.menu_separator();
-                        ui.menu_item(format!("{} v{}", WINDOW_TITLE, env!("CARGO_PKG_VERSION")))
+                        if ui
+                            .menu_item(format!(
+                                "关于 {} v{}…",
+                                WINDOW_TITLE,
+                                env!("CARGO_PKG_VERSION")
+                            ))
                             .icon(IconName::Info)
-                            .disabled(true);
+                            .clicked()
+                        {
+                            more_action = Some("about");
+                        }
                     });
+
+                // 发现新版本时在右上角显示带强调底色的「更新」按钮。
+                if let Some((_, tooltip, _)) = &update_action
+                    && ui
+                        .button("更新")
+                        .icon(IconName::DownloadLine)
+                        .primary()
+                        .small()
+                        .tooltip(tooltip.clone())
+                        .clicked()
+                {
+                    update_clicked = true;
+                }
 
                 // 业务操作与窗口按钮之间的分隔线。
                 ui.row()
@@ -4850,6 +5413,18 @@ impl WorkbenchApp {
                     }
                 });
             });
+        if update_clicked && let Some((url, _, local)) = update_action {
+            if let Some(path) = local {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("安装包")
+                    .to_owned();
+                self.request_update_installer(path, format!("更新安装包 {name}"));
+            } else {
+                self.launch_external_url(url, "新版本发布页面".to_owned());
+            }
+        }
         if toggle_trust {
             self.trust_cert = !self.trust_cert;
             self.hub.set_trust_server_cert(self.trust_cert);
@@ -4872,6 +5447,7 @@ impl WorkbenchApp {
             Some("resolve") => self.open_resolve_dialog(),
             Some("toggle_log") => self.toggle_log_panel_manual(),
             Some("workspace_settings") => self.open_workspace_dialog(),
+            Some("about") => self.open_about_dialog(),
             _ => {}
         }
         action
@@ -9108,6 +9684,368 @@ impl WorkbenchApp {
         self.workspace_dialog = Some(state);
     }
 
+    fn draw_about_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mut state) = self.about_dialog.take() else {
+            return;
+        };
+        let key = "about_dialog";
+        if !ui.is_dialog_open(key) {
+            ui.open_dialog(key);
+        }
+        let icon = self.app_icon.clone();
+        let version = env!("CARGO_PKG_VERSION");
+        let update_state = self.update_check.clone();
+        let update_download = self.update_download.clone();
+        let mut close = false;
+        let mut set_page: Option<AboutPage> = None;
+        let mut open_url: Option<(String, String)> = None;
+        let mut open_local: Option<(PathBuf, String)> = None;
+        let mut copy_text: Option<(String, String)> = None;
+        let mut check_update = false;
+        let mut auto_update_check = self.update_auto_check;
+        let initial_auto_update_check = self.update_auto_check;
+
+        let _ = ui
+            .dialog(key)
+            .w(720.0)
+            .title("关于 SVNWorkBench")
+            .children(|ui| {
+                match state.page {
+                    AboutPage::Info => {
+                        ui.row().w_fill().gap(14.0).items_center().children(|ui| {
+                            ui.image(&icon).size(56, 56).alt("SVNWorkBench 图标");
+                            ui.column().gap(2.0).children(|ui| {
+                                ui.text(WINDOW_TITLE)
+                                    .font_bold()
+                                    .text_size(22.0)
+                                    .text_color(color(palette.text));
+                                ui.text(format!("版本 v{version} · MIT License 开源"))
+                                    .text_size(13.5)
+                                    .text_color(color(palette.muted));
+                                ui.text(
+                                    "面向国产 Linux 的原生 Subversion 桌面工作台，使用 Rust 与 CPUI 构建。",
+                                )
+                                .text_size(13.5)
+                                .text_color(color(palette.muted));
+                            });
+                        });
+
+                        ui.column()
+                            .w_fill()
+                            .gap(8.0)
+                            .p(12.0)
+                            .bg(color(palette.head_bg))
+                            .rounded(10.0)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().children(|ui| {
+                                    ui.text("版本与更新")
+                                        .font_bold()
+                                        .text_size(15.0)
+                                        .text_color(color(palette.text));
+                                    ui.spacer();
+                                    ui.checkbox(&mut auto_update_check, "自动检查更新");
+                                });
+                                ui.text(
+                                    "启动时及每天检查一次，有新版本时在右上角提示，并在后台自动下载安装包。",
+                                )
+                                .text_size(13.5)
+                                .text_color(color(palette.muted));
+                                let mut newer_url: Option<(String, String)> = None;
+                                let mut newer_local: Option<(PathBuf, String)> = None;
+                                match &update_state {
+                                    UpdateCheckState::Idle => {
+                                        ui.text("尚未检查更新")
+                                            .text_size(13.5)
+                                            .text_color(color(palette.muted));
+                                    }
+                                    UpdateCheckState::Checking => {
+                                        ui.row().gap(6.0).items_center().children(|ui| {
+                                            ui.spinner().size(14.0);
+                                            ui.text("正在检查更新…")
+                                                .text_size(13.5)
+                                                .text_color(color(palette.muted));
+                                        });
+                                    }
+                                    UpdateCheckState::UpToDate => {
+                                        ui.text("SVNWorkBench 已是最新版本")
+                                            .text_size(13.5)
+                                            .text_color(color(palette.muted));
+                                    }
+                                    UpdateCheckState::Newer(info) => {
+                                        let tag = &info.tag_name;
+                                        let (summary, local) = match &update_download {
+                                            UpdateDownloadState::Downloading {
+                                                version,
+                                                path,
+                                                bytes,
+                                            } if version == tag => {
+                                                let name = path
+                                                    .file_name()
+                                                    .and_then(|name| name.to_str())
+                                                    .unwrap_or("安装包");
+                                                let progress = if *bytes > 0 {
+                                                    format!("，已下载 {}", human_bytes(*bytes))
+                                                } else {
+                                                    String::new()
+                                                };
+                                                (
+                                                    format!(
+                                                        "有可用的新版本：{tag}，正在后台下载 {name}{progress}…"
+                                                    ),
+                                                    None,
+                                                )
+                                            }
+                                            UpdateDownloadState::Ready { version, path }
+                                                if version == tag =>
+                                            {
+                                                let name = path
+                                                    .file_name()
+                                                    .and_then(|name| name.to_str())
+                                                    .unwrap_or("安装包");
+                                                (
+                                                    format!(
+                                                        "有可用的新版本：{tag}，安装包已下载：{name}"
+                                                    ),
+                                                    Some((
+                                                        path.clone(),
+                                                        format!("更新安装包 {name}"),
+                                                    )),
+                                                )
+                                            }
+                                            UpdateDownloadState::Failed { version, error }
+                                                if version == tag =>
+                                            {
+                                                (
+                                                    format!(
+                                                        "有可用的新版本：{tag}，自动下载安装包失败：{error}"
+                                                    ),
+                                                    None,
+                                                )
+                                            }
+                                            _ => (
+                                                format!(
+                                                    "有可用的新版本：{tag}，点击右上角的「更新」打开下载页"
+                                                ),
+                                                None,
+                                            ),
+                                        };
+                                        ui.text(summary)
+                                            .font_bold()
+                                            .text_size(14.0)
+                                            .text_color(color(palette.accent));
+                                        newer_local = local;
+                                        newer_url = Some((
+                                            info.html_url.clone(),
+                                            "新版本发布页面".to_owned(),
+                                        ));
+                                    }
+                                    UpdateCheckState::Failed(err) => {
+                                        ui.text(format!("无法检查更新：{err}"))
+                                            .text_size(13.5)
+                                            .text_color(color(palette.muted));
+                                    }
+                                }
+                                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                                    let checking =
+                                        matches!(update_state, UpdateCheckState::Checking);
+                                    if (newer_url.is_some() || newer_local.is_some())
+                                        && ui
+                                            .button("更新")
+                                            .icon(IconName::DownloadLine)
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        if let Some(local) = newer_local {
+                                            open_local = Some(local);
+                                        } else if let Some(url) = newer_url {
+                                            open_url = Some(url);
+                                        }
+                                    }
+                                    if ui
+                                        .button("检查更新")
+                                        .icon(IconName::Refresh)
+                                        .outline()
+                                        .small()
+                                        .loading(checking)
+                                        .disabled(checking)
+                                        .clicked()
+                                    {
+                                        check_update = true;
+                                    }
+                                    if ui
+                                        .button("查看 GitHub Releases")
+                                        .icon(IconName::ExternalLink)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        open_url = Some((
+                                            about::RELEASES_URL.to_owned(),
+                                            "GitHub Releases".to_owned(),
+                                        ));
+                                    }
+                                });
+                            });
+
+                        ui.column().w_fill().gap(8.0).children(|ui| {
+                            ui.text("项目与反馈")
+                                .font_bold()
+                                .text_size(15.0)
+                                .text_color(color(palette.text));
+                            about_link_row(
+                                ui,
+                                palette,
+                                "GitHub 仓库",
+                                about::REPOSITORY_URL,
+                                ("打开 GitHub", "复制 GitHub"),
+                                &mut open_url,
+                                &mut copy_text,
+                            );
+                            about_link_row(
+                                ui,
+                                palette,
+                                "Gitee 镜像",
+                                about::GITEE_URL,
+                                ("打开 Gitee", "复制 Gitee"),
+                                &mut open_url,
+                                &mut copy_text,
+                            );
+                            about_link_row(
+                                ui,
+                                palette,
+                                "问题反馈",
+                                about::ISSUES_URL,
+                                ("提交反馈", "复制反馈链接"),
+                                &mut open_url,
+                                &mut copy_text,
+                            );
+                        });
+
+                        ui.column()
+                            .w_fill()
+                            .gap(8.0)
+                            .p(12.0)
+                            .bg(color(palette.head_bg))
+                            .rounded(10.0)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                                    ui.text("开源许可与声明")
+                                        .font_bold()
+                                        .text_size(15.0)
+                                        .text_color(color(palette.text));
+                                    ui.spacer();
+                                    if ui
+                                        .button("查看 MIT 许可证")
+                                        .icon(IconName::FileText)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        set_page = Some(AboutPage::License);
+                                    }
+                                    if ui
+                                        .button("查看第三方声明")
+                                        .icon(IconName::Shield)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        set_page = Some(AboutPage::Notice);
+                                    }
+                                });
+                                ui.text(
+                                    "SVNWorkBench 以 MIT License 开源，Copyright (c) 2026 JustForH / SVNWorkBench-Rust contributors。",
+                                )
+                                .text_size(13.5)
+                                .text_color(color(palette.muted));
+                                ui.text(
+                                    "第三方组件包括 CPUI（Apache-2.0）、Rust 依赖与 vendor 补丁；运行时调用系统 Apache Subversion 命令行，本项目与 Apache Software Foundation 无关联。",
+                                )
+                                .text_size(13.0)
+                                .text_color(color(palette.muted));
+                            });
+
+                        ui.row().w_fill().justify_end().children(|ui| {
+                            if ui.button("完成").primary().clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    AboutPage::License => {
+                        draw_about_text_page(
+                            ui,
+                            palette,
+                            "MIT License 许可证全文",
+                            about::LICENSE_TEXT,
+                            true,
+                            &mut set_page,
+                            &mut close,
+                        );
+                    }
+                    AboutPage::Notice => {
+                        draw_about_text_page(
+                            ui,
+                            palette,
+                            "第三方组件与商标声明",
+                            about::NOTICE_TEXT,
+                            false,
+                            &mut set_page,
+                            &mut close,
+                        );
+                    }
+                }
+            });
+        let dismissed = ui.dialog_dismissed(key);
+        if dismissed || close {
+            ui.close_dialog(key);
+            self.about_dialog = None;
+            ui.request_repaint();
+            return;
+        }
+        if let Some(page) = set_page {
+            state.page = page;
+            self.about_dialog = Some(state);
+            ui.request_repaint();
+            return;
+        }
+        if let Some((path, label)) = open_local {
+            self.about_dialog = Some(state);
+            self.request_update_installer(path, label);
+            ui.request_repaint();
+            return;
+        }
+        if let Some((url, label)) = open_url {
+            self.about_dialog = Some(state);
+            self.launch_external_url(url, label);
+            ui.request_repaint();
+            return;
+        }
+        if let Some((text, label)) = copy_text {
+            ui.copy_text(&text);
+            self.notify(NoticeKind::Info, format!("已复制 {label}"));
+            self.about_dialog = Some(state);
+            ui.request_repaint();
+            return;
+        }
+        if auto_update_check != initial_auto_update_check {
+            self.update_auto_check = auto_update_check;
+            if let Some(config) = &mut self.config
+                && let Err(err) = config.set_auto_update_check(auto_update_check)
+            {
+                self.append_log(LogKind::Warn, format!("保存自动检查更新设置失败：{err}"));
+                self.notify(NoticeKind::Warn, format!("保存自动检查更新设置失败：{err}"));
+            }
+        }
+        if check_update {
+            self.about_dialog = Some(state);
+            self.start_update_check();
+            ui.request_repaint();
+            return;
+        }
+        self.about_dialog = Some(state);
+    }
+
     fn draw_alias_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
         let Some(mut state) = self.alias_dialog.take() else {
             return;
@@ -10273,6 +11211,7 @@ impl WorkbenchApp {
             || self.branch_tag.is_some()
             || self.workspace_dialog.is_some()
             || self.alias_dialog.is_some()
+            || self.about_dialog.is_some()
             || self.command_palette.is_some()
             || self.browser_open
             || self.terminal_input_focused
@@ -11423,11 +12362,14 @@ impl App for WorkbenchApp {
                 );
             }
         }
+        self.tick_daily_update_check(ui);
 
         // 先收取后台任务与浏览事件（日志 / 认证证书请求 / 完成 / 目录 / 文件内容），再绘制本帧。
         self.drain_hub_events();
         self.drain_browser_events();
         self.drain_external_open_results();
+        self.drain_update_check_results();
+        self.drain_update_download_results();
 
         // 独立差异窗口只绘制差异内容；主窗口仍是唯一的操作入口且不被差异窗口模态阻塞。
         if ui.window() == diff_window() {
@@ -11484,7 +12426,8 @@ impl App for WorkbenchApp {
             || self.wc_change.is_some()
             || self.branch_tag.is_some()
             || self.workspace_dialog.is_some()
-            || self.alias_dialog.is_some();
+            || self.alias_dialog.is_some()
+            || self.about_dialog.is_some();
         if !any_modal
             && self.command_palette.is_none()
             && ui.shortcut_pressed(Shortcut::command('`'))
@@ -11550,6 +12493,7 @@ impl App for WorkbenchApp {
                 self.draw_branch_tag_dialog(ui, &palette);
                 self.draw_workspace_dialog(ui, &palette);
                 self.draw_alias_dialog(ui, &palette);
+                self.draw_about_dialog(ui, &palette);
                 self.draw_command_palette(ui);
                 self.draw_real_confirm_dialog(ui);
                 self.draw_commit_dialog(ui);
@@ -11584,10 +12528,117 @@ impl App for WorkbenchApp {
         }
         self.schedule_background_repaint(ui);
 
-        if self.bench_quit {
+        if self.quit_after_update_installer || self.bench_quit {
             ui.quit();
         }
     }
+}
+
+/// “关于”弹窗中的链接行：标题与复制/打开按钮在上，完整 URL 可选中复制。
+fn about_link_row(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    title: &str,
+    url: &str,
+    labels: (&str, &str),
+    open_url: &mut Option<(String, String)>,
+    copy_text: &mut Option<(String, String)>,
+) {
+    let (open_label, copy_label) = labels;
+    ui.column()
+        .w_fill()
+        .gap(4.0)
+        .p(10.0)
+        .bg(color(palette.card_bg))
+        .border(1.0, color(palette.border))
+        .rounded(8.0)
+        .children(|ui| {
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui.text(title)
+                    .text_size(14.0)
+                    .font_medium()
+                    .text_color(color(palette.text));
+                ui.spacer();
+                if ui
+                    .button(open_label)
+                    .icon(IconName::ExternalLink)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    *open_url = Some((url.to_owned(), title.to_owned()));
+                }
+                if ui
+                    .button(copy_label)
+                    .icon(IconName::Copy)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    *copy_text = Some((url.to_owned(), format!("{title}链接")));
+                }
+            });
+            ui.text(url)
+                .mono()
+                .text_size(12.5)
+                .selectable()
+                .text_color(color(palette.muted));
+        });
+}
+
+/// “关于”弹窗中的许可证/第三方声明正文页（可滚动并支持选择复制）。
+fn draw_about_text_page(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    title: &str,
+    body: &str,
+    mono: bool,
+    set_page: &mut Option<AboutPage>,
+    close: &mut bool,
+) {
+    ui.row().w_fill().items_center().children(|ui| {
+        if ui
+            .button("返回软件信息")
+            .icon(IconName::ArrowLeft)
+            .outline()
+            .small()
+            .clicked()
+        {
+            *set_page = Some(AboutPage::Info);
+        }
+    });
+    ui.text(title)
+        .font_bold()
+        .text_size(16.0)
+        .text_color(color(palette.text));
+    ui.scroll()
+        .w_fill()
+        .max_h(420.0)
+        .bg(color(palette.card_bg))
+        .border(1.0, color(palette.border))
+        .rounded(8.0)
+        .p(10.0)
+        .children(|ui| {
+            if mono {
+                ui.text(body)
+                    .mono()
+                    .text_size(12.5)
+                    .line_height(18.0)
+                    .selectable()
+                    .text_color(color(palette.text));
+            } else {
+                ui.text(body)
+                    .text_size(13.5)
+                    .line_height(20.0)
+                    .selectable()
+                    .text_color(color(palette.text));
+            }
+        });
+    ui.row().w_fill().justify_end().children(|ui| {
+        if ui.button("完成").primary().clicked() {
+            *close = true;
+        }
+    });
 }
 
 /// 构建启动选项（字体、应用标识、窗口尺寸、初始主题、中文内置文案）。
@@ -12335,6 +13386,9 @@ fn tail_message(message: &str, max_lines: usize) -> String {
         lines[lines.len() - max_lines..].join("\n")
     }
 }
+
+#[cfg(test)]
+mod update_tests;
 
 #[cfg(test)]
 mod tests {

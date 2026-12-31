@@ -19,8 +19,16 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub(super) fn open_with_default_app(path: &Path) -> Result<(), String> {
+    open_target(path.as_os_str())
+}
+
+pub(super) fn open_url(url: &str) -> Result<(), String> {
+    open_target(OsStr::new(url))
+}
+
+fn open_target(target: &OsStr) -> Result<(), String> {
     let verb: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
-    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let file: Vec<u16> = target.encode_wide().chain([0]).collect();
 
     // SAFETY: 空指针是 `CoInitializeEx` 允许的保留参数，`dwCoInit` 由两个有效标志组合。
     let init = unsafe {

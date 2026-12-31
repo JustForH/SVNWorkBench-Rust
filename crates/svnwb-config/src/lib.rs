@@ -345,6 +345,10 @@ pub struct Settings {
     pub commit_message_history: Vec<String>,
     /// 终端命令历史（最新在前，已去重）。
     pub command_history: Vec<String>,
+    /// 是否自动检查更新：启动时及每天检查一次，有新版本时在状态栏提示。
+    pub auto_update_check: bool,
+    /// 最近一次“每日首次启动检查更新”的本地日期（`YYYY-MM-DD`）。
+    pub last_update_check_date: String,
     pub migrated: bool,
 }
 
@@ -371,6 +375,8 @@ impl Default for Settings {
             wc_entries: Vec::new(),
             commit_message_history: Vec::new(),
             command_history: Vec::new(),
+            auto_update_check: true,
+            last_update_check_date: String::new(),
             migrated: false,
         }
     }
@@ -436,6 +442,13 @@ impl Settings {
             normalize_commit_message_history(&self.commit_message_history, COMMIT_HISTORY_LIMIT);
         self.command_history =
             normalize_command_history(&self.command_history, COMMAND_HISTORY_LIMIT);
+        let check_date = self.last_update_check_date.trim();
+        self.last_update_check_date =
+            if check_date.len() <= 32 && !check_date.chars().any(char::is_control) {
+                check_date.to_owned()
+            } else {
+                String::new()
+            };
     }
 }
 
@@ -591,6 +604,12 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
+    }
+    if let Some(v) = value.get("auto_update_check").and_then(|v| v.as_bool()) {
+        settings.auto_update_check = v;
+    }
+    if let Some(v) = value.get("last_update_check_date").and_then(|v| v.as_str()) {
+        settings.last_update_check_date = v.to_owned();
     }
     if let Some(v) = value.get("migrated").and_then(|v| v.as_bool()) {
         settings.migrated = v;
@@ -970,6 +989,18 @@ impl ConfigStore {
         self.settings.command_history.clear();
         self.save()
     }
+
+    /// 设置是否自动检查更新并落盘。
+    pub fn set_auto_update_check(&mut self, enabled: bool) -> Result<(), ConfigError> {
+        self.settings.auto_update_check = enabled;
+        self.save()
+    }
+
+    /// 记录最近一次每日首次启动检查更新的本地日期并落盘。
+    pub fn set_last_update_check_date(&mut self, date: &str) -> Result<(), ConfigError> {
+        self.settings.last_update_check_date = date.trim().to_owned();
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -1019,6 +1050,7 @@ mod tests {
         assert!(settings.recent_repo_urls.is_empty());
         assert!(settings.recent_wc_paths.is_empty());
         assert!(settings.commit_message_history.is_empty());
+        assert!(settings.auto_update_check);
         assert!(!settings.migrated);
     }
 
@@ -1050,6 +1082,8 @@ mod tests {
             .unwrap();
         store.set_theme("深空").unwrap(); // 旧内置名迁移为 夜航
         store.set_trust_server_cert(true).unwrap();
+        store.set_auto_update_check(false).unwrap();
+        store.set_last_update_check_date(" 2026-12-31 ").unwrap();
         store
             .set_recent_urls(&[
                 "https://example.com/svn/%E4%B8%AD/".to_owned(),
@@ -1077,6 +1111,8 @@ mod tests {
         assert_eq!(s.excludes, vec!["lib/Win"]);
         assert_eq!(s.theme, "夜航");
         assert!(s.trust_server_cert);
+        assert!(!s.auto_update_check);
+        assert_eq!(s.last_update_check_date, "2026-12-31");
         assert_eq!(s.diff_window_width, 1366);
         assert_eq!(s.diff_window_height, 768);
         assert_eq!(s.diff_window_position, Some((120, 80)));
@@ -1131,6 +1167,8 @@ mod tests {
                 "info".into(),
                 "status".into(),
             ],
+            auto_update_check: false,
+            last_update_check_date: "  2026-12-31  ".into(),
             migrated: true,
         };
         settings.normalize();
@@ -1168,6 +1206,8 @@ mod tests {
         assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
         assert_eq!(settings.commit_message_history, vec!["新说明", "旧说明"]);
         assert_eq!(settings.command_history, vec!["status", "info"]);
+        assert!(!settings.auto_update_check);
+        assert_eq!(settings.last_update_check_date, "2026-12-31");
     }
 
     #[test]

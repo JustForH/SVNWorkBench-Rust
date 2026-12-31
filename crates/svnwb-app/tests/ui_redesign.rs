@@ -236,6 +236,114 @@ fn overflow_menu_and_command_palette_open_workflow_dialogs_in_preview() {
 }
 
 #[test]
+fn about_dialog_shows_software_info_and_license_pages() {
+    let mut h = harness(preview_app(None));
+    h.frame();
+
+    let menu_label = format!("关于 SVNWorkBench v{}…", env!("CARGO_PKG_VERSION"));
+    h.click(Role::Button, "更多操作");
+    settle_ms(&mut h, 160);
+    assert!(h.find(Role::MenuItem, menu_label.as_str()).is_some());
+    h.click(Role::MenuItem, menu_label.as_str());
+    settle_ms(&mut h, 160);
+
+    assert_eq!(h.app.workflow_dialog_open(), Some("about"));
+    assert!(h.find(Role::Dialog, "关于 SVNWorkBench").is_some());
+    assert!(
+        h.find(
+            Role::Label,
+            format!("版本 v{} · MIT License 开源", env!("CARGO_PKG_VERSION")).as_str()
+        )
+        .is_some()
+    );
+    assert!(
+        h.find(Role::Label, "https://github.com/JustForH/SVNWorkBench-Rust")
+            .is_some()
+    );
+    assert!(
+        h.find(Role::Label, "https://gitee.com/JustFor_H/SVNWorkBench-Rust")
+            .is_some()
+    );
+    assert!(
+        h.find(
+            Role::Label,
+            "https://github.com/JustForH/SVNWorkBench-Rust/issues"
+        )
+        .is_some()
+    );
+    assert!(h.find(Role::CheckBox, "自动检查更新").is_some());
+    assert!(h.find(Role::Label, "尚未检查更新").is_some());
+    for button in [
+        "检查更新",
+        "查看 GitHub Releases",
+        "打开 GitHub",
+        "复制 GitHub",
+        "打开 Gitee",
+        "复制 Gitee",
+        "提交反馈",
+        "复制反馈链接",
+        "查看 MIT 许可证",
+        "查看第三方声明",
+        "完成",
+    ] {
+        let element = h.find(Role::Button, button);
+        assert!(element.is_some(), "关于弹窗缺少按钮: {button}");
+        let rect = element.unwrap().rect();
+        assert!(
+            rect.y >= 0.0 && rect.y + rect.h <= 780.0,
+            "关于弹窗按钮超出窗口: {button} {rect:?}"
+        );
+    }
+
+    // 复制链接后给出提示，链接内容写入剪贴板。
+    h.click(Role::Button, "复制 GitHub");
+    settle_ms(&mut h, 80);
+    assert_eq!(h.app.toast_text(), Some("已复制 GitHub 仓库链接"));
+
+    // MIT 许可证全文页
+    h.click(Role::Button, "查看 MIT 许可证");
+    settle_ms(&mut h, 120);
+    assert!(h.find(Role::Button, "返回软件信息").is_some());
+    assert!(
+        h.all(Role::Label)
+            .iter()
+            .filter_map(|label| label.name())
+            .any(|text| text.contains("Permission is hereby granted")),
+        "许可证页未显示 MIT License 正文"
+    );
+    h.click(Role::Button, "返回软件信息");
+    settle_ms(&mut h, 120);
+    assert!(h.find(Role::Button, "查看 MIT 许可证").is_some());
+
+    // 第三方声明页
+    h.click(Role::Button, "查看第三方声明");
+    settle_ms(&mut h, 120);
+    assert!(
+        h.all(Role::Label)
+            .iter()
+            .filter_map(|label| label.name())
+            .any(|text| text.contains("Apache Subversion")),
+        "声明页未显示 Apache Subversion 相关说明"
+    );
+    h.click(Role::Button, "完成");
+    settle_ms(&mut h, 160);
+    assert_ne!(h.app.workflow_dialog_open(), Some("about"));
+    assert_eq!(h.app.workflow_dialog_open(), None);
+
+    // 命令面板同样可以打开软件信息。
+    h.click(Role::Button, "命令面板");
+    settle_ms(&mut h, 160);
+    h.click_at(h.get(Role::TextInput, "搜索命令").center());
+    h.type_text("关于");
+    settle_ms(&mut h, 80);
+    let row = h.get(Role::Label, "关于 SVNWorkBench…").center();
+    h.click_at(row);
+    settle_ms(&mut h, 160);
+    assert_eq!(h.app.workflow_dialog_open(), Some("about"));
+    assert!(h.find(Role::Dialog, "关于 SVNWorkBench").is_some());
+}
+
+#[test]
 fn dark_theme_switches_tokens() {
     let mut h = harness(preview_app(None));
     h.frame();

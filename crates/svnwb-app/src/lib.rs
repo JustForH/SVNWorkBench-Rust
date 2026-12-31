@@ -1,5 +1,6 @@
 //! SVNWorkBench 的 CPUI 界面层。
 
+mod about;
 pub mod app;
 pub mod browser;
 mod external;
