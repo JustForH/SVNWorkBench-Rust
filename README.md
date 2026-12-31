@@ -10,7 +10,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 ## 下载
 
-最新版 **v0.11.0**，Linux x86_64 / ARM64 都有 `.deb` 和 AppImage，macOS 提供 aarch64 / x86_64 的 `.app` zip，Windows 提供 x86_64 zip：
+最新版 **v0.12.0**，Linux x86_64 / ARM64 都有 `.deb` 和 AppImage，macOS 提供 aarch64 / x86_64 的 `.app` zip，Windows 提供 x86_64 zip：
 
 - GitHub Releases：https://github.com/JustForH/SVNWorkBench-Rust/releases
 - Gitee 镜像（国内下载快）：https://gitee.com/JustFor_H/SVNWorkBench-Rust
@@ -57,7 +57,9 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 - 右侧列表首行为「返回上一层」：双击返回上级目录（不越过当前浏览根，位于根时置灰）；右侧空白区域可右键，提供返回上一层、查看提交记录、刷新当前目录、复制当前地址。
 - 右侧列表的列标签（名称/后缀/版本/作者/大小/日期）可点击排序：首次点击升序，再次点击切换降序，活动列显示排序箭头，同值按名称升序稳定排列。
 - 「最近」下拉框宽度自适应：左缘与地址输入框对齐，右缘与「最近」按钮对齐。
-- 左侧目录树支持双击展开/加载子目录（同时切换右侧列表），也支持右键菜单：检出到…、导出到…、查看提交记录、刷新此节点、复制地址。
+- 左侧目录树支持双击展开/加载子目录（同时切换右侧列表），也支持右键菜单：检出到…、导出到…、查看提交记录、刷新此节点、复制地址；从右侧进入目录时左侧树自动展开祖先链并滚动高亮当前目录。
+- 仓库浏览键盘导航：无搜索词时可用 `↑`/`↓` 切换选中条目、`Enter` 打开当前条目、`Backspace` 或 `Alt+←` 返回上一层；搜索框内有内容时保持原有匹配定位行为。
+- 左侧目录树与右侧列表之间可拖拽分隔条调宽（限制在 160–460px，宽度持久化），支持一键折叠/展开目录树；折叠后右侧列表占满全宽，状态同样持久化。
 - 仓库集合根：`svn list` 识别为集合根时回退 HTTP(S) 网页索引（curl，2 MiB / 30 秒上限，复用同源缓存凭据并支持信任证书）；集合根禁止检出、导出与查看记录。
 - 操作条与右键菜单：检出到…、导出到…（目标已存在时确认 `--force`）、查看内容、刷新节点、复制解码后的地址、查看提交记录。
 - 检出/更新选择框：文件级勾选、文件夹/文件类型图标、20px 自绘复选框（28px 点击热区）、懒加载展开、全部勾选/全部取消/反选、排除/恢复清单、同源工作副本状态初始化勾选、异源/文件占用/非空非工作副本校验；通过逐层 `set-depth`（exclude/immediates/infinity）执行检出与增量更新。
@@ -96,7 +98,7 @@ SVNWorkBench 是面向 **UOS / 麒麟 / deepin** 等国产 Linux 的原生 Subve
 
 - 应用图标：蓝色渐变圆角底 + 白色分支工作流节点图形；内嵌 128px PNG 作为窗口/任务栏图标，`assets/svnworkbench.svg` 用于 hicolor 图标主题与 `.deb`/AppImage 打包，`assets/svnworkbench.icns` 用于 macOS 应用包，桌面标识统一为 `svnworkbench`。
 - 四套内置主题：**晴昼**（默认浅色）、**宣纸**（暖色浅色）、**夜航**（默认暗色）、**远山**（柔和暗色）；支持 `~/.config/SVNWorkBench/themes/*.json` 自定义主题，运行时即时切换且不丢失输入、选区与勾选状态。
-- 顶栏（品牌标识、限宽仓库摘要 pill、命令面板、更多操作、分组竖线与最小化/最大化/关闭窗口按钮；刷新、主题、账号管理以及完整工作流入口收进「更多操作」菜单，版本号也移入其中）＋左侧圆角侧栏卡片（工作副本选择与导航、快速操作、证书信任）＋主内容圆角卡片；提交说明与提交按钮整合为底部输入条。
+- 顶栏（品牌标识、限宽仓库摘要 pill、命令面板、更多操作、分组竖线与最小化/最大化/关闭窗口按钮；刷新、主题、账号管理以及完整工作流入口收进「更多操作」菜单，版本号也移入其中）＋左侧圆角侧栏卡片（工作副本选择与导航、快速操作、证书信任）＋主内容圆角卡片；提交说明与提交按钮整合为底部输入条。左侧导航栏可折叠为图标栏：折叠时图标放大一号并居中，悬停显示名称 tooltip，选中项以强调色块突出，底部切换按钮带柔和过渡动画并持久化折叠状态。
 - 线性图标体系统一覆盖文件类型、SVN 状态、主题明暗与操作按钮；`Ctrl+K` 命令面板可筛选并执行页面导航、刷新/更新、历史、工作流、凭据管理与主题切换等命令。
 - 弹窗按内容分级加宽（差异对比默认 1080 并可放大至窗口可用区域、查看内容默认 880 并可放大至窗口可用区域、提交历史 880、检出/凭据 780 等），正文 15px / 小号 13px / 标题 18px，控件与列表行高同步放大，支持四套主题与窗口宽度自适应。
 - 底部抽屉式终端（替代原运行日志面板，输出与错误统一进入终端，不写入任何日志文件）：
@@ -162,14 +164,14 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 - `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。
 - 打包脚本同时把右键菜单脚本复制到 `dist/right-menu/`（与 `.deb` / AppImage 同目录）；AppImage 用户可把 AppImage 路径作为脚本第一个参数传入。
 - AppImage 内含 `AppRun`、二进制、desktop、SVG/PNG 图标、右键菜单脚本与许可文档；不内嵌 glibc、libgcc 或 Subversion，仍依赖系统 `svn`、`curl` 与可选图形工具。运行需要 `libfuse2`，无 FUSE 时可使用 `./SVNWorkBench-<version>-linux-<arch>.AppImage --appimage-extract-and-run`。若本机没有 `appimagetool`，脚本会把 AppImageKit continuous 工具下载到 `target/tools/` 并解包执行（不依赖 FUSE）。
-- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench-linux_0.11.0-1_amd64.deb`、`dist/SVNWorkBench-0.11.0-linux-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench-linux_0.11.0-1_arm64.deb`、`dist/SVNWorkBench-0.11.0-linux-aarch64.AppImage`。
+- 已在 Ubuntu 16.04 glibc 2.23 基线环境生成并冒烟：amd64 的 `dist/svnworkbench-linux_0.12.0-1_amd64.deb`、`dist/SVNWorkBench-0.12.0-linux-x86_64.AppImage`，以及 arm64 的 `dist/svnworkbench-linux_0.12.0-1_arm64.deb`、`dist/SVNWorkBench-0.12.0-linux-aarch64.AppImage`。
 - macOS 包为 `SVNWorkBench.app`（内含可执行文件、`Info.plist`、`svnworkbench.icns` 图标与许可文档），并打包为 `dist/SVNWorkBench-<version>-macos-<arch>.zip`；使用 ad-hoc 签名，未做 Developer ID 签名与公证，首次从网络下载后需在「系统设置 → 隐私与安全性」中放行。运行仍需系统提供 `svn`（例如 `brew install subversion`）与 `curl`。脚本可用 `SVNWB_MACOS_ARCH=aarch64|x86_64` 指定目标架构，与宿主架构不同时自动交叉编译（例如在 Intel macOS 上构建 Apple Silicon 包）。
 - Windows 包为 `dist/SVNWorkBench-<version>-windows-x86_64.zip`（含 `svnworkbench.exe`、`LICENSE` 与 `NOTICE`），在 `windows-latest` 原生构建；运行需系统提供 `svn.exe`（TortoiseSVN 命令行工具或 SlikSVN），`curl.exe` 由 Windows 10/11 自带。
 - CI 的 `package`、`package-macos` 与 `package-windows` job 分别在 Linux（x64 / arm64，`.deb` + AppImage）、macOS（aarch64 / x86_64，`.app` zip）与 Windows（x86_64，`.exe` zip）构建产物并作为 artifact 上传；macOS job 统一在 `macos-15-intel` 上运行，其中 `aarch64` 产物通过交叉编译生成，避开 macOS arm64 runner 排队/容量限制。
 
 ### GitHub Release 自动构建
 
-`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.11.0`）时运行：
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发（填写已有 tag，例如 `v0.12.0`）时运行：
 
 1. 校验 tag 与 `Cargo.toml` 的 workspace 版本一致（`v<version>`）。
 2. 在 `ubuntu-24.04`（amd64）与 `ubuntu-24.04-arm`（arm64）runner 上，用原生架构的 `ubuntu:16.04` 容器调用 `scripts/release-baseline-build.sh`，以 glibc 2.23 为基线构建 `.deb` 与 AppImage；旧版 Ubuntu 16.04 根证书过期时使用 runner 提供的最新 CA 证书。
