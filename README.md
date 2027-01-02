@@ -1,5 +1,7 @@
 # SVNWorkBench
 
+[English](README.en.md)
+
 <img src="assets/svnworkbench-128.png" width="88" height="88" align="right" alt="SVNWorkBench 应用图标">
 
 **国产 Linux 上没有 TortoiseSVN，我写了一个。**
